@@ -1,0 +1,17 @@
+{{define "crud_list_content"}}
+<div class="toolbar">
+  <form method="GET"><input name="q" placeholder="搜索" value="{{.Q}}"><button class="btn btn-sm" type="submit">搜索</button></form>
+  {{if .NewURL}}<a class="btn btn-sm" href="{{.NewURL}}">新增</a>{{end}}
+</div>
+<div class="table-wrap">
+<table>
+  <tr>{{range .Headers}}<th>{{.}}</th>{{end}}<th>操作</th></tr>
+  {{range $row := .Rows}}
+  <tr>
+    {{range $cell := $row.Cells}}<td>{{$cell}}</td>{{end}}
+    <td>{{$row.Actions}}</td>
+  </tr>
+  {{end}}
+</table>
+</div>
+{{end}}

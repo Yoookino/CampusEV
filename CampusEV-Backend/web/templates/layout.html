@@ -1,0 +1,47 @@
+{{define "layout"}}
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}} - 校园电驴管理后台</title>
+  <style>{{.CSS}}</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <h1>校园电驴 CampusEV</h1>
+    <nav>
+      <a href="/admin" {{if eq .Nav "dashboard"}}class="active"{{end}}>数据看板</a>
+      <a href="/admin/vehicles" {{if eq .Nav "vehicles"}}class="active"{{end}}>车辆管理</a>
+      <a href="/admin/stations" {{if eq .Nav "stations"}}class="active"{{end}}>充电站</a>
+      <a href="/admin/piles" {{if eq .Nav "piles"}}class="active"{{end}}>充电桩</a>
+      <a href="/admin/charging-orders" {{if eq .Nav "charging"}}class="active"{{end}}>充电订单</a>
+      <a href="/admin/ride-orders" {{if eq .Nav "rides"}}class="active"{{end}}>骑行订单</a>
+      <a href="/admin/users" {{if eq .Nav "users"}}class="active"{{end}}>用户管理</a>
+      <a href="/admin/maintenance" {{if eq .Nav "maint"}}class="active"{{end}}>维保</a>
+      <a href="/admin/batteries" {{if eq .Nav "batteries"}}class="active"{{end}}>电池换电</a>
+      <a href="/admin/tire-pressure" {{if eq .Nav "tire"}}class="active"{{end}}>胎压检测</a>
+      <a href="/admin/campuses" {{if eq .Nav "campuses"}}class="active"{{end}}>校区</a>
+      <a href="/admin/realname" {{if eq .Nav "realname"}}class="active"{{end}}>实名审核</a>
+      <a href="/admin/license" {{if eq .Nav "license"}}class="active"{{end}}>驾照审核</a>
+      <a href="/admin/wallet" {{if eq .Nav "wallet"}}class="active"{{end}}>钱包</a>
+      <a href="/admin/pass-products" {{if eq .Nav "pass"}}class="active"{{end}}>卡券产品</a>
+      <a href="/admin/credit" {{if eq .Nav "credit"}}class="active"{{end}}>信用分</a>
+      <a href="/admin/rfid" {{if eq .Nav "rfid"}}class="active"{{end}}>通行证</a>
+      <a href="/admin/speed-periods" {{if eq .Nav "speed"}}class="active"{{end}}>时段限速</a>
+    </nav>
+  </aside>
+  <div class="main">
+    <header class="topbar">
+      <span>{{.Title}}</span>
+      <span>您好，{{.Username}} · <a href="/admin/logout">退出</a></span>
+    </header>
+    <div class="content">
+      {{.Body}}
+    </div>
+  </div>
+</div>
+</body>
+</html>
+{{end}}

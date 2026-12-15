@@ -1,8 +1,14 @@
 # 校园电驴 · CampusEV（V2）
 
-**阳光学院校园共享电动车管理 App**（Swift + SwiftUI），配套自研 Go + MySQL 后端 `../CampusEV-Backend`。
+阳光学院校园共享电动车系统 **单体仓库**：iOS 客户端（Swift + SwiftUI）+ Go + MySQL 后端。
 
-数据全部来自本项目自建后端：`http://127.0.0.1:8088/dev-api`
+| 目录 | 说明 |
+|---|---|
+| `CampusEV/` + `CampusEV.xcodeproj` | iOS App |
+| `CampusEV-Backend/` | Go 后端（`/dev-api` + `/admin`） |
+| `Docs/` | 系统设计说明与截图 |
+
+数据全部来自本仓库后端：`http://127.0.0.1:8088/dev-api`
 
 ---
 
@@ -57,13 +63,13 @@
 
 ## 五、运行
 
-1. 先启动后端（见 `../CampusEV-Backend/README.md`）：
+1. 先启动后端（详见 [`CampusEV-Backend/README.md`](CampusEV-Backend/README.md)）：
    ```bash
-   cd ../CampusEV-Backend
+   cd CampusEV-Backend
    export PATH="$HOME/tools/go/bin:$PATH" GOPROXY=https://goproxy.cn,direct
    go run ./cmd/server      # 监听 :8088
    ```
-2. 用 Xcode 打开 `CampusEV.xcodeproj`
+2. 用 Xcode 打开根目录 `CampusEV.xcodeproj`
 3. Scheme 选 `CampusEV`，目标选 `iPhone 17`（iOS 27.3 模拟器）
 4. `Cmd + R`
 
@@ -85,35 +91,23 @@
 ## 六、目录结构
 
 ```
-CampusEV/
+CampusEV/                         # 仓库根目录
 ├── CampusEV.xcodeproj
-├── Info.plist                 # ATS 例外、相册权限、定位说明
-└── CampusEV/
-    ├── CampusEVApp.swift
-    ├── RootView.swift         # 登录态切换 + 5 个 Tab
-    ├── Core/
-    │   ├── APIClient.swift    # 通用请求 + V2 全量接口
-    │   ├── AppState.swift     # 全局状态 / 校区 / 余额 / 信用 / 认证状态
-    │   ├── TokenStore.swift
-    │   └── Theme.swift
-    ├── Models/Models.swift    # V1 + V2 模型（钱包/卡券/信用/实名/驾照/RFID/私人车…）
-    ├── Components/
-    │   ├── Components.swift
-    │   ├── PlateView.swift             # 营运黄白 / 私人蓝白渐变车牌
-    │   └── SimPaymentSheet.swift       # 模拟收银台（微信/支付宝/校园卡）
-    └── Features/
-        ├── Auth/LoginView.swift, RealNameView.swift, LicenseView.swift
-        ├── Home/HomeView.swift
-        ├── Ride/RideView.swift
-        ├── Wallet/WalletView.swift
-        ├── Pass/PassView.swift
-        ├── Credit/CreditView.swift
-        ├── Rfid/RfidPassView.swift
-        ├── Vehicles/VehicleListView.swift, VehicleDetailView.swift
-        ├── Charging/ChargingView.swift, AMapView.swift   # 高德 JS API 地图
-        ├── Orders/OrdersView.swift
-        ├── Maintenance/MaintenanceView.swift
-        └── Profile/ProfileView.swift
+├── Info.plist
+├── Docs/
+├── CampusEV/                     # iOS 源码
+│   ├── CampusEVApp.swift
+│   ├── RootView.swift
+│   ├── Core/                     # APIClient / AppState / TokenStore / Theme
+│   ├── Models/
+│   ├── Components/
+│   └── Features/                 # Auth / Home / Ride / Charging / …
+└── CampusEV-Backend/             # Go + MySQL 后端
+    ├── cmd/server/
+    ├── internal/
+    ├── migrations/
+    ├── web/                      # /admin 管理后台
+    └── README.md
 ```
 
 ## 七、注意事项

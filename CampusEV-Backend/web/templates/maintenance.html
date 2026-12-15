@@ -1,0 +1,25 @@
+{{define "maintenance_content"}}
+<h3>维保服务站</h3>
+<div class="table-wrap" style="margin-bottom:1.5rem">
+<table><tr><th>ID</th><th>名称</th><th>城市</th><th>地址</th><th>电话</th></tr>
+{{range .Stations}}<tr><td>{{.ID}}</td><td>{{.Name}}</td><td>{{.City}}</td><td>{{.Addr}}</td><td>{{.Phone}}</td></tr>{{end}}
+</table>
+</div>
+<h3>预约列表</h3>
+<div class="table-wrap">
+<table><tr><th>ID</th><th>单号</th><th>客户</th><th>电话</th><th>时间</th><th>状态</th><th>操作</th></tr>
+{{range .Appoints}}
+<tr>
+<td>{{.ID}}</td><td>{{.No}}</td><td>{{.Customer}}</td><td>{{.Phone}}</td><td>{{.Time}}</td><td>{{.Status}}</td>
+<td>
+<form method="POST" action="/admin/maintenance/status" class="inline">
+<input type="hidden" name="id" value="{{.ID}}">
+<select name="status"><option value="0">待支付</option><option value="1">维保中</option><option value="2">已完成</option><option value="3">取消</option></select>
+<button class="btn btn-sm">更新</button>
+</form>
+</td>
+</tr>
+{{end}}
+</table>
+</div>
+{{end}}

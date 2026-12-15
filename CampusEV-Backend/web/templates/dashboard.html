@@ -1,0 +1,39 @@
+{{define "dashboard_content"}}
+<div class="cards">
+  {{range .Stats}}
+  <div class="card"><div class="num">{{.Value}}</div><div class="label">{{.Label}}</div></div>
+  {{end}}
+</div>
+<div class="grid-2">
+  <div class="table-wrap">
+    <table>
+      <caption style="padding:.75rem;font-weight:600">最近充电订单</caption>
+      <tr><th>订单号</th><th>金额</th><th>状态</th></tr>
+      {{range .ChargeOrders}}
+      <tr><td>{{.No}}</td><td>{{.Amount}}</td><td>{{.Status}}</td></tr>
+      {{end}}
+    </table>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <caption style="padding:.75rem;font-weight:600">最近骑行订单</caption>
+      <tr><th>订单号</th><th>金额</th><th>状态</th></tr>
+      {{range .RideOrders}}
+      <tr><td>{{.No}}</td><td>{{.Amount}}</td><td>{{.Status}}</td></tr>
+      {{end}}
+    </table>
+  </div>
+</div>
+<h3 style="margin:1.5rem 0 .75rem">各站充电桩状态分布</h3>
+<div class="table-wrap" style="padding:1rem">
+  <div class="bar-chart">
+    {{range .BarData}}
+    <div class="bar-row">
+      <span class="bar-label">{{.Label}}</span>
+      <div class="bar-track"><div class="bar-fill" style="width:{{.Pct}}%"></div></div>
+      <span style="font-size:.8rem;width:40px">{{.Count}}</span>
+    </div>
+    {{end}}
+  </div>
+</div>
+{{end}}

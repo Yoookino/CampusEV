@@ -1,0 +1,16 @@
+{{define "filter_list_content"}}
+<div class="toolbar">
+  <a class="btn btn-sm btn-secondary" href="/admin/charging-orders">全部</a>
+  <a class="btn btn-sm" href="/admin/charging-orders?status=1">进行中</a>
+  <a class="btn btn-sm" href="/admin/charging-orders?status=2">待支付</a>
+  <a class="btn btn-sm" href="/admin/charging-orders?status=3">已完成</a>
+</div>
+<div class="table-wrap">
+<table>
+  <tr>{{range .Headers}}<th>{{.}}</th>{{end}}</tr>
+  {{range $row := .Rows}}
+  <tr>{{range $cell := $row.Cells}}<td>{{$cell}}</td>{{end}}</tr>
+  {{end}}
+</table>
+</div>
+{{end}}

@@ -1,0 +1,16 @@
+{{define "station_form_content"}}
+<form method="POST" action="/admin/stations/save" class="table-wrap" style="padding:1rem;margin-bottom:1rem;max-width:480px">
+  <p><label>站名</label><br><input name="name" required style="width:100%"></p>
+  <p><label>地址</label><br><input name="addr" style="width:100%"></p>
+  <p><label>电价</label><br><input name="price" value="1.2" style="width:100%"></p>
+  <button class="btn" type="submit">新增充电站</button>
+</form>
+<div class="table-wrap">
+<table>
+  <tr>{{range .Headers}}<th>{{.}}</th>{{end}}<th>操作</th></tr>
+  {{range $row := .Rows}}
+  <tr>{{range $cell := $row.Cells}}<td>{{$cell}}</td>{{end}}<td>{{$row.Actions}}</td></tr>
+  {{end}}
+</table>
+</div>
+{{end}}

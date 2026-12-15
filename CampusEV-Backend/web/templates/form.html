@@ -1,0 +1,12 @@
+{{define "form_content"}}
+<form method="POST" action="{{.FormAction}}" class="table-wrap" style="padding:1.5rem;max-width:480px">
+  {{range .FormFields}}
+  <p style="margin-bottom:.75rem">
+    <label>{{.Label}}</label><br>
+    <input name="{{.Name}}" value="{{.Value}}" type="{{.Type}}" style="width:100%">
+  </p>
+  {{end}}
+  <button type="submit" class="btn">保存</button>
+  <a href="/admin/vehicles" style="margin-left:.5rem">返回</a>
+</form>
+{{end}}
