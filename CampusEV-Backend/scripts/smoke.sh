@@ -74,6 +74,16 @@ AUTH=(-H "Authorization: Bearer $TOKEN")
 curl -sf "${AUTH[@]}" "$BASE/dev-api/getInfo" | grep -q '"creditScore"'
 curl -sf "${AUTH[@]}" "$BASE/dev-api/getInfo" | grep -q '"hasMonthlyRent"'
 
+echo "== 高德地图加密配置 =="
+curl -s "$BASE/dev-api/map/amap" | grep -q '"code":401'
+MAP_JSON=$(curl -sf "${AUTH[@]}" "$BASE/dev-api/map/amap")
+echo "$MAP_JSON" | grep -q 'AES-256-GCM'
+if [[ -n "${AMAP_JS_KEY:-}" ]] && echo "$MAP_JSON" | grep -Fq "$AMAP_JS_KEY"; then
+  echo "FAIL 地图接口不应返回明文 Key"
+  exit 1
+fi
+echo "$MAP_JSON" | TOKEN="$TOKEN" go run ./cmd/amapopen
+
 echo "== F4 私人车可见性 =="
 ANON_TOTAL=$(curl -s "$BASE/dev-api/bs-car/car/list?pageNum=1&pageSize=200" | python3 -c "import sys,json; d=json.load(sys.stdin); print(sum(1 for x in d['rows'] if x.get('plateNature')==2))")
 [[ "$ANON_TOTAL" == "0" ]] || { echo "FAIL 匿名不应看到私人车"; exit 1; }
@@ -142,7 +152,7 @@ curl -sf "${AUTH[@]}" "$BASE/dev-api/fault/reports" | grep -q 'faultTypeLabel'
 FAULT_ID=$(mysql -h127.0.0.1 -P3306 -uev_app -pEvApp@2026 campus_ev -N -e "SELECT id FROM ev_fault_report WHERE car_id=${RENT_CAR} ORDER BY id DESC LIMIT 1")
 [[ -n "$FAULT_ID" ]] || { echo "FAIL 未找到故障单"; exit 1; }
 curl -sf -c "$COOKIE" -b "$COOKIE" -X POST "$BASE/admin/login" \
-  -d 'username=admin&password=admin123' -o /dev/null -w '%{http_code}' | grep -qE '302|303'
+  -d 'username=admin&password=password' -o /dev/null -w '%{http_code}' | grep -qE '302|303'
 curl -s -b "$COOKIE" -c "$COOKIE" -o /dev/null -w '%{http_code}' -X POST "$BASE/admin/fault-reports/${FAULT_ID}/handle" -d 'status=2' | grep -qE '302|303'
 curl -sf "${AUTH[@]}" "$BASE/dev-api/ride/nearby" | python3 -c "import sys,json,os; ids=[x['carId'] for x in json.load(sys.stdin)['data']]; assert int(os.environ['RENT_CAR']) in ids"
 
@@ -337,7 +347,7 @@ curl -sf "$BASE/dev-api/common/city/list" | grep -q '福州'
 
 echo "== 管理后台 =="
 curl -sf -c "$COOKIE" -b "$COOKIE" -X POST "$BASE/admin/login" \
-  -d 'username=admin&password=admin123' -o /dev/null -w '%{http_code}' | grep -qE '302|303'
+  -d 'username=admin&password=password' -o /dev/null -w '%{http_code}' | grep -qE '302|303'
 
 MYSQL_APP=(mysql -h127.0.0.1 -P3306 -uev_app -pEvApp@2026 campus_ev)
 admin_get() {

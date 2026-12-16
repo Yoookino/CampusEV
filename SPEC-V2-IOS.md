@@ -215,14 +215,12 @@ struct RideEndResult: Decodable { let rideId: Int?; let amount: Double?; let dur
 
 ### 5.12 高德地图（真实地图，替换 ChargingView 的 MapKit 地图）
 
-用户已提供高德 **Web端 JS API** Key 与安全密钥：
-- JS API Key：`9077bd6d274e4bf929761efd217b8811`
-- 安全密钥 securityJsCode：`2bbe776e6c8087ab57bef9bfdbc3845f`
+高德 **Web端 JS API** Key 与安全密钥不写入客户端或仓库，由后端环境变量 `AMAP_JS_KEY`、`AMAP_SECURITY_JS_CODE` 保存。登录后请求 `GET /dev-api/map/amap`，响应是 AES-256-GCM 密文；客户端用当前 Bearer Token 派生密钥解密后再加载地图。
 
-实现方式（不引入第三方依赖）：新建 `Features/Charging/AMapView.swift`，用 `UIViewRepresentable` + `WKWebView` 加载本地 HTML 字符串：
+实现方式（不引入第三方依赖）：新建 `Features/Charging/AMapView.swift`，用 `UIViewRepresentable` + `WKWebView` 加载本地 HTML 字符串。解密得到配置后再写入：
 ```html
-<script>window._AMapSecurityConfig = { securityJsCode: '2bbe776e6c8087ab57bef9bfdbc3845f' };</script>
-<script src="https://webapi.amap.com/maps?v=2.0&key=9077bd6d274e4bf929761efd217b8811"></script>
+<script>window._AMapSecurityConfig = { securityJsCode: '<decrypted>' };</script>
+<script src="https://webapi.amap.com/maps?v=2.0&key=<decrypted>"></script>
 ```
 - 地图居中当前用户校区（`app.campuses` 对应 campusId 的 `longitude/latitude`，无则默认校本部 `119.447887,26.005046`），zoom 15。
 - 展示：充电站 Marker（绿色/蓝色气泡或自定义 HTML marker + 名称标签）、可选的附近空闲车辆 Marker（小点/图标）；`AMap.Marker` 带 label；点击 marker 通过 `window.webkit.messageHandlers.mapBridge.postMessage({type:"station", id:...})` 通知 Swift → Swift 弹出/跳转 `StationDetailView`（sheet 或 navigationDestination）。

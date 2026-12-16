@@ -29,6 +29,8 @@ go run ./cmd/server
 | `EV_DSN` | **必填**，运行时 MySQL DSN（`ev_app`，仅 DML） |
 | `EV_MIGRATE_DSN` | 迁移 DSN（`ev_migrator`，含 DDL）；未设则回退 `EV_DSN` |
 | `EV_JWT_SECRET` | **必填**，JWT HS256 密钥 |
+| `AMAP_JS_KEY` | 高德 JS API Key，仅保存在环境变量 |
+| `AMAP_SECURITY_JS_CODE` | 高德 securityJsCode，仅保存在环境变量 |
 | `EV_PAY_LOCK_MINUTES` | 待支付锁定时长（分钟），默认 `30` |
 | `EV_PORT` | 监听端口，默认 `8088` |
 
@@ -40,7 +42,7 @@ go run ./cmd/server
 |------|------|------|
 | App 短信/密码登录（校本部，余额 200） | `13812340721` | `123456` |
 | 测试用户（信用 55 / 35 分等） | `13800000001` ~ `08` | `123456` |
-| 管理后台 | `admin` | `admin123` |
+| 管理后台 | `admin` | `password` |
 
 **模拟支付**：`POST /dev-api/wallet/recharge` 的 `channel` 取 `WECHAT` / `ALIPAY` / `CAMPUS_CARD`，直接加余额并写流水，无真实第三方支付。
 

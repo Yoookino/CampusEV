@@ -25,6 +25,11 @@ final class APIClient {
 
     var token: String?
     private let decoder = JSONDecoder()
+    private var cachedAMap: AMapSecrets?
+
+    func clearMapCache() {
+        cachedAMap = nil
+    }
 
     func send<T: Decodable>(
         _ path: String,
@@ -713,6 +718,18 @@ extension APIClient {
     func vehicleHealth(carId: Int) async throws -> VehicleHealth? {
         let response: ObjectResponse<VehicleHealth> = try await send("/vehicle/health", query: ["carId": "\(carId)"])
         return response.data
+    }
+
+    func amapConfig() async throws -> AMapSecrets {
+        if let cachedAMap { return cachedAMap }
+        guard let token, !token.isEmpty else { throw APIError.unauthorized }
+        let response: ObjectResponse<AMapCipherPayload> = try await send("/map/amap")
+        guard let payload = response.data else {
+            throw APIError.server(response.msg ?? "地图配置获取失败")
+        }
+        let secrets = try AMapCrypto.open(payload, token: token)
+        cachedAMap = secrets
+        return secrets
     }
 
     func rateBrake(rideId: Int, score: Int, comment: String = "") async throws {

@@ -156,6 +156,7 @@ final class AppState: ObservableObject {
 
     func logout() {
         api.token = nil
+        api.clearMapCache()
         TokenStore.clear()
         isLoggedIn = false
         demoSession = nil

@@ -106,7 +106,7 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/bs-car/car/list?pageNum=&pageSize=&carName=&campusId=` | 车辆分页；**未登录仅营运车**；登录可见本人私人车；**租约内月租车对其他用户隐藏**，租用用户仍可见；管理后台不受此过滤 |
+| GET | `/bs-car/car/list?pageNum=&pageSize=&carName=&campusId=` | 车辆分页；**未登录仅营运车**；登录可见本人私人车；**租约内月租车对其他用户隐藏**，租用用户仍可见；管理后台不受此过滤。车辆含 `longitude`、`latitude`；`currentStationId` 为空表示停在站点外 |
 | GET | `/vehicle/mine` | 我的车辆：本人私人车（校园私人牌 + RFID 私人车）+ 有效月租车辆 |
 | GET | `/bs-car/pressureDetection/list?carId=` | 胎压检测列表 |
 
@@ -149,9 +149,9 @@
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/ride/limit` | 当前有效限速（驾照/信用/时段/天气取最小）；含 `weatherLimit`,`weatherName`,`rainy`,`weatherAdvice`,`dispatchStations` |
-| GET | `/ride/nearby?stationId=&campusId=` | 本校营运空闲车（排除锁定车、下架车、他人月租；租用用户可见自己的月租车）；含 `healthScore`,`batterySoc`,`suggestSwap` |
+| GET | `/ride/nearby?stationId=&campusId=` | 本校营运空闲车（排除锁定车、下架车、他人月租；租用用户可见自己的月租车）。传入 `stationId` 时返回该站点车辆和站点外空闲车。含 `longitude`,`latitude`,`healthScore`,`batterySoc`,`suggestSwap` |
 | GET | `/ride/scan?code=` | 扫码识别车辆。`code` 支持 `CAMPUSEV:{carId}`、纯数字车号、车牌、车架号、车辆 UID；校验校区/空闲/锁定/他人月租 |
-| POST | `/ride/start` | 开锁；有待支付/车辆锁时 500 |
+| POST | `/ride/start` | 开锁；有待支付/车辆锁时 500。车辆在站点内时必须匹配该站点；站点外空闲车可在本校任一站点开锁 |
 | GET | `/ride/active` | 进行中（`powerCut`、按次预估费用） |
 | POST | `/ride/end` | 还车；余额不足待支付时加锁，响应可含 `locked`,`lockExpireTime`,`needsBrakeRating` |
 | POST | `/ride/pay` | 待支付钱包扣款；释放锁 |
@@ -165,6 +165,7 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
+| GET | `/map/amap` | 需登录。返回高德地图配置的 AES-256-GCM 密文，`data` 含 `alg`、`nonce`、`ciphertext`。密钥来自环境变量 `AMAP_JS_KEY`、`AMAP_SECURITY_JS_CODE` |
 | GET | `/ops/dispatch?campusId=` | 福州实时天气、综合限速、站点雨棚/空闲车/可换电电池与推荐 |
 | GET | `/swap/cabinets?campusId=` | 换电柜及可用满电电池数 |
 | GET | `/swap/vehicles` | 本人可换电车辆（私人车 / 月租车 / 骑行中）及费用 |
@@ -196,7 +197,7 @@
 
 ## 管理后台（HTML，V4）
 
-前缀 `/admin`，Cookie 会话（`admin` / `admin123`）。列表默认 `LIMIT 200`，写操作成功后 `302` 回列表并带 `?msg=`（失败时 `ok=0`）。
+前缀 `/admin`，Cookie 会话（`admin` / `password`）。列表默认 `LIMIT 200`，写操作成功后 `302` 回列表并带 `?msg=`（失败时 `ok=0`）。
 
 **通用 CRUD 模式**（各业务表）：`GET /模块`、`GET /模块/new`、`GET /模块/edit?id=`、`POST /模块/save`、`POST /模块/delete`。
 

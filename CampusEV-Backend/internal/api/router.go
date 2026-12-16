@@ -80,6 +80,7 @@ func Register(mux *http.ServeMux, a *API) {
 	mux.HandleFunc("GET /dev-api/fault/reports", a.FaultReportsList)
 	mux.HandleFunc("GET /dev-api/fault/reports/{id}", a.FaultReportDetail)
 
+	mux.HandleFunc("GET /dev-api/map/amap", a.AMapConfig)
 	mux.HandleFunc("GET /dev-api/ops/dispatch", a.DispatchOverview)
 	mux.HandleFunc("GET /dev-api/swap/cabinets", a.SwapCabinets)
 	mux.HandleFunc("GET /dev-api/swap/vehicles", a.SwapVehicles)
