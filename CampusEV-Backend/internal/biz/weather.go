@@ -1,8 +1,10 @@
 package biz
 
 import (
-	"database/sql"
+	"campus-ev/internal/store"
 	"strings"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 type WeatherInfo struct {
@@ -17,7 +19,7 @@ type WeatherInfo struct {
 	Advice      string
 }
 
-func CurrentWeather(db *sql.DB, city string) WeatherInfo {
+func CurrentWeather(db *store.DB, city string) WeatherInfo {
 	if city == "" {
 		city = "福州"
 	}
@@ -28,8 +30,13 @@ func CurrentWeather(db *sql.DB, city string) WeatherInfo {
 		}
 	}
 	info := WeatherInfo{City: city, Weather: "晴", Temperature: "10~18℃", Wind: "东南风3级", Humidity: "60%"}
-	_ = db.QueryRow(`SELECT weather,temperature,wind,humidity FROM ev_weather WHERE city=? ORDER BY weather_date DESC LIMIT 1`, city).
-		Scan(&info.Weather, &info.Temperature, &info.Wind, &info.Humidity)
+	docs, _ := db.Find("ev_weather", bson.M{"city": city}, bson.D{{Key: "weather_date", Value: -1}}, 0, 1)
+	if len(docs) > 0 {
+		info.Weather = store.Str(docs[0], "weather")
+		info.Temperature = store.Str(docs[0], "temperature")
+		info.Wind = store.Str(docs[0], "wind")
+		info.Humidity = store.Str(docs[0], "humidity")
+	}
 	info.Rainy, info.Severe, info.SpeedLimit, info.Advice = ClassifyWeather(info.Weather)
 	return info
 }
@@ -62,21 +69,29 @@ type DispatchStation struct {
 	Recommended bool
 }
 
-func DispatchStations(db *sql.DB, campusID int64, weather WeatherInfo) []DispatchStation {
-	rows, err := db.Query(`SELECT s.station_id,s.station_name,s.address,s.covered,
-		(SELECT COUNT(*) FROM ev_vehicle v WHERE v.current_station_id=s.station_id AND v.status=1 AND v.plate_nature=1) AS idle_count,
-		(SELECT COUNT(*) FROM ev_swap_cabinet c JOIN ev_battery b ON b.cabinet_id=c.id WHERE c.station_id=s.station_id AND c.status=1 AND b.status IN (1,3) AND b.soc>=80 AND b.health>=70) AS swap_ready
-		FROM ev_station s WHERE s.campus_id=? AND s.status='0' ORDER BY s.station_id`, campusID)
+func DispatchStations(db *store.DB, campusID int64, weather WeatherInfo) []DispatchStation {
+	stations, err := db.Find("ev_station", bson.M{"campus_id": campusID, "status": "0"}, bson.D{{Key: "station_id", Value: 1}}, 0, 0)
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
 	list := []DispatchStation{}
-	for rows.Next() {
-		var item DispatchStation
-		var covered int
-		_ = rows.Scan(&item.StationID, &item.Name, &item.Address, &covered, &item.IdleCount, &item.SwapReady)
-		item.Covered = covered == 1
+	for _, doc := range stations {
+		item := DispatchStation{
+			StationID: store.Int64(doc, "station_id"),
+			Name:      store.Str(doc, "station_name"),
+			Address:   store.Str(doc, "address"),
+			Covered:   store.Int64(doc, "covered") == 1,
+		}
+		idle, _ := db.Count("ev_vehicle", bson.M{"current_station_id": item.StationID, "status": 1, "plate_nature": 1})
+		item.IdleCount = int(idle)
+		cabs, _ := db.Find("ev_swap_cabinet", bson.M{"station_id": item.StationID, "status": 1}, nil, 0, 0)
+		for _, cab := range cabs {
+			n, _ := db.Count("ev_battery", bson.M{
+				"cabinet_id": store.Int64(cab, "id"), "status": bson.M{"$in": []int{1, 3}},
+				"soc": bson.M{"$gte": 80}, "health": bson.M{"$gte": 70},
+			})
+			item.SwapReady += int(n)
+		}
 		item.Reason = "空闲车辆充足"
 		if item.IdleCount == 0 {
 			item.Reason = "当前空闲车较少"

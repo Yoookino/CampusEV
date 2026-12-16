@@ -4,34 +4,31 @@ import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/response"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *API) PassProducts(w http.ResponseWriter, r *http.Request) {
-	uid, ok := a.requireUser(w, r)
-	if !ok {
+	if _, ok := a.requireUser(w, r); !ok {
 		return
 	}
-	_ = uid
-	rows, err := a.DB.Query(`SELECT id,name,count,valid_days,price,description FROM ev_pass_product WHERE active=1 ORDER BY sort, id`)
+	docs, err := a.DB.Find("ev_pass_product", bson.M{"active": 1}, bson.D{{Key: "sort", Value: 1}, {Key: "id", Value: 1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id int64
-		var cnt, days int
-		var name, desc string
-		var price float64
-		_ = rows.Scan(&id, &name, &cnt, &days, &price, &desc)
-		list = append(list, map[string]any{"id": id, "name": name, "count": cnt, "validDays": days, "price": price, "description": desc})
+	for _, doc := range docs {
+		list = append(list, map[string]any{
+			"id": store.Int64(doc, "id"), "name": store.Str(doc, "name"), "count": store.Int64(doc, "count"),
+			"validDays": store.Int64(doc, "valid_days"), "price": store.Float(doc, "price"), "description": store.Str(doc, "description"),
+		})
 	}
 	response.OK(w, "", list)
 }
@@ -49,15 +46,15 @@ func (a *API) PassBuy(w http.ResponseWriter, r *http.Request) {
 	if body.Quantity < 1 {
 		body.Quantity = 1
 	}
-	var name string
-	var cnt, days int
-	var price float64
-	err := a.DB.QueryRow(`SELECT name,count,valid_days,price FROM ev_pass_product WHERE id=? AND active=1`, body.ProductID).
-		Scan(&name, &cnt, &days, &price)
-	if err != nil {
+	prod, found := a.one("ev_pass_product", bson.M{"id": body.ProductID, "active": 1})
+	if !found {
 		response.BizErr(w, "产品不存在")
 		return
 	}
+	name := store.Str(prod, "name")
+	cnt := int(store.Int64(prod, "count"))
+	days := int(store.Int64(prod, "valid_days"))
+	price := store.Float(prod, "price")
 	total := biz.Round2(price * float64(body.Quantity))
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	if bal < total {
@@ -71,13 +68,14 @@ func (a *API) PassBuy(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "余额不足，请先充值")
 		return
 	}
-	res, err := a.DB.Exec(`INSERT INTO ev_user_pass (user_id,product_id,name,kind,total_count,remaining_count,start_time,expire_time,status,create_time) VALUES (?,?,?,1,?,?,?,?,1,?)`,
-		uid, body.ProductID, name, totalCnt, totalCnt, now, expire, now)
+	pid, err := a.DB.InsertAuto("ev_user_pass", "id", bson.M{
+		"user_id": uid, "product_id": body.ProductID, "name": name, "kind": 1,
+		"total_count": totalCnt, "remaining_count": totalCnt, "start_time": now, "expire_time": expire, "status": 1, "create_time": now,
+	})
 	if err != nil {
 		response.BizErr(w, "购买失败")
 		return
 	}
-	pid, _ := res.LastInsertId()
 	bal, _ = biz.WalletBalance(a.DB, uid)
 	response.OK(w, "", map[string]any{"passId": pid, "name": name, "remainingCount": totalCnt, "expireTime": timefmt.Format(expire), "balance": bal})
 }
@@ -89,29 +87,19 @@ func (a *API) PassMine(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().In(time.Local)
 	biz.ExpireLazyUserPasses(a.DB, uid, now)
-	rows, err := a.DB.Query(`SELECT id,name,kind,vehicle_id,total_count,remaining_count,start_time,expire_time,status FROM ev_user_pass WHERE user_id=? ORDER BY id DESC`, uid)
+	docs, err := a.DB.Find("ev_user_pass", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id int64
-		var kind, status int
-		var name string
-		var vid sql.NullInt64
-		var tc, rc int
-		var st, exp time.Time
-		_ = rows.Scan(&id, &name, &kind, &vid, &tc, &rc, &st, &exp, &status)
-		var v any = nil
-		if vid.Valid {
-			v = vid.Int64
-		}
+	for _, doc := range docs {
+		kind := int(store.Int64(doc, "kind"))
+		status := int(store.Int64(doc, "status"))
 		list = append(list, map[string]any{
-			"passId": id, "name": name, "kind": kind, "kindLabel": labels.PassKind(kind),
-			"vehicleId": v, "totalCount": tc, "remainingCount": rc,
-			"startTime": timefmt.Format(st), "expireTime": timefmt.Format(exp),
+			"passId": store.Int64(doc, "id"), "name": store.Str(doc, "name"), "kind": kind, "kindLabel": labels.PassKind(kind),
+			"vehicleId": anyID(doc, "vehicle_id"), "totalCount": store.Int64(doc, "total_count"), "remainingCount": store.Int64(doc, "remaining_count"),
+			"startTime": fmtDocTime(doc, "start_time"), "expireTime": fmtDocTime(doc, "expire_time"),
 			"status": status, "statusLabel": labels.PassStatus(status),
 		})
 	}
@@ -131,29 +119,25 @@ func (a *API) RentMonthly(w http.ResponseWriter, r *http.Request) {
 	if body.Months < 1 {
 		body.Months = 1
 	}
-	var nature, carStatus int
-	var price float64
-	var carName string
-	var rentUID sql.NullInt64
-	var rentExp sql.NullTime
-	var carCampus int64
-	err := a.DB.QueryRow(`SELECT plate_nature, monthly_rent_price, car_name, rent_user_id, rent_expire_time, status, campus_id FROM ev_vehicle WHERE car_id=?`, body.VehicleID).
-		Scan(&nature, &price, &carName, &rentUID, &rentExp, &carStatus, &carCampus)
-	if err != nil {
+	car, found := a.one("ev_vehicle", bson.M{"car_id": body.VehicleID})
+	if !found {
 		response.BizErr(w, "车辆不存在")
 		return
 	}
+	nature := int(store.Int64(car, "plate_nature"))
 	if nature != 1 {
 		response.BizErr(w, "私人车辆不可月租")
 		return
 	}
 	_, userCampus, _, _ := biz.EnsureUserCampus(a.DB, uid)
-	if carCampus != userCampus {
+	if store.Int64(car, "campus_id") != userCampus {
 		response.BizErr(w, "只能月租当前校区的车辆")
 		return
 	}
-	renewing := rentUID.Valid && rentUID.Int64 == uid && rentExp.Valid && rentExp.Time.After(time.Now())
-	if !renewing && carStatus != 1 {
+	now := time.Now().In(time.Local)
+	rentExp, hasExp := store.TimeVal(car, "rent_expire_time")
+	renewing := store.Has(car, "rent_user_id") && store.Int64(car, "rent_user_id") == uid && hasExp && rentExp.After(now)
+	if !renewing && store.Int64(car, "status") != 1 {
 		response.BizErr(w, "车辆当前不可月租")
 		return
 	}
@@ -161,11 +145,11 @@ func (a *API) RentMonthly(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "车辆待支付锁定中，暂不可用")
 		return
 	}
-	now := time.Now().In(time.Local)
 	if biz.IsVehicleRentedByOther(a.DB, body.VehicleID, uid, now) {
 		response.BizErr(w, "车辆已被月租，暂时不可用")
 		return
 	}
+	price := store.Float(car, "monthly_rent_price")
 	totalPrice := biz.Round2(price * float64(body.Months))
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	if bal < totalPrice {
@@ -173,27 +157,40 @@ func (a *API) RentMonthly(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	expire := now.AddDate(0, body.Months, 0)
-	if rentUID.Valid && rentUID.Int64 == uid && rentExp.Valid && rentExp.Time.After(now) {
-		expire = rentExp.Time.AddDate(0, body.Months, 0)
+	if renewing {
+		expire = rentExp.AddDate(0, body.Months, 0)
 	}
-	claim, err := a.DB.Exec(`UPDATE ev_vehicle SET rent_user_id=?, rent_expire_time=? WHERE car_id=? AND plate_nature=1 AND (rent_user_id IS NULL OR rent_expire_time IS NULL OR rent_expire_time<=? OR rent_user_id=?)`,
-		uid, expire, body.VehicleID, now, uid)
-	if err != nil {
-		response.BizErr(w, "月租失败")
-		return
-	}
-	if n, _ := claim.RowsAffected(); n == 0 {
+	n, err := a.DB.Set("ev_vehicle", bson.M{
+		"car_id": body.VehicleID, "plate_nature": 1,
+		"$or": []bson.M{
+			{"rent_user_id": nil},
+			{"rent_expire_time": nil},
+			{"rent_expire_time": bson.M{"$lte": now}},
+			{"rent_user_id": uid},
+		},
+	}, bson.M{"rent_user_id": uid, "rent_expire_time": expire})
+	if err != nil || n == 0 {
 		response.BizErr(w, "车辆已被月租，暂时不可用")
 		return
 	}
+	carName := store.Str(car, "car_name")
 	if err := biz.WalletDeduct(a.DB, uid, totalPrice, "RENT", body.VehicleID, fmt.Sprintf("月租·%s", carName)); err != nil {
-		_, _ = a.DB.Exec(`UPDATE ev_vehicle SET rent_user_id=?, rent_expire_time=? WHERE car_id=? AND rent_user_id=?`, rentUID, rentExp, body.VehicleID, uid)
+		restore := bson.M{"rent_user_id": nil, "rent_expire_time": nil}
+		if store.Has(car, "rent_user_id") {
+			restore["rent_user_id"] = store.Int64(car, "rent_user_id")
+		}
+		if hasExp {
+			restore["rent_expire_time"] = rentExp
+		}
+		_, _ = a.DB.Set("ev_vehicle", bson.M{"car_id": body.VehicleID, "rent_user_id": uid}, restore)
 		response.BizErr(w, "余额不足，请先充值")
 		return
 	}
 	passName := fmt.Sprintf("月租·%s", carName)
-	_, _ = a.DB.Exec(`INSERT INTO ev_user_pass (user_id,product_id,name,kind,vehicle_id,total_count,remaining_count,start_time,expire_time,status,create_time) VALUES (?,NULL,?,2,?,0,0,?,?,1,?)`,
-		uid, passName, body.VehicleID, now, expire, now)
+	_, _ = a.DB.InsertAuto("ev_user_pass", "id", bson.M{
+		"user_id": uid, "product_id": nil, "name": passName, "kind": 2, "vehicle_id": body.VehicleID,
+		"total_count": 0, "remaining_count": 0, "start_time": now, "expire_time": expire, "status": 1, "create_time": now,
+	})
 	bal, _ = biz.WalletBalance(a.DB, uid)
 	response.OK(w, "", map[string]any{"price": totalPrice, "expireTime": timefmt.Format(expire), "balance": bal})
 }

@@ -9,9 +9,12 @@ import (
 	"campus-ev/internal/db"
 	"campus-ev/internal/media"
 	"campus-ev/internal/response"
+	"campus-ev/internal/store"
+	"context"
 	"log"
 	"net/http"
 	"os"
+	"time"
 )
 
 func main() {
@@ -21,26 +24,25 @@ func main() {
 	}
 	cfg := config.Load()
 
-	migrateDB, err := db.Open(cfg.MigrateDSN)
-	if err != nil {
-		log.Fatal("migrate connect:", err)
-	}
-	if err := db.Migrate(migrateDB); err != nil {
-		_ = migrateDB.Close()
-		log.Fatal("migrate:", err)
-	}
-	_ = migrateDB.Close()
-
-	database, err := db.Open(cfg.DSN)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	database, err := store.Open(ctx, cfg.MongoURI, cfg.MongoDB, cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB)
+	cancel()
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer database.Close()
+
+	if err := db.Migrate(database); err != nil {
+		log.Fatal("migrate:", err)
+	}
 	if err := media.EnsureSeedFiles(); err != nil {
 		log.Fatal("media:", err)
 	}
 	if err := db.Seed(database); err != nil {
 		log.Fatal("seed:", err)
+	}
+	if err := db.EnsureAdminPassword(database); err != nil {
+		log.Fatal("admin password:", err)
 	}
 	biz.StartWeatherSync(database)
 
@@ -55,8 +57,8 @@ func main() {
 
 	api.Register(mux, &api.API{DB: database, JWTSecret: cfg.JWTSecret})
 
-	store := auth.NewAdminStore()
-	adm, err := admin.New(database, store)
+	sessions := auth.NewAdminStore()
+	adm, err := admin.New(database, sessions)
 	if err != nil {
 		log.Fatal(err)
 	}

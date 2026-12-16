@@ -4,13 +4,17 @@ import (
 	"bufio"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 )
 
 type Config struct {
 	Port           string
-	DSN            string
-	MigrateDSN     string
+	MongoURI       string
+	MongoDB        string
+	RedisAddr      string
+	RedisPassword  string
+	RedisDB        int
 	JWTSecret      string
 	PayLockMinutes string
 }
@@ -46,21 +50,30 @@ func Load() Config {
 	if port == "" {
 		port = "8088"
 	}
-	dsn := os.Getenv("EV_DSN")
-	if dsn == "" {
-		log.Fatal("缺少必需环境变量 EV_DSN：请在项目根目录配置 .env（可参考 .env.example）")
+	uri := os.Getenv("EV_MONGO_URI")
+	if uri == "" {
+		uri = "mongodb://127.0.0.1:27017/?replicaSet=rs0"
 	}
+	dbName := os.Getenv("EV_MONGO_DB")
+	if dbName == "" {
+		dbName = "campus_ev"
+	}
+	redisAddr := os.Getenv("EV_REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "127.0.0.1:6379"
+	}
+	redisDB, _ := strconv.Atoi(os.Getenv("EV_REDIS_DB"))
 	secret := os.Getenv("EV_JWT_SECRET")
 	if secret == "" {
 		log.Fatal("缺少必需环境变量 EV_JWT_SECRET：请在 .env 中设置 JWT 密钥")
-	}
-	migrate := os.Getenv("EV_MIGRATE_DSN")
-	if migrate == "" {
-		migrate = dsn
 	}
 	lockMin := os.Getenv("EV_PAY_LOCK_MINUTES")
 	if lockMin == "" {
 		lockMin = "30"
 	}
-	return Config{Port: port, DSN: dsn, MigrateDSN: migrate, JWTSecret: secret, PayLockMinutes: lockMin}
+	return Config{
+		Port: port, MongoURI: uri, MongoDB: dbName,
+		RedisAddr: redisAddr, RedisPassword: os.Getenv("EV_REDIS_PASSWORD"), RedisDB: redisDB,
+		JWTSecret: secret, PayLockMinutes: lockMin,
+	}
 }

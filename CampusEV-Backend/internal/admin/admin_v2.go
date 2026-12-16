@@ -4,13 +4,13 @@ import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"fmt"
 	"html/template"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *Admin) registerV2(mux *http.ServeMux) {
@@ -47,22 +47,17 @@ func (a *Admin) AdminRealname(w http.ResponseWriter, r *http.Request) {
 	d.Nav = "realname"
 	d.ListURL = "/admin/realname"
 	d.Headers = []string{"ID", "手机", "姓名", "学号", "证件照", "状态", "提交时间"}
-	rows, _ := a.DB.Query(`SELECT r.id,u.phonenumber,r.real_name,r.student_no,r.id_front_img,r.id_back_img,r.student_card_img,r.status,r.create_time FROM ev_realname r JOIN sys_user u ON r.user_id=u.user_id ORDER BY r.id DESC LIMIT 200`)
-	for rows.Next() {
-		var id, st int
-		var phone, name, sno, front, back, card string
-		var ct time.Time
-		_ = rows.Scan(&id, &phone, &name, &sno, &front, &back, &card, &st, &ct)
-		imgs := string(adminImgLink(front)) + " " + string(adminImgLink(back)) + " " + string(adminImgLink(card))
+	for _, doc := range a.docs("ev_realname", bson.M{}, bson.D{{Key: "id", Value: -1}}, 200) {
+		id := di(doc, "id")
+		imgs := string(adminImgLink(ds(doc, "id_front_img"))) + " " + string(adminImgLink(ds(doc, "id_back_img"))) + " " + string(adminImgLink(ds(doc, "student_card_img")))
 		acts := fmt.Sprintf(`<form class="inline" method="POST" action="/admin/realname/%d/review"><input type="hidden" name="action" value="approve"><button class="btn btn-sm">通过</button></form>
 <form class="inline" method="POST" action="/admin/realname/%d/review"><input type="hidden" name="action" value="reject"><input name="reason" placeholder="原因"><button class="btn btn-sm btn-danger">驳回</button></form>`, id, id)
-		acts += deleteConfirmForm("/admin/realname/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/realname/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.Itoa(id)), h(phone), h(name), h(sno), template.HTML(imgs), h(labels.RealNameStatus(st)), h(timefmt.Format(ct))},
+			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(a.phoneOf(di(doc, "user_id"))), h(ds(doc, "real_name")), h(ds(doc, "student_no")), template.HTML(imgs), h(labels.RealNameStatus(int(di(doc, "status")))), h(docTime(doc, "create_time"))},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	a.applyFlash(&d, r)
 	a.renderPage(w, "crud_list", d)
 }
@@ -72,12 +67,12 @@ func (a *Admin) AdminRealnameReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	id := r.PathValue("id")
+	id := id64(r.PathValue("id"))
 	now := timefmt.Now()
 	if r.FormValue("action") == "approve" {
-		_, _ = a.DB.Exec(`UPDATE ev_realname SET status=1, reviewer='管理员', reviewed_at=?, update_time=? WHERE id=?`, now, now, id)
+		_, _ = a.DB.Set("ev_realname", bson.M{"id": id}, bson.M{"status": 1, "reviewer": "管理员", "reviewed_at": now, "update_time": now})
 	} else {
-		_, _ = a.DB.Exec(`UPDATE ev_realname SET status=2, reject_reason=?, reviewer='管理员', reviewed_at=?, update_time=? WHERE id=?`, r.FormValue("reason"), now, now, id)
+		_, _ = a.DB.Set("ev_realname", bson.M{"id": id}, bson.M{"status": 2, "reject_reason": r.FormValue("reason"), "reviewer": "管理员", "reviewed_at": now, "update_time": now})
 	}
 	redirectList(w, r, "/admin/realname", "审核完成", true)
 }
@@ -93,25 +88,16 @@ func (a *Admin) AdminLicense(w http.ResponseWriter, r *http.Request) {
 	d.Nav = "license"
 	d.ListURL = "/admin/license"
 	d.Headers = []string{"ID", "手机", "车型", "驾照号", "有效期", "驾照照", "状态"}
-	rows, _ := a.DB.Query(`SELECT l.id,u.phonenumber,l.license_class,l.license_no,l.valid_until,l.image_path,l.status FROM ev_driver_license l JOIN sys_user u ON l.user_id=u.user_id ORDER BY l.id DESC LIMIT 200`)
-	for rows.Next() {
-		var id, st int
-		var phone, class, no, img string
-		var vu sql.NullTime
-		_ = rows.Scan(&id, &phone, &class, &no, &vu, &img, &st)
-		vus := ""
-		if vu.Valid {
-			vus = vu.Time.Format("2006-01-02")
-		}
+	for _, doc := range a.docs("ev_driver_license", bson.M{}, bson.D{{Key: "id", Value: -1}}, 200) {
+		id := di(doc, "id")
 		acts := fmt.Sprintf(`<form class="inline" method="POST" action="/admin/license/%d/review"><input type="hidden" name="action" value="approve"><button class="btn btn-sm">通过</button></form>
 <form class="inline" method="POST" action="/admin/license/%d/review"><input type="hidden" name="action" value="reject"><button class="btn btn-sm btn-danger">驳回</button></form>`, id, id)
-		acts += deleteConfirmForm("/admin/license/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/license/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.Itoa(id)), h(phone), h(class), h(no), h(vus), adminImgLink(img), h(labels.LicenseStatus(st))},
+			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(a.phoneOf(di(doc, "user_id"))), h(ds(doc, "license_class")), h(ds(doc, "license_no")), h(docDate(doc, "valid_until")), adminImgLink(ds(doc, "image_path")), h(labels.LicenseStatus(int(di(doc, "status"))))},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	a.applyFlash(&d, r)
 	a.renderPage(w, "crud_list", d)
 }
@@ -121,12 +107,12 @@ func (a *Admin) AdminLicenseReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	id := r.PathValue("id")
+	id := id64(r.PathValue("id"))
 	now := timefmt.Now()
 	if r.FormValue("action") == "approve" {
-		_, _ = a.DB.Exec(`UPDATE ev_driver_license SET status=1, reviewer='管理员', reviewed_at=?, update_time=? WHERE id=?`, now, now, id)
+		_, _ = a.DB.Set("ev_driver_license", bson.M{"id": id}, bson.M{"status": 1, "reviewer": "管理员", "reviewed_at": now, "update_time": now})
 	} else {
-		_, _ = a.DB.Exec(`UPDATE ev_driver_license SET status=2, reviewer='管理员', reviewed_at=?, update_time=? WHERE id=?`, now, now, id)
+		_, _ = a.DB.Set("ev_driver_license", bson.M{"id": id}, bson.M{"status": 2, "reviewer": "管理员", "reviewed_at": now, "update_time": now})
 	}
 	redirectList(w, r, "/admin/license", "审核完成", true)
 }
@@ -142,28 +128,22 @@ func (a *Admin) AdminWallet(w http.ResponseWriter, r *http.Request) {
 	d.ListURL = "/admin/wallet"
 	d.Q = r.URL.Query().Get("q")
 	d.Headers = []string{"用户ID", "昵称", "手机", "余额", "累计充值", "累计消费", "操作"}
-	q := `SELECT u.user_id,u.nick_name,u.phonenumber,COALESCE(w.balance,0) FROM sys_user u LEFT JOIN ev_wallet w ON u.user_id=w.user_id WHERE 1=1`
-	var args []any
-	if d.Q != "" {
-		like := "%" + d.Q + "%"
-		q += ` AND (u.phonenumber LIKE ? OR u.nick_name LIKE ?)`
-		args = append(args, like, like)
-	}
-	q += ` ORDER BY u.user_id DESC LIMIT 200`
-	rows, _ := a.DB.Query(q, args...)
-	for rows.Next() {
-		var uid int
-		var nick, phone string
-		var bal float64
-		_ = rows.Scan(&uid, &nick, &phone, &bal)
-		recharge, spend, _ := biz.WalletTotals(a.DB, int64(uid))
+	for _, doc := range a.docs("sys_user", bson.M{}, bson.D{{Key: "user_id", Value: -1}}, 200) {
+		if !matchQ(d.Q, ds(doc, "phonenumber"), ds(doc, "nick_name")) {
+			continue
+		}
+		uid := di(doc, "user_id")
+		bal := 0.0
+		if wdoc := a.one("ev_wallet", bson.M{"user_id": uid}); wdoc != nil {
+			bal = df(wdoc, "balance")
+		}
+		recharge, spend, _ := biz.WalletTotals(a.DB, uid)
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/wallet/transactions?user_id=%d">流水</a>`, uid)
 		d.Rows = append(d.Rows, ListRow{Cells: []template.HTML{
-			h(strconv.Itoa(uid)), h(nick), h(phone), h(fmt.Sprintf("%.2f", bal)),
+			h(strconv.FormatInt(uid, 10)), h(ds(doc, "nick_name")), h(ds(doc, "phonenumber")), h(fmt.Sprintf("%.2f", bal)),
 			h(fmt.Sprintf("%.2f", recharge)), h(fmt.Sprintf("%.2f", spend)),
 		}, Actions: template.HTML(acts)})
 	}
-	_ = rows.Close()
 	userOpts := a.selectUsers()
 	var sb strings.Builder
 	sb.WriteString(`<form method="POST" action="/admin/wallet/adjust" class="card-form"><h3>调整余额</h3>`)
@@ -190,24 +170,19 @@ func (a *Admin) AdminPassProducts(w http.ResponseWriter, r *http.Request) {
 	d.Headers = []string{"ID", "名称", "次数", "有效天", "价格", "描述", "启用", "排序"}
 	d.NewURL = "/admin/pass-products/new"
 	d.ListURL = "/admin/pass-products"
-	rows, _ := a.DB.Query(`SELECT id,name,count,valid_days,price,description,active,sort FROM ev_pass_product ORDER BY sort, id LIMIT 200`)
-	for rows.Next() {
-		var id, cnt, days, active, sort int
-		var name, desc string
-		var price float64
-		_ = rows.Scan(&id, &name, &cnt, &days, &price, &desc, &active, &sort)
+	for _, doc := range a.docs("ev_pass_product", bson.M{}, bson.D{{Key: "sort", Value: 1}, {Key: "id", Value: 1}}, 200) {
+		id := di(doc, "id")
 		en := "是"
-		if active == 0 {
+		if di(doc, "active") == 0 {
 			en = "否"
 		}
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/pass-products/edit?id=%d">编辑</a>`, id)
-		acts += deleteConfirmForm("/admin/pass-products/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/pass-products/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.Itoa(id)), h(name), h(strconv.Itoa(cnt)), h(strconv.Itoa(days)), h(fmt.Sprintf("%.2f", price)), h(desc), h(en), h(strconv.Itoa(sort))},
+			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(strconv.FormatInt(di(doc, "count"), 10)), h(strconv.FormatInt(di(doc, "valid_days"), 10)), h(fmt.Sprintf("%.2f", df(doc, "price"))), h(ds(doc, "description")), h(en), h(strconv.FormatInt(di(doc, "sort"), 10))},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	a.applyFlash(&d, r)
 	a.renderPage(w, "crud_list", d)
 }
@@ -226,15 +201,16 @@ func (a *Admin) AdminPassProductSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.FormValue("id")
-	sort := formInt(r.FormValue("sort"), 0)
-	now := timefmt.Now()
+	doc := bson.M{
+		"name": r.FormValue("name"), "count": cnt, "valid_days": days, "price": price,
+		"description": r.FormValue("description"), "active": active, "sort": formInt(r.FormValue("sort"), 0),
+	}
 	var err error
 	if id == "" {
-		_, err = a.DB.Exec(`INSERT INTO ev_pass_product (name,count,valid_days,price,description,active,sort,create_time) VALUES (?,?,?,?,?,?,?,?)`,
-			r.FormValue("name"), cnt, days, price, r.FormValue("description"), active, sort, now)
+		doc["create_time"] = timefmt.Now()
+		_, err = a.DB.InsertAuto("ev_pass_product", "id", doc)
 	} else {
-		_, err = a.DB.Exec(`UPDATE ev_pass_product SET name=?,count=?,valid_days=?,price=?,description=?,active=?,sort=? WHERE id=?`,
-			r.FormValue("name"), cnt, days, price, r.FormValue("description"), active, sort, id)
+		_, err = a.DB.Set("ev_pass_product", bson.M{"id": id64(id)}, doc)
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/pass-products", "保存失败："+err.Error(), false)
@@ -248,7 +224,7 @@ func (a *Admin) AdminPassProductDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.Exec(`DELETE FROM ev_pass_product WHERE id=?`, r.FormValue("id"))
+	_, _ = a.DB.DeleteOne("ev_pass_product", bson.M{"id": id64(r.FormValue("id"))})
 	redirectList(w, r, "/admin/pass-products", "已删除", true)
 }
 
@@ -263,24 +239,21 @@ func (a *Admin) AdminCredit(w http.ResponseWriter, r *http.Request) {
 	d.ListURL = "/admin/credit"
 	d.Q = r.URL.Query().Get("q")
 	d.Headers = []string{"ID", "用户", "手机", "信用分", "学年"}
-	q := `SELECT u.user_id,u.nick_name,u.phonenumber,COALESCE(c.score,100),COALESCE(c.academic_year,'') FROM sys_user u LEFT JOIN ev_credit_account c ON u.user_id=c.user_id WHERE 1=1`
-	var args []any
-	if d.Q != "" {
-		like := "%" + d.Q + "%"
-		q += ` AND (u.phonenumber LIKE ? OR u.nick_name LIKE ?)`
-		args = append(args, like, like)
-	}
-	q += ` ORDER BY u.user_id DESC LIMIT 200`
-	rows, _ := a.DB.Query(q, args...)
-	for rows.Next() {
-		var uid, score int
-		var nick, phone, ay string
-		_ = rows.Scan(&uid, &nick, &phone, &score, &ay)
+	for _, doc := range a.docs("sys_user", bson.M{}, bson.D{{Key: "user_id", Value: -1}}, 200) {
+		if !matchQ(d.Q, ds(doc, "phonenumber"), ds(doc, "nick_name")) {
+			continue
+		}
+		uid := di(doc, "user_id")
+		score := int64(100)
+		ay := ""
+		if cdoc := a.one("ev_credit_account", bson.M{"user_id": uid}); cdoc != nil {
+			score = di(cdoc, "score")
+			ay = ds(cdoc, "academic_year")
+		}
 		d.Rows = append(d.Rows, ListRow{Cells: []template.HTML{
-			h(strconv.Itoa(uid)), h(nick), h(phone), h(strconv.Itoa(score)), h(ay),
+			h(strconv.FormatInt(uid, 10)), h(ds(doc, "nick_name")), h(ds(doc, "phonenumber")), h(strconv.FormatInt(score, 10)), h(ay),
 		}})
 	}
-	_ = rows.Close()
 	var sb strings.Builder
 	sb.WriteString(`<p><a href="/admin/credit/rules">扣分规则</a> · <a href="/admin/credit/videos">学习视频</a></p>`)
 	sb.WriteString(`<form method="POST" action="/admin/credit/deduct" class="card-form"><h3>扣分</h3>`)
@@ -305,17 +278,21 @@ func (a *Admin) AdminCreditDeduct(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	uid, _ := strconv.ParseInt(r.FormValue("user_id"), 10, 64)
 	rid, _ := strconv.ParseInt(r.FormValue("rule_id"), 10, 64)
-	var pts int
-	_ = a.DB.QueryRow(`SELECT points FROM ev_credit_rule WHERE id=?`, rid).Scan(&pts)
-	var before int
-	_ = a.DB.QueryRow(`SELECT score FROM ev_credit_account WHERE user_id=?`, uid).Scan(&before)
-	after := before - pts
+	pts := int64(0)
+	if rule := a.one("ev_credit_rule", bson.M{"id": rid}); rule != nil {
+		pts = di(rule, "points")
+	}
+	before, _ := biz.EnsureCreditAccount(a.DB, uid)
+	after := before - int(pts)
 	if after < 0 {
 		after = 0
 	}
-	_, _ = a.DB.Exec(`INSERT INTO ev_credit_account (user_id,score,academic_year,updated_at) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE score=?`, uid, after, "", timefmt.Now(), after)
-	_, _ = a.DB.Exec(`INSERT INTO ev_credit_log (user_id,change_amount,before_score,after_score,type,reason,operator,create_time) VALUES (?,?,?,?,1,?, '管理员',?)`,
-		uid, -pts, before, after, r.FormValue("remark"), timefmt.Now())
+	now := timefmt.Now()
+	_, _ = a.DB.Set("ev_credit_account", bson.M{"user_id": uid}, bson.M{"score": after, "updated_at": now})
+	_, _ = a.DB.InsertAuto("ev_credit_log", "id", bson.M{
+		"user_id": uid, "change_amount": -pts, "before_score": before, "after_score": after,
+		"type": 1, "reason": r.FormValue("remark"), "operator": "管理员", "create_time": now,
+	})
 	redirectList(w, r, "/admin/credit", "扣分完成", true)
 }
 
@@ -324,7 +301,7 @@ func (a *Admin) AdminCreditRuleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.Exec(`UPDATE ev_credit_rule SET points=?, enabled=? WHERE id=?`, r.FormValue("points"), r.FormValue("enabled"), r.FormValue("id"))
+	_, _ = a.DB.Set("ev_credit_rule", bson.M{"id": id64(r.FormValue("id"))}, bson.M{"points": formInt(r.FormValue("points"), 0), "enabled": formInt(r.FormValue("enabled"), 1)})
 	redirectList(w, r, "/admin/credit/rules", "规则已更新", true)
 }
 
@@ -333,8 +310,10 @@ func (a *Admin) AdminCreditVideoAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.Exec(`INSERT INTO ev_learning_video (title,description,duration_sec,points,enabled,create_time) VALUES (?,?,?,?,1,?)`,
-		r.FormValue("title"), "", r.FormValue("duration"), r.FormValue("points"), timefmt.Now())
+	_, _ = a.DB.InsertAuto("ev_learning_video", "id", bson.M{
+		"title": r.FormValue("title"), "description": "", "duration_sec": formInt(r.FormValue("duration"), 0),
+		"points": formInt(r.FormValue("points"), 1), "enabled": 1, "create_time": timefmt.Now(),
+	})
 	redirectList(w, r, "/admin/credit/videos", "视频已添加", true)
 }
 
@@ -343,7 +322,7 @@ func (a *Admin) AdminCreditVideoDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.Exec(`DELETE FROM ev_learning_video WHERE id=?`, r.FormValue("id"))
+	_, _ = a.DB.DeleteOne("ev_learning_video", bson.M{"id": id64(r.FormValue("id"))})
 	redirectList(w, r, "/admin/credit/videos", "已删除", true)
 }
 
@@ -359,23 +338,18 @@ func (a *Admin) AdminRFID(w http.ResponseWriter, r *http.Request) {
 	d.ListURL = "/admin/rfid"
 	d.NewURL = "/admin/rfid/new"
 	d.Headers = []string{"ID", "编号", "用户", "状态", "备注", "签发时间"}
-	rows, _ := a.DB.Query(`SELECT p.id,p.pass_no,u.phonenumber,p.status,p.remark,p.issued_at FROM ev_rfid_pass p JOIN sys_user u ON p.user_id=u.user_id ORDER BY p.id DESC LIMIT 200`)
-	for rows.Next() {
-		var id, st int
-		var no, phone, remark string
-		var issued sql.NullTime
-		_ = rows.Scan(&id, &no, &phone, &st, &remark, &issued)
+	for _, doc := range a.docs("ev_rfid_pass", bson.M{}, bson.D{{Key: "id", Value: -1}}, 200) {
+		id := di(doc, "id")
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/rfid/edit?id=%d">编辑</a>`, id)
-		acts += deleteConfirmForm("/admin/rfid/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/rfid/delete", "id", strconv.FormatInt(id, 10))
 		acts += fmt.Sprintf(`<form class="inline" method="POST" action="/admin/rfid/review"><input type="hidden" name="id" value="%d"><input type="hidden" name="action" value="approve"><button class="btn btn-sm">通过</button></form>`, id)
 		acts += fmt.Sprintf(`<form class="inline" method="POST" action="/admin/rfid/review"><input type="hidden" name="id" value="%d"><input type="hidden" name="action" value="reject"><button class="btn btn-sm btn-danger">驳回</button></form>`, id)
 		acts += fmt.Sprintf(`<form class="inline" method="POST" action="/admin/rfid/review"><input type="hidden" name="id" value="%d"><input type="hidden" name="action" value="lost"><button class="btn btn-sm btn-secondary">挂失</button></form>`, id)
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.Itoa(id)), h(no), h(phone), h(labels.RFIDPassStatus(st)), h(remark), h(formatNullTime(issued))},
+			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "pass_no")), h(a.phoneOf(di(doc, "user_id"))), h(labels.RFIDPassStatus(int(di(doc, "status")))), h(ds(doc, "remark")), h(docTime(doc, "issued_at"))},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	d.Body = template.HTML(`<p><a href="/admin/private-vehicles">私人车辆</a></p>`)
 	a.applyFlash(&d, r)
 	a.renderPage(w, "crud_list", d)
@@ -387,12 +361,13 @@ func (a *Admin) AdminRFIDReview(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = r.ParseForm()
 	now := timefmt.Now()
+	id := id64(r.FormValue("id"))
 	if r.FormValue("action") == "approve" {
-		_, _ = a.DB.Exec(`UPDATE ev_rfid_pass SET status=1, issued_at=?, update_time=? WHERE id=?`, now, now, r.FormValue("id"))
+		_, _ = a.DB.Set("ev_rfid_pass", bson.M{"id": id}, bson.M{"status": 1, "issued_at": now, "update_time": now})
 	} else if r.FormValue("action") == "reject" {
-		_, _ = a.DB.Exec(`UPDATE ev_rfid_pass SET status=3, update_time=? WHERE id=?`, now, r.FormValue("id"))
+		_, _ = a.DB.Set("ev_rfid_pass", bson.M{"id": id}, bson.M{"status": 3, "update_time": now})
 	} else if r.FormValue("action") == "lost" {
-		_, _ = a.DB.Exec(`UPDATE ev_rfid_pass SET status=2, update_time=? WHERE id=?`, now, r.FormValue("id"))
+		_, _ = a.DB.Set("ev_rfid_pass", bson.M{"id": id}, bson.M{"status": 2, "update_time": now})
 	}
 	redirectList(w, r, "/admin/rfid", "操作成功", true)
 }
@@ -408,20 +383,15 @@ func (a *Admin) AdminCampuses(w http.ResponseWriter, r *http.Request) {
 	d.ListURL = "/admin/campuses"
 	d.NewURL = "/admin/campuses/new"
 	d.Headers = []string{"ID", "名称", "地址", "经度", "纬度"}
-	rows, _ := a.DB.Query(`SELECT id,name,address,longitude,latitude FROM ev_campus ORDER BY id LIMIT 200`)
-	for rows.Next() {
-		var id int
-		var name, addr string
-		var lon, lat float64
-		_ = rows.Scan(&id, &name, &addr, &lon, &lat)
+	for _, doc := range a.docs("ev_campus", bson.M{}, bson.D{{Key: "id", Value: 1}}, 200) {
+		id := di(doc, "id")
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/campuses/edit?id=%d">编辑</a>`, id)
-		acts += deleteConfirmForm("/admin/campuses/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/campuses/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.Itoa(id)), h(name), h(addr), h(fmt.Sprintf("%.6f", lon)), h(fmt.Sprintf("%.6f", lat))},
+			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(ds(doc, "address")), h(fmt.Sprintf("%.6f", df(doc, "longitude"))), h(fmt.Sprintf("%.6f", df(doc, "latitude")))},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	a.applyFlash(&d, r)
 	a.renderPage(w, "crud_list", d)
 }
@@ -445,14 +415,13 @@ func (a *Admin) AdminCampusSave(w http.ResponseWriter, r *http.Request) {
 	}
 	school := formInt(r.FormValue("school_id"), 1)
 	id := r.FormValue("id")
-	now := timefmt.Now()
+	doc := bson.M{"school_id": school, "name": r.FormValue("name"), "address": addr, "longitude": formFloat(lon, 0), "latitude": formFloat(lat, 0)}
 	var err error
 	if id == "" {
-		_, err = a.DB.Exec(`INSERT INTO ev_campus (school_id,name,address,longitude,latitude,create_time) VALUES (?,?,?,?,?,?)`,
-			school, r.FormValue("name"), addr, formFloat(lon, 0), formFloat(lat, 0), now)
+		doc["create_time"] = timefmt.Now()
+		_, err = a.DB.InsertAuto("ev_campus", "id", doc)
 	} else {
-		_, err = a.DB.Exec(`UPDATE ev_campus SET school_id=?,name=?,address=?,longitude=?,latitude=? WHERE id=?`,
-			school, r.FormValue("name"), addr, formFloat(lon, 0), formFloat(lat, 0), id)
+		_, err = a.DB.Set("ev_campus", bson.M{"id": id64(id)}, doc)
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/campuses", "保存失败："+err.Error(), false)
@@ -472,19 +441,21 @@ func (a *Admin) AdminSpeedPeriods(w http.ResponseWriter, r *http.Request) {
 	d.ListURL = "/admin/speed-periods"
 	d.NewURL = "/admin/speed-periods/new"
 	d.Headers = []string{"ID", "名称", "校区", "星期", "开始", "结束", "限速", "启用"}
-	rows, _ := a.DB.Query(`SELECT sp.id,sp.name,COALESCE(c.name,'全部'),sp.days_of_week,sp.start_time,sp.end_time,sp.max_speed,sp.enabled FROM ev_speed_period sp LEFT JOIN ev_campus c ON sp.campus_id=c.id ORDER BY sp.id LIMIT 200`)
-	for rows.Next() {
-		var id, max, en int
-		var name, campus, days, st, et string
-		_ = rows.Scan(&id, &name, &campus, &days, &st, &et, &max, &en)
+	for _, doc := range a.docs("ev_speed_period", bson.M{}, bson.D{{Key: "id", Value: 1}}, 200) {
+		id := di(doc, "id")
+		campus := "全部"
+		if di(doc, "campus_id") > 0 {
+			if name := a.nameOf("ev_campus", "id", di(doc, "campus_id"), "name"); name != "" {
+				campus = name
+			}
+		}
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/speed-periods/edit?id=%d">编辑</a>`, id)
-		acts += deleteConfirmForm("/admin/speed-periods/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/speed-periods/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.Itoa(id)), h(name), h(campus), h(days), h(st), h(et), h(strconv.Itoa(max)), h(strconv.Itoa(en))},
+			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(campus), h(ds(doc, "days_of_week")), h(docClock(doc, "start_time")), h(docClock(doc, "end_time")), h(strconv.FormatInt(di(doc, "max_speed"), 10)), h(strconv.FormatInt(di(doc, "enabled"), 10))},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	a.applyFlash(&d, r)
 	a.renderPage(w, "crud_list", d)
 }
@@ -512,19 +483,17 @@ func (a *Admin) AdminSpeedPeriodSave(w http.ResponseWriter, r *http.Request) {
 		maxSp = r.FormValue("max")
 	}
 	enabled := formInt(r.FormValue("enabled"), 1)
-	var campusID sql.NullInt64
-	if cid := strings.TrimSpace(r.FormValue("campus_id")); cid != "" {
-		campusID = formInt64(cid)
+	doc := bson.M{
+		"campus_id": formNull(r.FormValue("campus_id")), "name": name, "days_of_week": days,
+		"start_time": start, "end_time": end, "max_speed": formInt(maxSp, 20), "enabled": enabled,
 	}
 	id := r.FormValue("id")
-	now := timefmt.Now()
 	var err error
 	if id == "" {
-		_, err = a.DB.Exec(`INSERT INTO ev_speed_period (campus_id,name,days_of_week,start_time,end_time,max_speed,enabled,create_time) VALUES (?,?,?,?,?,?,?,?)`,
-			campusID, name, days, start, end, formInt(maxSp, 20), enabled, now)
+		doc["create_time"] = timefmt.Now()
+		_, err = a.DB.InsertAuto("ev_speed_period", "id", doc)
 	} else {
-		_, err = a.DB.Exec(`UPDATE ev_speed_period SET campus_id=?,name=?,days_of_week=?,start_time=?,end_time=?,max_speed=?,enabled=? WHERE id=?`,
-			campusID, name, days, start, end, formInt(maxSp, 20), enabled, id)
+		_, err = a.DB.Set("ev_speed_period", bson.M{"id": id64(id)}, doc)
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/speed-periods", "保存失败："+err.Error(), false)
@@ -538,6 +507,6 @@ func (a *Admin) AdminSpeedPeriodDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.Exec(`DELETE FROM ev_speed_period WHERE id=?`, r.FormValue("id"))
+	_, _ = a.DB.DeleteOne("ev_speed_period", bson.M{"id": id64(r.FormValue("id"))})
 	redirectList(w, r, "/admin/speed-periods", "已删除", true)
 }

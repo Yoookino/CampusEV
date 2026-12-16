@@ -4,20 +4,21 @@ import (
 	"campus-ev/internal/auth"
 	"campus-ev/internal/labels"
 	"campus-ev/web"
-	"database/sql"
+	"campus-ev/internal/store"
 	"fmt"
 	"html/template"
-	"strings"
 	"io/fs"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
+	"go.mongodb.org/mongo-driver/bson"
 	"golang.org/x/crypto/bcrypt"
 )
 
 type Admin struct {
-	DB    *sql.DB
+	DB    *store.DB
 	Store *auth.AdminStore
 	tpl   *template.Template
 	css   string
@@ -75,7 +76,7 @@ type MaintAppoint struct {
 	ID, No, Customer, Phone, Status, Time string
 }
 
-func New(db *sql.DB, store *auth.AdminStore) (*Admin, error) {
+func New(db *store.DB, sessions *auth.AdminStore) (*Admin, error) {
 	cssBytes, _ := fs.ReadFile(web.FS, "static/admin.css")
 	sub, err := fs.Sub(web.FS, "templates")
 	if err != nil {
@@ -87,7 +88,7 @@ func New(db *sql.DB, store *auth.AdminStore) (*Admin, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Admin{DB: db, Store: store, tpl: tpl, css: string(cssBytes)}, nil
+	return &Admin{DB: db, Store: sessions, tpl: tpl, css: string(cssBytes)}, nil
 }
 
 func (a *Admin) base(sess auth.AdminSession) PageData {
@@ -175,17 +176,15 @@ func (a *Admin) LoginGet(w http.ResponseWriter, r *http.Request) {
 func (a *Admin) LoginPost(w http.ResponseWriter, r *http.Request) {
 	user := r.FormValue("username")
 	pass := r.FormValue("password")
-	var id int64
-	var hash string
-	err := a.DB.QueryRow(`SELECT id,password FROM ev_admin WHERE username=?`, user).Scan(&id, &hash)
+	adminDoc := a.one("ev_admin", bson.M{"username": user})
 	d := a.base(auth.AdminSession{})
 	d.CSS = template.CSS(a.css)
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(hash), []byte(pass)) != nil {
+	if adminDoc == nil || bcrypt.CompareHashAndPassword([]byte(ds(adminDoc, "password")), []byte(pass)) != nil {
 		d.Error = "用户名或密码错误"
 		_ = a.tpl.ExecuteTemplate(w, "login.html", d)
 		return
 	}
-	tok, _ := a.Store.Create(id, user)
+	tok, _ := a.Store.Create(di(adminDoc, "id"), user)
 	auth.SetAdminCookie(w, tok)
 	http.Redirect(w, r, "/admin", http.StatusFound)
 }
@@ -206,55 +205,40 @@ func (a *Admin) Dashboard(w http.ResponseWriter, r *http.Request) {
 	d := a.base(sess)
 	d.Title = "数据看板"
 	d.Nav = "dashboard"
-	var cars, freeCars, stations, piles, freePiles, users, todayOrders int
-	var revenue float64
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_vehicle`).Scan(&cars)
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_vehicle WHERE status=1`).Scan(&freeCars)
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_station`).Scan(&stations)
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_pile`).Scan(&piles)
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_pile WHERE pile_state=3`).Scan(&freePiles)
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM sys_user`).Scan(&users)
-	today := time.Now().Format("2006-01-02")
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_charging_order WHERE DATE(create_time)=?`, today).Scan(&todayOrders)
-	_ = a.DB.QueryRow(`SELECT COALESCE(SUM(payment_amount),0) FROM ev_charging_order WHERE order_type=3`).Scan(&revenue)
+	cars := int(a.count("ev_vehicle", bson.M{}))
+	freeCars := int(a.count("ev_vehicle", bson.M{"status": 1}))
+	stations := int(a.count("ev_station", bson.M{}))
+	piles := int(a.count("ev_pile", bson.M{}))
+	freePiles := int(a.count("ev_pile", bson.M{"pile_state": 3}))
+	users := int(a.count("sys_user", bson.M{}))
+	todayStart := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 0, 0, 0, 0, time.Local)
+	todayOrders := int(a.count("ev_charging_order", bson.M{"create_time": bson.M{"$gte": todayStart}}))
+	revenue := a.DB.Sum("ev_charging_order", "payment_amount", bson.M{"order_type": 3})
 	d.Stats = []StatCard{
 		{"车辆总数", strconv.Itoa(cars)}, {"空闲车辆", strconv.Itoa(freeCars)},
 		{"充电站", strconv.Itoa(stations)}, {"充电桩", strconv.Itoa(piles)},
 		{"空闲桩", strconv.Itoa(freePiles)}, {"注册用户", strconv.Itoa(users)},
 		{"今日充电订单", strconv.Itoa(todayOrders)}, {"累计营收(元)", fmt.Sprintf("%.2f", revenue)},
 	}
-	rows, _ := a.DB.Query(`SELECT order_no,total_amount,order_type FROM ev_charging_order ORDER BY order_id DESC LIMIT 10`)
-	for rows.Next() {
-		var no string
-		var amt float64
-		var ot int
-		_ = rows.Scan(&no, &amt, &ot)
-		d.ChargeOrders = append(d.ChargeOrders, OrderRow{no, fmt.Sprintf("%.2f", amt), labels.ChargingOrderType(ot)})
+	for _, doc := range a.docs("ev_charging_order", bson.M{}, bson.D{{Key: "order_id", Value: -1}}, 10) {
+		d.ChargeOrders = append(d.ChargeOrders, OrderRow{ds(doc, "order_no"), fmt.Sprintf("%.2f", df(doc, "total_amount")), labels.ChargingOrderType(int(di(doc, "order_type")))})
 	}
-	_ = rows.Close()
-	rrows, _ := a.DB.Query(`SELECT ride_no,amount,status FROM ev_ride_order ORDER BY ride_id DESC LIMIT 10`)
-	for rrows.Next() {
-		var no string
-		var amt float64
-		var st int
-		_ = rrows.Scan(&no, &amt, &st)
-		d.RideOrders = append(d.RideOrders, OrderRow{no, fmt.Sprintf("%.2f", amt), labels.RideStatus(st)})
+	for _, doc := range a.docs("ev_ride_order", bson.M{}, bson.D{{Key: "ride_id", Value: -1}}, 10) {
+		d.RideOrders = append(d.RideOrders, OrderRow{ds(doc, "ride_no"), fmt.Sprintf("%.2f", df(doc, "amount")), labels.RideStatus(int(di(doc, "status")))})
 	}
-	_ = rrows.Close()
-	brows, _ := a.DB.Query(`SELECT s.station_name, COUNT(*) c FROM ev_pile p JOIN ev_station s ON p.station_id=s.station_id GROUP BY s.station_id`)
 	maxC := 1
-	type bar struct{ l string; c int }
+	type bar struct {
+		l string
+		c int
+	}
 	var bars []bar
-	for brows.Next() {
-		var l string
-		var c int
-		_ = brows.Scan(&l, &c)
+	for _, st := range a.docs("ev_station", bson.M{}, bson.D{{Key: "station_id", Value: 1}}, 0) {
+		c := int(a.count("ev_pile", bson.M{"station_id": di(st, "station_id")}))
 		if c > maxC {
 			maxC = c
 		}
-		bars = append(bars, bar{l, c})
+		bars = append(bars, bar{ds(st, "station_name"), c})
 	}
-	_ = brows.Close()
 	for _, b := range bars {
 		d.BarData = append(d.BarData, BarItem{b.l, b.c, b.c * 100 / maxC})
 	}

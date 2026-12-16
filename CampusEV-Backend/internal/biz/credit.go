@@ -1,29 +1,34 @@
 package biz
 
 import (
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
-func EnsureCreditAccount(db *sql.DB, uid int64) (score int, err error) {
+func EnsureCreditAccount(db *store.DB, uid int64) (score int, err error) {
 	now := time.Now().In(time.Local)
 	year := CurrentAcademicYear(now)
-	var ay string
-	err = db.QueryRow(`SELECT score, academic_year FROM ev_credit_account WHERE user_id=?`, uid).Scan(&score, &ay)
-	if err == sql.ErrNoRows {
-		_, err = db.Exec(`INSERT INTO ev_credit_account (user_id,score,academic_year,updated_at) VALUES (?,100,?,?)`, uid, year, timefmt.Now())
+	doc, err := db.FindOne("ev_credit_account", bson.M{"user_id": uid})
+	if err == store.ErrNoDocuments {
+		err = db.Insert("ev_credit_account", bson.M{"_id": uid, "user_id": uid, "score": 100, "academic_year": year, "updated_at": timefmt.Now()})
 		return 100, err
 	}
 	if err != nil {
 		return
 	}
+	score = int(store.Int64(doc, "score"))
+	ay := store.Str(doc, "academic_year")
 	if ay != year {
 		before := score
 		score = 100
-		_, _ = db.Exec(`UPDATE ev_credit_account SET score=100, academic_year=?, updated_at=? WHERE user_id=?`, year, timefmt.Now(), uid)
-		_, _ = db.Exec(`INSERT INTO ev_credit_log (user_id,change_amount,before_score,after_score,type,reason,operator,create_time) VALUES (?,?,?,?,3,'新学年学分重置','系统',?)`,
-			uid, score-before, before, score, timefmt.Now())
+		_, _ = db.Set("ev_credit_account", bson.M{"user_id": uid}, bson.M{"score": 100, "academic_year": year, "updated_at": timefmt.Now()})
+		_, _ = db.InsertAuto("ev_credit_log", "id", bson.M{
+			"user_id": uid, "change_amount": score - before, "before_score": before, "after_score": score,
+			"type": 3, "reason": "新学年学分重置", "operator": "系统", "create_time": timefmt.Now(),
+		})
 	}
 	return score, nil
 }
@@ -38,17 +43,25 @@ func CreditStatus(score int) (status, statusLabel string) {
 	return "normal", "正常"
 }
 
-func LearnPointsTodayMonth(db *sql.DB, uid int64, now time.Time) (today, month int, err error) {
+func LearnPointsTodayMonth(db *store.DB, uid int64, now time.Time) (today, month int, err error) {
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
-	_ = db.QueryRow(`SELECT COALESCE(SUM(points),0) FROM ev_learning_record WHERE user_id=? AND create_time>=?`, uid, dayStart).Scan(&today)
-	_ = db.QueryRow(`SELECT COALESCE(SUM(points),0) FROM ev_learning_record WHERE user_id=? AND create_time>=?`, uid, monthStart).Scan(&month)
+	docs, err := db.Find("ev_learning_record", bson.M{"user_id": uid, "create_time": bson.M{"$gte": monthStart}}, nil, 0, 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, doc := range docs {
+		p := int(store.Int64(doc, "points"))
+		month += p
+		if t, ok := store.TimeVal(doc, "create_time"); ok && !t.Before(dayStart) {
+			today += p
+		}
+	}
 	return
 }
 
-func VideoLearnedToday(db *sql.DB, uid, videoID int64, now time.Time) bool {
+func VideoLearnedToday(db *store.DB, uid, videoID int64, now time.Time) bool {
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	var n int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM ev_learning_record WHERE user_id=? AND video_id=? AND create_time>=?`, uid, videoID, dayStart).Scan(&n)
+	n, _ := db.Count("ev_learning_record", bson.M{"user_id": uid, "video_id": videoID, "create_time": bson.M{"$gte": dayStart}})
 	return n > 0
 }

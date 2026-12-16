@@ -448,7 +448,7 @@ extension APIClient {
     }
 
     func switchCampus(campusId: Int) async throws {
-        let _: DataIntResponse = try await send("/user/campus/switch", method: "POST", json: ["campusId": campusId])
+        let _: AckResponse = try await send("/user/campus/switch", method: "POST", json: ["campusId": campusId])
     }
 
     // MARK: 钱包
@@ -553,7 +553,7 @@ extension APIClient {
     }
 
     func submitRealName(_ body: [String: Any]) async throws {
-        let _: DataIntResponse = try await send("/realname/submit", method: "POST", json: body)
+        let _: AckResponse = try await send("/realname/submit", method: "POST", json: body)
     }
 
     func licenseMe() async throws -> DriverLicenseInfo? {
@@ -562,7 +562,7 @@ extension APIClient {
     }
 
     func submitLicense(_ body: [String: Any]) async throws {
-        let _: DataIntResponse = try await send("/license/submit", method: "POST", json: body)
+        let _: AckResponse = try await send("/license/submit", method: "POST", json: body)
     }
 
     // MARK: RFID / 私人车
@@ -573,7 +573,7 @@ extension APIClient {
     }
 
     func applyRfidPass(passNo: String, remark: String = "") async throws {
-        let _: DataIntResponse = try await send(
+        let _: AckResponse = try await send(
             "/rfid/passes/apply",
             method: "POST",
             json: ["passNo": passNo, "remark": remark]
@@ -611,7 +611,7 @@ extension APIClient {
         color: String,
         vin: String
     ) async throws {
-        let _: DataIntResponse = try await send(
+        let _: AckResponse = try await send(
             "/private-vehicles",
             method: "POST",
             json: [

@@ -4,20 +4,16 @@ import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/response"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
-)
 
-func bizRideBrakeRated(db *sql.DB, rideID int64) bool {
-	var n int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM ev_brake_rating WHERE ride_id=?`, rideID).Scan(&n)
-	return n > 0
-}
+	"go.mongodb.org/mongo-driver/bson"
+)
 
 func (a *API) DispatchOverview(w http.ResponseWriter, r *http.Request) {
 	uid, ok := a.requireUser(w, r)
@@ -59,28 +55,23 @@ func (a *API) SwapCabinets(w http.ResponseWriter, r *http.Request) {
 			campusID = v
 		}
 	}
-	rows, err := a.DB.Query(`SELECT c.id,c.cabinet_no,c.name,c.campus_id,c.station_id,c.address,c.longitude,c.latitude,c.status,
-		(SELECT COUNT(*) FROM ev_battery b WHERE b.cabinet_id=c.id AND b.status IN (1,3) AND b.vehicle_id IS NULL AND b.soc>=80 AND b.health>=70) AS ready
-		FROM ev_swap_cabinet c WHERE c.campus_id=? ORDER BY c.id`, campusID)
+	docs, err := a.DB.Find("ev_swap_cabinet", bson.M{"campus_id": campusID}, bson.D{{Key: "id", Value: 1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id, campus, status, ready int
-		var no, name, addr string
-		var station sql.NullInt64
-		var lon, lat float64
-		_ = rows.Scan(&id, &no, &name, &campus, &station, &addr, &lon, &lat, &status, &ready)
-		var st any
-		if station.Valid {
-			st = station.Int64
-		}
+	for _, c := range docs {
+		ready := a.count("ev_battery", bson.M{
+			"cabinet_id": store.Int64(c, "id"), "status": bson.M{"$in": []int{1, 3}},
+			"vehicle_id": nil, "soc": bson.M{"$gte": 80}, "health": bson.M{"$gte": 70},
+		})
+		status := int(store.Int64(c, "status"))
 		list = append(list, map[string]any{
-			"id": id, "cabinetNo": no, "name": name, "campusId": campus, "stationId": st,
-			"address": addr, "longitude": lon, "latitude": lat, "status": status, "readyCount": ready,
+			"id": store.Int64(c, "id"), "cabinetNo": store.Str(c, "cabinet_no"), "name": store.Str(c, "name"),
+			"campusId": store.Int64(c, "campus_id"), "stationId": anyID(c, "station_id"),
+			"address": store.Str(c, "address"), "longitude": store.Float(c, "longitude"), "latitude": store.Float(c, "latitude"),
+			"status": status, "readyCount": ready,
 			"statusLabel": map[bool]string{true: "运行中", false: "停用"}[status == 1],
 		})
 	}
@@ -92,34 +83,42 @@ func (a *API) SwapVehicles(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	nowRows := []map[string]any{}
-	rows, err := a.DB.Query(`SELECT car_id,car_name,license_tag,plate_nature,battery_soc,status FROM ev_vehicle
-		WHERE (plate_nature=2 AND owner_user_id=?)
-		   OR (rent_user_id=? AND rent_expire_time IS NOT NULL AND rent_expire_time>NOW())
-		   OR car_id IN (SELECT car_id FROM ev_ride_order WHERE user_id=? AND status=1)
-		ORDER BY car_id`, uid, uid, uid)
+	now := time.Now()
+	rides, _ := a.DB.Find("ev_ride_order", bson.M{"user_id": uid, "status": 1}, nil, 0, 0)
+	rideIDs := []int64{}
+	for _, ride := range rides {
+		rideIDs = append(rideIDs, store.Int64(ride, "car_id"))
+	}
+	filter := bson.M{"$or": []bson.M{
+		{"plate_nature": 2, "owner_user_id": uid},
+		{"rent_user_id": uid, "rent_expire_time": bson.M{"$gt": now}},
+	}}
+	if len(rideIDs) > 0 {
+		filter["$or"] = append(filter["$or"].([]bson.M), bson.M{"car_id": bson.M{"$in": rideIDs}})
+	}
+	docs, err := a.DB.Find("ev_vehicle", filter, bson.D{{Key: "car_id", Value: 1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, nature, soc, status int
-		var name, lic string
-		_ = rows.Scan(&id, &name, &lic, &nature, &soc, &status)
-		_, liveSOC, _ := biz.EnsureVehicleBattery(a.DB, int64(id))
+	nowRows := []map[string]any{}
+	for _, doc := range docs {
+		id := store.Int64(doc, "car_id")
+		soc := int(store.Int64(doc, "battery_soc"))
+		_, liveSOC, _ := biz.EnsureVehicleBattery(a.DB, id)
 		if liveSOC > 0 {
 			soc = liveSOC
 		}
 		fee := biz.SwapFee
 		pay := "BALANCE"
-		if biz.UserEffectiveMonthlyRent(a.DB, uid, int64(id), time.Now()) {
+		if biz.UserEffectiveMonthlyRent(a.DB, uid, id, now) {
 			fee = 0
 			pay = "RENT"
 		}
+		nature := int(store.Int64(doc, "plate_nature"))
 		nowRows = append(nowRows, map[string]any{
-			"carId": id, "carName": name, "licenseTag": lic, "plateNature": nature,
-			"plateNatureLabel": labels.PlateNature(nature), "batterySoc": soc, "status": status,
+			"carId": id, "carName": store.Str(doc, "car_name"), "licenseTag": store.Str(doc, "license_tag"), "plateNature": nature,
+			"plateNatureLabel": labels.PlateNature(nature), "batterySoc": soc, "status": store.Int64(doc, "status"),
 			"suggestSwap": soc < 40, "amount": fee, "paymentMethod": pay,
 		})
 	}
@@ -152,33 +151,26 @@ func (a *API) SwapRecords(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := a.DB.Query(`SELECT s.swap_id,s.swap_no,s.vehicle_id,v.car_name,v.license_tag,s.cabinet_id,c.name,s.old_battery_id,s.new_battery_id,s.amount,s.payment_method,s.swap_time
-		FROM ev_battery_swap s
-		JOIN ev_vehicle v ON s.vehicle_id=v.car_id
-		LEFT JOIN ev_swap_cabinet c ON s.cabinet_id=c.id
-		WHERE s.user_id=? ORDER BY s.swap_id DESC`, uid)
+	docs, err := a.DB.Find("ev_battery_swap", bson.M{"user_id": uid}, bson.D{{Key: "swap_id", Value: -1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id, carID, oldID, newID int
-		var cabID sql.NullInt64
-		var no, cname, lic, cabName, pay string
-		var amount float64
-		var st sql.NullTime
-		_ = rows.Scan(&id, &no, &carID, &cname, &lic, &cabID, &cabName, &oldID, &newID, &amount, &pay, &st)
-		var cab any
-		if cabID.Valid {
-			cab = cabID.Int64
+	for _, s := range docs {
+		car, _ := a.one("ev_vehicle", bson.M{"car_id": store.Int64(s, "vehicle_id")})
+		cabName := ""
+		if store.Has(s, "cabinet_id") {
+			cabName = store.NameOf(a.DB, "ev_swap_cabinet", "id", store.Int64(s, "cabinet_id"), "name")
 		}
+		pay := store.Str(s, "payment_method")
 		list = append(list, map[string]any{
-			"swapId": id, "swapNo": no, "carId": carID, "carName": cname, "licenseTag": lic,
-			"cabinetId": cab, "cabinetName": cabName, "oldBatteryId": oldID, "newBatteryId": newID,
-			"amount": amount, "paymentMethod": pay, "paymentMethodLabel": labels.PaymentMethodLabel(pay),
-			"swapTime": timefmt.Format(st.Time),
+			"swapId": store.Int64(s, "swap_id"), "swapNo": store.Str(s, "swap_no"), "carId": store.Int64(s, "vehicle_id"),
+			"carName": store.Str(car, "car_name"), "licenseTag": store.Str(car, "license_tag"),
+			"cabinetId": anyID(s, "cabinet_id"), "cabinetName": cabName,
+			"oldBatteryId": store.Int64(s, "old_battery_id"), "newBatteryId": store.Int64(s, "new_battery_id"),
+			"amount": store.Float(s, "amount"), "paymentMethod": pay, "paymentMethodLabel": labels.PaymentMethodLabel(pay),
+			"swapTime": fmtDocTime(s, "swap_time"),
 		})
 	}
 	response.OK(w, "", list)
@@ -216,20 +208,21 @@ func (a *API) BrakeRating(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "请给出 1 到 5 分的刹车评分")
 		return
 	}
-	var carID int64
-	var status int
-	err := a.DB.QueryRow(`SELECT car_id, status FROM ev_ride_order WHERE ride_id=? AND user_id=?`, body.RideID, uid).Scan(&carID, &status)
-	if err != nil || (status != 2 && status != 3) {
+	ride, found := a.one("ev_ride_order", bson.M{"ride_id": body.RideID, "user_id": uid})
+	status := int(store.Int64(ride, "status"))
+	if !found || (status != 2 && status != 3) {
 		response.BizErr(w, "仅已还车订单可评价刹车")
 		return
 	}
-	if bizRideBrakeRated(a.DB, body.RideID) {
+	if biz.RideBrakeRated(a.DB, body.RideID) {
 		response.BizErr(w, "该订单已评价")
 		return
 	}
-	comment := strings.TrimSpace(body.Comment)
-	_, err = a.DB.Exec(`INSERT INTO ev_brake_rating (user_id,car_id,ride_id,score,comment,create_time) VALUES (?,?,?,?,?,?)`,
-		uid, carID, body.RideID, body.Score, comment, timefmt.Now())
+	carID := store.Int64(ride, "car_id")
+	_, err := a.DB.InsertAuto("ev_brake_rating", "id", bson.M{
+		"user_id": uid, "car_id": carID, "ride_id": body.RideID, "score": body.Score,
+		"comment": strings.TrimSpace(body.Comment), "create_time": timefmt.Now(),
+	})
 	if err != nil {
 		response.BizErr(w, "评价失败")
 		return
@@ -243,41 +236,33 @@ func (a *API) MaintPlans(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.requireUser(w, r); !ok {
 		return
 	}
-	stationID := r.URL.Query().Get("stationId")
-	q := `SELECT id,station_id,plan_name,maintenance_type,price,duration FROM ev_maintenance_plan`
-	args := []any{}
-	if stationID != "" {
-		q += ` WHERE station_id=?`
-		args = append(args, stationID)
+	filter := bson.M{}
+	if stationID := r.URL.Query().Get("stationId"); stationID != "" {
+		if v, err := strconv.ParseInt(stationID, 10, 64); err == nil {
+			filter["station_id"] = v
+		}
 	}
-	q += ` ORDER BY station_id,id`
-	rows, err := a.DB.Query(q, args...)
+	docs, err := a.DB.Find("ev_maintenance_plan", filter, bson.D{{Key: "station_id", Value: 1}, {Key: "id", Value: 1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id, sid, mt, dur int
-		var name string
-		var price float64
-		_ = rows.Scan(&id, &sid, &name, &mt, &price, &dur)
+	for _, doc := range docs {
+		mt := int(store.Int64(doc, "maintenance_type"))
 		typeLabel := "常规保养"
 		if mt == 1 {
 			typeLabel = "车辆维修"
 		}
 		list = append(list, map[string]any{
-			"id": id, "stationId": sid, "planName": name, "maintenanceType": mt,
-			"maintenanceTypeLabel": typeLabel, "price": price, "duration": dur,
+			"id": store.Int64(doc, "id"), "stationId": store.Int64(doc, "station_id"), "planName": store.Str(doc, "plan_name"),
+			"maintenanceType": mt, "maintenanceTypeLabel": typeLabel, "price": store.Float(doc, "price"), "duration": store.Int64(doc, "duration"),
 		})
 	}
 	response.OK(w, "", list)
 }
 
-func (a *API) MaintStart(w http.ResponseWriter, r *http.Request) {
-	a.maintAdvance(w, r, 1)
-}
+func (a *API) MaintStart(w http.ResponseWriter, r *http.Request) { a.maintAdvance(w, r, 1) }
 func (a *API) MaintFinish(w http.ResponseWriter, r *http.Request) {
 	a.maintAdvance(w, r, 2)
 }

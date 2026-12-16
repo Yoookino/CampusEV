@@ -5,6 +5,7 @@ import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/media"
 	"campus-ev/internal/response"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"crypto/rand"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"go.mongodb.org/mongo-driver/bson"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -27,9 +29,7 @@ func (a *API) SMSCaptcha(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "手机号不能为空")
 		return
 	}
-	var uid int64
-	err := a.DB.QueryRow(`SELECT user_id FROM sys_user WHERE phonenumber=?`, phone).Scan(&uid)
-	if err != nil {
+	if !a.DB.Exists("sys_user", bson.M{"phonenumber": phone}) {
 		response.BizErr(w, "用户不存在")
 		return
 	}
@@ -50,8 +50,7 @@ func (a *API) SMSCaptchaNoReg(w http.ResponseWriter, r *http.Request) {
 func (a *API) saveSMS(phone string) string {
 	n, _ := rand.Int(rand.Reader, big.NewInt(900000))
 	code := fmt.Sprintf("%06d", n.Int64()+100000)
-	exp := time.Now().Add(5 * time.Minute)
-	_, _ = a.DB.Exec(`INSERT INTO ev_sms_code (phone,code,expire_time,used) VALUES (?,?,?,0)`, phone, code, exp)
+	_ = a.DB.SaveSMS(phone, code, 5*time.Minute)
 	return code
 }
 
@@ -71,35 +70,21 @@ func (a *API) SMSLogin(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "参数错误")
 		return
 	}
-	if !a.checkSMS(body.Mobile, body.SMSCode) {
+	if !a.DB.CheckSMS(body.Mobile, body.SMSCode) {
 		response.BizErr(w, "验证码错误或已失效")
 		return
 	}
-	var uid int64
-	err := a.DB.QueryRow(`SELECT user_id FROM sys_user WHERE phonenumber=?`, body.Mobile).Scan(&uid)
-	if err != nil {
+	user, ok := a.one("sys_user", bson.M{"phonenumber": body.Mobile})
+	if !ok {
 		response.BizErr(w, "用户不存在")
 		return
 	}
-	token, err := auth.IssueToken(a.JWTSecret, uid)
+	token, err := auth.IssueToken(a.JWTSecret, store.Int64(user, "user_id"))
 	if err != nil {
 		response.BizErr(w, "登录失败")
 		return
 	}
 	response.TokenLogin(w, token)
-}
-
-func (a *API) checkSMS(phone, code string) bool {
-	var id int64
-	var exp time.Time
-	var used int
-	err := a.DB.QueryRow(`SELECT id,expire_time,used FROM ev_sms_code WHERE phone=? AND code=? ORDER BY id DESC LIMIT 1`,
-		phone, code).Scan(&id, &exp, &used)
-	if err != nil || used == 1 || time.Now().After(exp) {
-		return false
-	}
-	_, _ = a.DB.Exec(`UPDATE ev_sms_code SET used=1 WHERE id=?`, id)
-	return true
 }
 
 type registerBody struct {
@@ -127,13 +112,11 @@ func (a *API) Register(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "密码长度需为6-20位")
 		return
 	}
-	if strings.TrimSpace(body.Captcha) == "" || !a.checkSMS(phone, strings.TrimSpace(body.Captcha)) {
+	if strings.TrimSpace(body.Captcha) == "" || !a.DB.CheckSMS(phone, strings.TrimSpace(body.Captcha)) {
 		response.BizErr(w, "验证码错误或已过期")
 		return
 	}
-	var exists int
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM sys_user WHERE phonenumber=?`, phone).Scan(&exists)
-	if exists > 0 {
+	if a.DB.Exists("sys_user", bson.M{"phonenumber": phone}) {
 		response.BizErr(w, "该手机号已注册")
 		return
 	}
@@ -145,14 +128,12 @@ func (a *API) Register(w http.ResponseWriter, r *http.Request) {
 	if campusID == 0 {
 		campusID = 1
 	}
-	err := a.DB.QueryRow(`SELECT name FROM ev_school WHERE id=?`, schoolID).Scan(new(string))
-	if err != nil {
+	if !a.DB.Exists("ev_school", bson.M{"id": schoolID}) {
 		response.BizErr(w, "校区不存在")
 		return
 	}
-	var campusSchool int64
-	err = a.DB.QueryRow(`SELECT school_id FROM ev_campus WHERE id=?`, campusID).Scan(&campusSchool)
-	if err != nil || campusSchool != schoolID {
+	campus, ok := a.one("ev_campus", bson.M{"id": campusID})
+	if !ok || store.Int64(campus, "school_id") != schoolID {
 		response.BizErr(w, "校区不存在")
 		return
 	}
@@ -162,16 +143,17 @@ func (a *API) Register(w http.ResponseWriter, r *http.Request) {
 	}
 	hash, _ := bcrypt.GenerateFromPassword([]byte(pwd), bcrypt.DefaultCost)
 	now := timefmt.Now()
-	res, err := a.DB.Exec(`INSERT INTO sys_user (user_name,nick_name,phonenumber,password,avatar,school_id,campus_id,create_time) VALUES (?,?,?,?,?,?,?,?)`,
-		phone, nick, phone, string(hash), media.SeedPath("avatar-default.jpg"), schoolID, campusID, now)
+	uid, err := a.DB.InsertAuto("sys_user", "user_id", bson.M{
+		"user_name": phone, "nick_name": nick, "phonenumber": phone, "password": string(hash),
+		"avatar": media.SeedPath("avatar-default.jpg"), "email": "", "sex": "0", "status": "0",
+		"school_id": schoolID, "campus_id": campusID, "create_time": now,
+	})
 	if err != nil {
 		response.BizErr(w, "注册失败")
 		return
 	}
-	uid, _ := res.LastInsertId()
 	_ = biz.EnsureWallet(a.DB, uid)
-	year := biz.CurrentAcademicYear(time.Now().In(time.Local))
-	_, _ = a.DB.Exec(`INSERT INTO ev_credit_account (user_id,score,academic_year,updated_at) VALUES (?,100,?,?) ON DUPLICATE KEY UPDATE user_id=user_id`, uid, year, now)
+	_, _ = biz.EnsureCreditAccount(a.DB, uid)
 	token, err := auth.IssueToken(a.JWTSecret, uid)
 	if err != nil {
 		response.BizErr(w, "注册失败")
@@ -191,15 +173,12 @@ func (a *API) PasswordLogin(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "参数错误")
 		return
 	}
-	var uid int64
-	var pwd string
-	err := a.DB.QueryRow(`SELECT user_id,password FROM sys_user WHERE phonenumber=? OR user_name=? LIMIT 1`,
-		body.Username, body.Username).Scan(&uid, &pwd)
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(pwd), []byte(body.Password)) != nil {
+	user, ok := a.one("sys_user", bson.M{"$or": []bson.M{{"phonenumber": body.Username}, {"user_name": body.Username}}})
+	if !ok || bcrypt.CompareHashAndPassword([]byte(store.Str(user, "password")), []byte(body.Password)) != nil {
 		response.BizErr(w, "用户名或密码错误")
 		return
 	}
-	token, _ := auth.IssueToken(a.JWTSecret, uid)
+	token, _ := auth.IssueToken(a.JWTSecret, store.Int64(user, "user_id"))
 	response.TokenLogin(w, token)
 }
 
@@ -208,38 +187,28 @@ func (a *API) GetInfo(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var u struct {
-		UserID      int64
-		UserName    string
-		NickName    string
-		Phonenumber string
-		Avatar      string
-		Email       string
-		Sex         string
-		CreateTime  time.Time
-	}
-	var schoolID, campusID int64
-	err := a.DB.QueryRow(`SELECT user_id,user_name,nick_name,phonenumber,avatar,email,sex,create_time,school_id,campus_id FROM sys_user WHERE user_id=?`, uid).
-		Scan(&u.UserID, &u.UserName, &u.NickName, &u.Phonenumber, &u.Avatar, &u.Email, &u.Sex, &u.CreateTime, &schoolID, &campusID)
-	if err != nil {
+	user, found := a.one("sys_user", bson.M{"user_id": uid})
+	if !found {
 		response.BizErr(w, "用户不存在")
 		return
 	}
 	biz.ProcessPendingAutoReviews(a.DB, uid)
-	var campusName string
-	_ = a.DB.QueryRow(`SELECT name FROM ev_campus WHERE id=?`, campusID).Scan(&campusName)
+	campusID := store.Int64(user, "campus_id")
+	schoolID := store.Int64(user, "school_id")
+	campusName := store.NameOf(a.DB, "ev_campus", "id", campusID, "name")
 	score, _ := biz.EnsureCreditAccount(a.DB, uid)
 	_ = biz.EnsureWallet(a.DB, uid)
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	hasRent, rentVID := biz.HasActiveMonthlyRent(a.DB, uid)
-	var rentV any = nil
+	var rentV any
 	if hasRent {
 		rentV = rentVID
 	}
+	ct, _ := store.TimeVal(user, "create_time")
 	response.GetInfoExtended(w, map[string]any{
-		"userId": u.UserID, "userName": u.UserName, "nickName": u.NickName,
-		"phonenumber": u.Phonenumber, "avatar": u.Avatar, "email": u.Email,
-		"sex": u.Sex, "createTime": timefmt.Format(u.CreateTime),
+		"userId": uid, "userName": store.Str(user, "user_name"), "nickName": store.Str(user, "nick_name"),
+		"phonenumber": store.Str(user, "phonenumber"), "avatar": store.Str(user, "avatar"), "email": store.Str(user, "email"),
+		"sex": store.Str(user, "sex"), "createTime": timefmt.Format(ct),
 	}, map[string]any{
 		"schoolId": schoolID, "campusId": campusID, "campusName": campusName,
 		"realNameStatus": biz.RealNameAPIStatus(a.DB, uid),
@@ -270,7 +239,7 @@ func (a *API) UpdateAvatar(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "头像地址无效")
 		return
 	}
-	if _, err := a.DB.Exec(`UPDATE sys_user SET avatar=? WHERE user_id=?`, path, uid); err != nil {
+	if _, err := a.DB.Set("sys_user", bson.M{"user_id": uid}, bson.M{"avatar": path}); err != nil {
 		response.BizErr(w, "头像保存失败")
 		return
 	}

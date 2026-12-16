@@ -236,9 +236,10 @@
 
 ## 安全与运维（V3）
 
-- 运行时账号 `ev_app`：仅 `campus_ev` 库 DML；迁移账号 `ev_migrator` 含 DDL（见 `scripts/db_security.sql`）。
-- 配置：项目根 `.env`（`EV_DSN` / `EV_MIGRATE_DSN` / `EV_JWT_SECRET` 等），勿提交仓库。
-- 备份：`scripts/backup.sh` → `backups/*.sql.gz`。
+- 运行时账号 `ev_app`：`campus_ev` 读写；`ev_migrator`：库管理；`ev_reader`：只读（见 `scripts/mongo_users.js`）。
+- 配置：项目根 `.env`（`EV_MONGO_URI` / `EV_REDIS_ADDR` / `EV_JWT_SECRET` 等），勿提交仓库。
+- 备份：`scripts/backup.sh` → `backups/campus_ev_*.tar.gz`，恢复用 `scripts/restore.sh`。
+- 付款锁：Redis `pay:wallet:{uid}`；最终余额仍写入 MongoDB。
 
 ---
 

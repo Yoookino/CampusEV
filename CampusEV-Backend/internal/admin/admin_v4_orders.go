@@ -3,13 +3,14 @@ package admin
 import (
 	"campus-ev/internal/labels"
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"fmt"
 	"html/template"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *Admin) ChargingOrders(w http.ResponseWriter, r *http.Request) {
@@ -26,50 +27,30 @@ func (a *Admin) ChargingOrders(w http.ResponseWriter, r *http.Request) {
 	stF := r.URL.Query().Get("status")
 	d.Filters = []FilterField{{Name: "status", Label: "状态", Value: stF, Type: "select", Options: chargingOrderTypeOpts()}}
 	d.Headers = []string{"ID", "订单号", "用户", "车牌", "站点/桩", "电量", "时长", "金额", "状态", "锁定", "创建时间"}
-	q := `SELECT o.order_id,o.order_no,u.phonenumber,v.license_tag,s.station_name,p.pile_no,o.charged_quantity,o.charging_duration,
-		o.total_amount,o.order_type,o.create_time,
-		(SELECT l.expire_at FROM ev_order_lock l WHERE l.order_type='charging' AND l.order_id=o.order_id AND l.status=1 ORDER BY l.id DESC LIMIT 1)
-		FROM ev_charging_order o
-		JOIN sys_user u ON o.user_id=u.user_id
-		JOIN ev_vehicle v ON o.car_id=v.car_id
-		JOIN ev_station s ON o.station_id=s.station_id
-		JOIN ev_pile p ON o.pile_id=p.pile_id WHERE 1=1`
-	var args []any
+	filter := bson.M{}
 	if stF != "" {
-		q += ` AND o.order_type=?`
-		args = append(args, stF)
+		filter["order_type"] = formInt(stF, 0)
 	}
-	if d.Q != "" {
-		like := "%" + d.Q + "%"
-		q += ` AND (o.order_no LIKE ? OR u.phonenumber LIKE ?)`
-		args = append(args, like, like)
-	}
-	q += ` ORDER BY o.order_id DESC LIMIT 200`
-	rows, _ := a.DB.Query(q, args...)
-	for rows.Next() {
-		var id, ot int
-		var no, phone, lic, sn, pno string
-		var qty, dur, amt float64
-		var ct time.Time
-		var lockExp sql.NullTime
-		_ = rows.Scan(&id, &no, &phone, &lic, &sn, &pno, &qty, &dur, &amt, &ot, &ct, &lockExp)
-		lockS := ""
-		if lockExp.Valid {
-			lockS = timefmt.Format(lockExp.Time)
+	for _, doc := range a.docs("ev_charging_order", filter, bson.D{{Key: "order_id", Value: -1}}, 200) {
+		phone := a.phoneOf(di(doc, "user_id"))
+		if !matchQ(d.Q, ds(doc, "order_no"), phone) {
+			continue
 		}
+		id := di(doc, "order_id")
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/charging-orders/detail?id=%d">详情</a>`, id)
 		acts += fmt.Sprintf(`<a class="btn btn-sm" href="/admin/charging-orders/edit?id=%d">编辑</a>`, id)
-		acts += deleteConfirmForm("/admin/charging-orders/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/charging-orders/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				h(strconv.Itoa(id)), h(no), h(phone), h(lic), h(sn+"/"+pno),
-				h(fmt.Sprintf("%.2f", qty)), h(fmt.Sprintf("%.2f", dur)), h(fmt.Sprintf("%.2f", amt)),
-				h(labels.ChargingOrderType(ot)), h(lockS), h(timefmt.Format(ct)),
+				h(strconv.FormatInt(id, 10)), h(ds(doc, "order_no")), h(phone), h(a.plateOf(di(doc, "car_id"))),
+				h(a.nameOf("ev_station", "station_id", di(doc, "station_id"), "station_name") + "/" + a.nameOf("ev_pile", "pile_id", di(doc, "pile_id"), "pile_no")),
+				h(fmt.Sprintf("%.2f", df(doc, "charged_quantity"))), h(fmt.Sprintf("%.2f", df(doc, "charging_duration"))),
+				h(fmt.Sprintf("%.2f", df(doc, "total_amount"))), h(labels.ChargingOrderType(int(di(doc, "order_type")))),
+				h(a.lockExpire("charging", id)), h(docTime(doc, "create_time")),
 			},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	if len(d.Rows) == 0 {
 		d.EmptyText = "暂无数据"
 	}
@@ -80,35 +61,28 @@ func (a *Admin) ChargingOrders(w http.ResponseWriter, r *http.Request) {
 func (a *Admin) chargingOrderFormFields(id int) []FormField {
 	vals := map[string]string{"order_type": "1"}
 	if id > 0 {
-		var bt, et, pt, ct sql.NullTime
-		var no, payMeth, cancelR string
-		var uid, cid, sid, pid, ot int
-		var qty, dur, est, elec, svc, total, paid float64
-		_ = a.DB.QueryRow(`SELECT order_no,user_id,car_id,station_id,pile_id,order_type,charged_quantity,charging_duration,
-			estimated_remaining_duration,electricity_cost,service_fee,total_amount,payment_amount,payment_method,
-			begin_time,end_time,payment_time,cancel_time,cancel_reason FROM ev_charging_order WHERE order_id=?`, id).Scan(
-			&no, &uid, &cid, &sid, &pid, &ot, &qty, &dur, &est, &elec, &svc, &total, &paid, &payMeth,
-			&bt, &et, &pt, &ct, &cancelR)
-		vals["order_no"] = no
-		vals["user_id"] = strconv.Itoa(uid)
-		vals["car_id"] = strconv.Itoa(cid)
-		vals["station_id"] = strconv.Itoa(sid)
-		vals["pile_id"] = strconv.Itoa(pid)
-		vals["order_type"] = strconv.Itoa(ot)
-		vals["charged_quantity"] = fmt.Sprintf("%g", qty)
-		vals["charging_duration"] = fmt.Sprintf("%g", dur)
-		vals["estimated_remaining_duration"] = fmt.Sprintf("%g", est)
-		vals["electricity_cost"] = fmt.Sprintf("%g", elec)
-		vals["service_fee"] = fmt.Sprintf("%g", svc)
-		vals["total_amount"] = fmt.Sprintf("%g", total)
-		vals["payment_amount"] = fmt.Sprintf("%g", paid)
-		vals["payment_method"] = payMeth
-		vals["cancel_reason"] = cancelR
-		vals["begin_time"] = dtLocal(bt.Time)
-		vals["end_time"] = dtLocal(et.Time)
-		vals["payment_time"] = dtLocal(pt.Time)
-		vals["cancel_time"] = dtLocal(ct.Time)
-		vals["id"] = strconv.Itoa(id)
+		if doc := a.one("ev_charging_order", bson.M{"order_id": int64(id)}); doc != nil {
+			vals["order_no"] = ds(doc, "order_no")
+			vals["user_id"] = strconv.FormatInt(di(doc, "user_id"), 10)
+			vals["car_id"] = strconv.FormatInt(di(doc, "car_id"), 10)
+			vals["station_id"] = strconv.FormatInt(di(doc, "station_id"), 10)
+			vals["pile_id"] = strconv.FormatInt(di(doc, "pile_id"), 10)
+			vals["order_type"] = strconv.FormatInt(di(doc, "order_type"), 10)
+			vals["charged_quantity"] = fmt.Sprintf("%g", df(doc, "charged_quantity"))
+			vals["charging_duration"] = fmt.Sprintf("%g", df(doc, "charging_duration"))
+			vals["estimated_remaining_duration"] = fmt.Sprintf("%g", df(doc, "estimated_remaining_duration"))
+			vals["electricity_cost"] = fmt.Sprintf("%g", df(doc, "electricity_cost"))
+			vals["service_fee"] = fmt.Sprintf("%g", df(doc, "service_fee"))
+			vals["total_amount"] = fmt.Sprintf("%g", df(doc, "total_amount"))
+			vals["payment_amount"] = fmt.Sprintf("%g", df(doc, "payment_amount"))
+			vals["payment_method"] = ds(doc, "payment_method")
+			vals["cancel_reason"] = ds(doc, "cancel_reason")
+			vals["begin_time"] = dtDoc(doc, "begin_time")
+			vals["end_time"] = dtDoc(doc, "end_time")
+			vals["payment_time"] = dtDoc(doc, "payment_time")
+			vals["cancel_time"] = dtDoc(doc, "cancel_time")
+			vals["id"] = strconv.Itoa(id)
+		}
 	}
 	return []FormField{
 		ffHidden("id", vals["id"]),
@@ -160,40 +134,25 @@ func (a *Admin) ChargingOrderDetail(w http.ResponseWriter, r *http.Request) {
 		a.renderPage(w, "detail", d)
 		return
 	}
-	var no, payMeth, cancelR string
-	var uid, cid, sid, pid, ot int
-	var qty, dur, est, elec, svc, total, paid float64
-	var bt, et, pt, ct, created sql.NullTime
-	err := a.DB.QueryRow(`SELECT order_no,user_id,car_id,station_id,pile_id,order_type,charged_quantity,charging_duration,
-		estimated_remaining_duration,electricity_cost,service_fee,total_amount,payment_amount,payment_method,
-		begin_time,end_time,payment_time,cancel_time,cancel_reason,create_time FROM ev_charging_order WHERE order_id=?`, id).Scan(
-		&no, &uid, &cid, &sid, &pid, &ot, &qty, &dur, &est, &elec, &svc, &total, &paid, &payMeth,
-		&bt, &et, &pt, &ct, &cancelR, &created)
-	if err != nil {
+	doc := a.one("ev_charging_order", bson.M{"order_id": int64(id)})
+	if doc == nil {
 		d.Message = "订单不存在"
 		d.MsgOK = false
 		a.renderPage(w, "detail", d)
 		return
 	}
 	d.DetailRows = []DetailRow{
-		{"订单号", no}, {"用户ID", strconv.Itoa(uid)}, {"车辆ID", strconv.Itoa(cid)},
-		{"站点ID", strconv.Itoa(sid)}, {"桩ID", strconv.Itoa(pid)},
-		{"状态", labels.ChargingOrderType(ot)},
-		{"电量", fmt.Sprintf("%.2f", qty)}, {"时长", fmt.Sprintf("%.2f", dur)},
-		{"电费", fmt.Sprintf("%.2f", elec)}, {"服务费", fmt.Sprintf("%.2f", svc)},
-		{"总额", fmt.Sprintf("%.2f", total)}, {"实付", fmt.Sprintf("%.2f", paid)},
-		{"支付方式", payMeth},
-		{"开始", formatNullTime(bt)}, {"结束", formatNullTime(et)}, {"支付时间", formatNullTime(pt)},
-		{"取消时间", formatNullTime(ct)}, {"取消原因", cancelR}, {"创建时间", formatNullTime(created)},
+		{"订单号", ds(doc, "order_no")}, {"用户ID", strconv.FormatInt(di(doc, "user_id"), 10)}, {"车辆ID", strconv.FormatInt(di(doc, "car_id"), 10)},
+		{"站点ID", strconv.FormatInt(di(doc, "station_id"), 10)}, {"桩ID", strconv.FormatInt(di(doc, "pile_id"), 10)},
+		{"状态", labels.ChargingOrderType(int(di(doc, "order_type")))},
+		{"电量", fmt.Sprintf("%.2f", df(doc, "charged_quantity"))}, {"时长", fmt.Sprintf("%.2f", df(doc, "charging_duration"))},
+		{"电费", fmt.Sprintf("%.2f", df(doc, "electricity_cost"))}, {"服务费", fmt.Sprintf("%.2f", df(doc, "service_fee"))},
+		{"总额", fmt.Sprintf("%.2f", df(doc, "total_amount"))}, {"实付", fmt.Sprintf("%.2f", df(doc, "payment_amount"))},
+		{"支付方式", ds(doc, "payment_method")},
+		{"开始", docTime(doc, "begin_time")}, {"结束", docTime(doc, "end_time")}, {"支付时间", docTime(doc, "payment_time")},
+		{"取消时间", docTime(doc, "cancel_time")}, {"取消原因", ds(doc, "cancel_reason")}, {"创建时间", docTime(doc, "create_time")},
 	}
 	a.renderPage(w, "detail", d)
-}
-
-func formatNullTime(t sql.NullTime) string {
-	if !t.Valid {
-		return ""
-	}
-	return timefmt.Format(t.Time)
 }
 
 func (a *Admin) ChargingOrderSave(w http.ResponseWriter, r *http.Request) {
@@ -206,29 +165,25 @@ func (a *Admin) ChargingOrderSave(w http.ResponseWriter, r *http.Request) {
 	if orderNo == "" {
 		orderNo = fmt.Sprintf("CO%d", time.Now().UnixNano())
 	}
-	now := timefmt.Now()
-	args := []any{
-		orderNo, formInt64(r.FormValue("user_id")).Int64, formInt64(r.FormValue("car_id")).Int64,
-		formInt64(r.FormValue("station_id")).Int64, formInt64(r.FormValue("pile_id")).Int64,
-		formInt(r.FormValue("order_type"), 1),
-		formFloat(r.FormValue("charged_quantity"), 0), formFloat(r.FormValue("charging_duration"), 0),
-		formFloat(r.FormValue("estimated_remaining_duration"), 0), formFloat(r.FormValue("electricity_cost"), 0),
-		formFloat(r.FormValue("service_fee"), 0), formFloat(r.FormValue("total_amount"), 0),
-		formFloat(r.FormValue("payment_amount"), 0), r.FormValue("payment_method"),
-		dtFromForm(r.FormValue("begin_time")), dtFromForm(r.FormValue("end_time")), dtFromForm(r.FormValue("payment_time")),
-		dtFromForm(r.FormValue("cancel_time")), r.FormValue("cancel_reason"),
+	doc := bson.M{
+		"order_no": orderNo, "user_id": formInt64(r.FormValue("user_id")).Int64, "car_id": formInt64(r.FormValue("car_id")).Int64,
+		"station_id": formInt64(r.FormValue("station_id")).Int64, "pile_id": formInt64(r.FormValue("pile_id")).Int64,
+		"order_type": formInt(r.FormValue("order_type"), 1),
+		"charged_quantity": formFloat(r.FormValue("charged_quantity"), 0), "charging_duration": formFloat(r.FormValue("charging_duration"), 0),
+		"estimated_remaining_duration": formFloat(r.FormValue("estimated_remaining_duration"), 0),
+		"electricity_cost": formFloat(r.FormValue("electricity_cost"), 0), "service_fee": formFloat(r.FormValue("service_fee"), 0),
+		"total_amount": formFloat(r.FormValue("total_amount"), 0), "payment_amount": formFloat(r.FormValue("payment_amount"), 0),
+		"payment_method": r.FormValue("payment_method"),
+		"begin_time": formTime(r.FormValue("begin_time")), "end_time": formTime(r.FormValue("end_time")),
+		"payment_time": formTime(r.FormValue("payment_time")), "cancel_time": formTime(r.FormValue("cancel_time")),
+		"cancel_reason": r.FormValue("cancel_reason"),
 	}
 	var err error
 	if id == "" {
-		_, err = a.DB.Exec(`INSERT INTO ev_charging_order (order_no,user_id,car_id,station_id,pile_id,order_type,charged_quantity,
-			charging_duration,estimated_remaining_duration,electricity_cost,service_fee,total_amount,payment_amount,payment_method,
-			begin_time,end_time,payment_time,cancel_time,cancel_reason,create_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			append(args, now)...)
+		doc["create_time"] = timefmt.Now()
+		_, err = a.DB.InsertAuto("ev_charging_order", "order_id", doc)
 	} else {
-		_, err = a.DB.Exec(`UPDATE ev_charging_order SET order_no=?,user_id=?,car_id=?,station_id=?,pile_id=?,order_type=?,
-			charged_quantity=?,charging_duration=?,estimated_remaining_duration=?,electricity_cost=?,service_fee=?,total_amount=?,
-			payment_amount=?,payment_method=?,begin_time=?,end_time=?,payment_time=?,cancel_time=?,cancel_reason=? WHERE order_id=?`,
-			append(args, id)...)
+		_, err = a.DB.Set("ev_charging_order", bson.M{"order_id": id64(id)}, doc)
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/charging-orders", "保存失败："+err.Error(), false)
@@ -242,12 +197,12 @@ func (a *Admin) ChargingOrderDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	res, err := a.DB.Exec(`DELETE FROM ev_charging_order WHERE order_id=?`, r.FormValue("id"))
+	n, err := a.DB.DeleteOne("ev_charging_order", bson.M{"order_id": id64(r.FormValue("id"))})
 	if err != nil {
 		redirectList(w, r, "/admin/charging-orders", "删除失败："+err.Error(), false)
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n == 0 {
 		redirectList(w, r, "/admin/charging-orders", "记录不存在", false)
 		return
 	}
@@ -268,51 +223,34 @@ func (a *Admin) RideOrders(w http.ResponseWriter, r *http.Request) {
 	stF := r.URL.Query().Get("status")
 	d.Filters = []FilterField{{Name: "status", Label: "状态", Value: stF, Type: "select", Options: rideStatusOpts()}}
 	d.Headers = []string{"ID", "订单号", "用户", "车牌", "校区", "起点", "终点", "时长", "里程", "金额", "状态", "计费", "支付", "锁定", "开始"}
-	q := `SELECT r.ride_id,r.ride_no,u.phonenumber,v.license_tag,c.name,
-		COALESCE(ss.station_name,''),COALESCE(es.station_name,''),r.duration_min,r.distance_km,r.amount,r.status,r.fee_mode,r.payment_method,r.start_time,
-		(SELECT l.expire_at FROM ev_order_lock l WHERE l.order_type='ride' AND l.order_id=r.ride_id AND l.status=1 ORDER BY l.id DESC LIMIT 1)
-		FROM ev_ride_order r
-		JOIN sys_user u ON r.user_id=u.user_id
-		JOIN ev_vehicle v ON r.car_id=v.car_id
-		LEFT JOIN ev_campus c ON r.campus_id=c.id
-		LEFT JOIN ev_station ss ON r.start_station_id=ss.station_id
-		LEFT JOIN ev_station es ON r.end_station_id=es.station_id WHERE 1=1`
-	var args []any
+	filter := bson.M{}
 	if stF != "" {
-		q += ` AND r.status=?`
-		args = append(args, stF)
+		filter["status"] = formInt(stF, 0)
 	}
-	if d.Q != "" {
-		like := "%" + d.Q + "%"
-		q += ` AND (r.ride_no LIKE ? OR u.phonenumber LIKE ? OR v.license_tag LIKE ?)`
-		args = append(args, like, like, like)
-	}
-	q += ` ORDER BY r.ride_id DESC LIMIT 200`
-	rows, _ := a.DB.Query(q, args...)
-	for rows.Next() {
-		var id, st int
-		var no, phone, lic, campus, start, end, fee, pay string
-		var dur, dist, amt float64
-		var stime sql.NullTime
-		var lockExp sql.NullTime
-		_ = rows.Scan(&id, &no, &phone, &lic, &campus, &start, &end, &dur, &dist, &amt, &st, &fee, &pay, &stime, &lockExp)
-		lockS := ""
-		if lockExp.Valid {
-			lockS = timefmt.Format(lockExp.Time)
+	for _, doc := range a.docs("ev_ride_order", filter, bson.D{{Key: "ride_id", Value: -1}}, 200) {
+		phone := a.phoneOf(di(doc, "user_id"))
+		lic := a.plateOf(di(doc, "car_id"))
+		if !matchQ(d.Q, ds(doc, "ride_no"), phone, lic) {
+			continue
 		}
+		id := di(doc, "ride_id")
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/ride-orders/detail?id=%d">详情</a>`, id)
 		acts += fmt.Sprintf(`<a class="btn btn-sm" href="/admin/ride-orders/edit?id=%d">编辑</a>`, id)
-		acts += deleteConfirmForm("/admin/ride-orders/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/ride-orders/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				h(strconv.Itoa(id)), h(no), h(phone), h(lic), h(campus), h(start), h(end),
-				h(fmt.Sprintf("%.2f", dur)), h(fmt.Sprintf("%.2f", dist)), h(fmt.Sprintf("%.2f", amt)),
-				h(labels.RideStatus(st)), h(labels.FeeModeLabel(fee)), h(pay), h(lockS), h(formatNullTime(stime)),
+				h(strconv.FormatInt(id, 10)), h(ds(doc, "ride_no")), h(phone), h(lic),
+				h(a.nameOf("ev_campus", "id", di(doc, "campus_id"), "name")),
+				h(a.nameOf("ev_station", "station_id", di(doc, "start_station_id"), "station_name")),
+				h(a.nameOf("ev_station", "station_id", di(doc, "end_station_id"), "station_name")),
+				h(fmt.Sprintf("%.2f", df(doc, "duration_min"))), h(fmt.Sprintf("%.2f", df(doc, "distance_km"))),
+				h(fmt.Sprintf("%.2f", df(doc, "amount"))), h(labels.RideStatus(int(di(doc, "status")))),
+				h(labels.FeeModeLabel(ds(doc, "fee_mode"))), h(ds(doc, "payment_method")),
+				h(a.lockExpire("ride", id)), h(docTime(doc, "start_time")),
 			},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	if len(d.Rows) == 0 {
 		d.EmptyText = "暂无数据"
 	}
@@ -323,42 +261,27 @@ func (a *Admin) RideOrders(w http.ResponseWriter, r *http.Request) {
 func (a *Admin) rideOrderFormFields(id int) []FormField {
 	vals := map[string]string{"status": "1", "fee_mode": "BALANCE", "campus_id": "1"}
 	if id > 0 {
-		var stid, enid, pass sql.NullInt64
-		var st, et, pt, ct sql.NullTime
-		var no, fee, pay, cancelR string
-		var uid, cid, campus, status int
-		var dur, dist, amt float64
-		_ = a.DB.QueryRow(`SELECT ride_no,user_id,car_id,campus_id,start_station_id,end_station_id,start_time,end_time,
-			duration_min,distance_km,amount,status,fee_mode,payment_method,payment_time,user_pass_id,cancel_time,cancel_reason
-			FROM ev_ride_order WHERE ride_id=?`, id).Scan(
-			&no, &uid, &cid, &campus, &stid, &enid,
-			&st, &et, &dur, &dist, &amt, &status, &fee,
-			&pay, &pt, &pass, &ct, &cancelR)
-		vals["ride_no"] = no
-		vals["user_id"] = strconv.Itoa(uid)
-		vals["car_id"] = strconv.Itoa(cid)
-		vals["campus_id"] = strconv.Itoa(campus)
-		vals["duration_min"] = fmt.Sprintf("%g", dur)
-		vals["distance_km"] = fmt.Sprintf("%g", dist)
-		vals["amount"] = fmt.Sprintf("%g", amt)
-		vals["status"] = strconv.Itoa(status)
-		vals["fee_mode"] = fee
-		vals["payment_method"] = pay
-		vals["cancel_reason"] = cancelR
-		if stid.Valid {
-			vals["start_station_id"] = strconv.FormatInt(stid.Int64, 10)
+		if doc := a.one("ev_ride_order", bson.M{"ride_id": int64(id)}); doc != nil {
+			vals["ride_no"] = ds(doc, "ride_no")
+			vals["user_id"] = strconv.FormatInt(di(doc, "user_id"), 10)
+			vals["car_id"] = strconv.FormatInt(di(doc, "car_id"), 10)
+			vals["campus_id"] = strconv.FormatInt(di(doc, "campus_id"), 10)
+			vals["duration_min"] = fmt.Sprintf("%g", df(doc, "duration_min"))
+			vals["distance_km"] = fmt.Sprintf("%g", df(doc, "distance_km"))
+			vals["amount"] = fmt.Sprintf("%g", df(doc, "amount"))
+			vals["status"] = strconv.FormatInt(di(doc, "status"), 10)
+			vals["fee_mode"] = ds(doc, "fee_mode")
+			vals["payment_method"] = ds(doc, "payment_method")
+			vals["cancel_reason"] = ds(doc, "cancel_reason")
+			vals["start_station_id"] = idStr(doc, "start_station_id")
+			vals["end_station_id"] = idStr(doc, "end_station_id")
+			vals["user_pass_id"] = idStr(doc, "user_pass_id")
+			vals["start_time"] = dtDoc(doc, "start_time")
+			vals["end_time"] = dtDoc(doc, "end_time")
+			vals["payment_time"] = dtDoc(doc, "payment_time")
+			vals["cancel_time"] = dtDoc(doc, "cancel_time")
+			vals["id"] = strconv.Itoa(id)
 		}
-		if enid.Valid {
-			vals["end_station_id"] = strconv.FormatInt(enid.Int64, 10)
-		}
-		if pass.Valid {
-			vals["user_pass_id"] = strconv.FormatInt(pass.Int64, 10)
-		}
-		vals["start_time"] = dtLocal(st.Time)
-		vals["end_time"] = dtLocal(et.Time)
-		vals["payment_time"] = dtLocal(pt.Time)
-		vals["cancel_time"] = dtLocal(ct.Time)
-		vals["id"] = strconv.Itoa(id)
 	}
 	return []FormField{
 		ffHidden("id", vals["id"]),
@@ -407,34 +330,21 @@ func (a *Admin) RideOrderDetail(w http.ResponseWriter, r *http.Request) {
 		a.renderPage(w, "detail", d)
 		return
 	}
-	var no, fee, pay, cancelR string
-	var uid, cid, campus, st, en int
-	var pass sql.NullInt64
-	var dur, dist, amt float64
-	var status int
-	var stime, etime, ptime, ctime, created sql.NullTime
-	err := a.DB.QueryRow(`SELECT ride_no,user_id,car_id,campus_id,start_station_id,end_station_id,start_time,end_time,
-		duration_min,distance_km,amount,status,fee_mode,payment_method,payment_time,user_pass_id,cancel_time,cancel_reason,create_time
-		FROM ev_ride_order WHERE ride_id=?`, id).Scan(
-		&no, &uid, &cid, &campus, &st, &en, &stime, &etime, &dur, &dist, &amt, &status, &fee, &pay, &ptime, &pass, &ctime, &cancelR, &created)
-	if err != nil {
+	doc := a.one("ev_ride_order", bson.M{"ride_id": int64(id)})
+	if doc == nil {
 		d.Message = "订单不存在"
 		d.MsgOK = false
 		a.renderPage(w, "detail", d)
 		return
 	}
-	passS := ""
-	if pass.Valid {
-		passS = strconv.FormatInt(pass.Int64, 10)
-	}
 	d.DetailRows = []DetailRow{
-		{"订单号", no}, {"用户ID", strconv.Itoa(uid)}, {"车辆ID", strconv.Itoa(cid)}, {"校区ID", strconv.Itoa(campus)},
-		{"起点站", strconv.Itoa(st)}, {"终点站", strconv.Itoa(en)},
-		{"开始", formatNullTime(stime)}, {"结束", formatNullTime(etime)},
-		{"时长", fmt.Sprintf("%.2f", dur)}, {"里程", fmt.Sprintf("%.2f", dist)}, {"金额", fmt.Sprintf("%.2f", amt)},
-		{"状态", labels.RideStatus(status)}, {"计费", labels.FeeModeLabel(fee)}, {"支付", pay},
-		{"支付时间", formatNullTime(ptime)}, {"次卡ID", passS},
-		{"取消时间", formatNullTime(ctime)}, {"取消原因", cancelR}, {"创建", formatNullTime(created)},
+		{"订单号", ds(doc, "ride_no")}, {"用户ID", strconv.FormatInt(di(doc, "user_id"), 10)}, {"车辆ID", strconv.FormatInt(di(doc, "car_id"), 10)}, {"校区ID", strconv.FormatInt(di(doc, "campus_id"), 10)},
+		{"起点站", strconv.FormatInt(di(doc, "start_station_id"), 10)}, {"终点站", strconv.FormatInt(di(doc, "end_station_id"), 10)},
+		{"开始", docTime(doc, "start_time")}, {"结束", docTime(doc, "end_time")},
+		{"时长", fmt.Sprintf("%.2f", df(doc, "duration_min"))}, {"里程", fmt.Sprintf("%.2f", df(doc, "distance_km"))}, {"金额", fmt.Sprintf("%.2f", df(doc, "amount"))},
+		{"状态", labels.RideStatus(int(di(doc, "status")))}, {"计费", labels.FeeModeLabel(ds(doc, "fee_mode"))}, {"支付", ds(doc, "payment_method")},
+		{"支付时间", docTime(doc, "payment_time")}, {"次卡ID", idStr(doc, "user_pass_id")},
+		{"取消时间", docTime(doc, "cancel_time")}, {"取消原因", ds(doc, "cancel_reason")}, {"创建", docTime(doc, "create_time")},
 	}
 	a.renderPage(w, "detail", d)
 }
@@ -449,25 +359,23 @@ func (a *Admin) RideOrderSave(w http.ResponseWriter, r *http.Request) {
 	if rideNo == "" {
 		rideNo = fmt.Sprintf("RD%d", time.Now().UnixNano())
 	}
-	now := timefmt.Now()
-	args := []any{
-		rideNo, formInt64(r.FormValue("user_id")).Int64, formInt64(r.FormValue("car_id")).Int64,
-		formInt(r.FormValue("campus_id"), 1), formInt64(r.FormValue("start_station_id")), formInt64(r.FormValue("end_station_id")),
-		dtFromForm(r.FormValue("start_time")), dtFromForm(r.FormValue("end_time")),
-		formFloat(r.FormValue("duration_min"), 0), formFloat(r.FormValue("distance_km"), 0), formFloat(r.FormValue("amount"), 0),
-		formInt(r.FormValue("status"), 1), r.FormValue("fee_mode"), r.FormValue("payment_method"),
-		dtFromForm(r.FormValue("payment_time")), formInt64(r.FormValue("user_pass_id")),
-		dtFromForm(r.FormValue("cancel_time")), r.FormValue("cancel_reason"),
+	doc := bson.M{
+		"ride_no": rideNo, "user_id": formInt64(r.FormValue("user_id")).Int64, "car_id": formInt64(r.FormValue("car_id")).Int64,
+		"campus_id": formInt(r.FormValue("campus_id"), 1), "start_station_id": formNull(r.FormValue("start_station_id")),
+		"end_station_id": formNull(r.FormValue("end_station_id")),
+		"start_time": formTime(r.FormValue("start_time")), "end_time": formTime(r.FormValue("end_time")),
+		"duration_min": formFloat(r.FormValue("duration_min"), 0), "distance_km": formFloat(r.FormValue("distance_km"), 0),
+		"amount": formFloat(r.FormValue("amount"), 0), "status": formInt(r.FormValue("status"), 1),
+		"fee_mode": r.FormValue("fee_mode"), "payment_method": r.FormValue("payment_method"),
+		"payment_time": formTime(r.FormValue("payment_time")), "user_pass_id": formNull(r.FormValue("user_pass_id")),
+		"cancel_time": formTime(r.FormValue("cancel_time")), "cancel_reason": r.FormValue("cancel_reason"),
 	}
 	var err error
 	if id == "" {
-		_, err = a.DB.Exec(`INSERT INTO ev_ride_order (ride_no,user_id,car_id,campus_id,start_station_id,end_station_id,start_time,end_time,
-			duration_min,distance_km,amount,status,fee_mode,payment_method,payment_time,user_pass_id,cancel_time,cancel_reason,create_time) VALUES (
-			?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, append(args, now)...)
+		doc["create_time"] = timefmt.Now()
+		_, err = a.DB.InsertAuto("ev_ride_order", "ride_id", doc)
 	} else {
-		_, err = a.DB.Exec(`UPDATE ev_ride_order SET ride_no=?,user_id=?,car_id=?,campus_id=?,start_station_id=?,end_station_id=?,
-			start_time=?,end_time=?,duration_min=?,distance_km=?,amount=?,status=?,fee_mode=?,payment_method=?,payment_time=?,
-			user_pass_id=?,cancel_time=?,cancel_reason=? WHERE ride_id=?`, append(args, id)...)
+		_, err = a.DB.Set("ev_ride_order", bson.M{"ride_id": id64(id)}, doc)
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/ride-orders", "保存失败："+err.Error(), false)
@@ -481,12 +389,12 @@ func (a *Admin) RideOrderDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	res, err := a.DB.Exec(`DELETE FROM ev_ride_order WHERE ride_id=?`, r.FormValue("id"))
+	n, err := a.DB.DeleteOne("ev_ride_order", bson.M{"ride_id": id64(r.FormValue("id"))})
 	if err != nil {
 		redirectList(w, r, "/admin/ride-orders", "删除失败："+err.Error(), false)
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n == 0 {
 		redirectList(w, r, "/admin/ride-orders", "记录不存在", false)
 		return
 	}

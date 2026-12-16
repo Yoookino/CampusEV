@@ -3,31 +3,30 @@ package api
 import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/response"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *API) MaintStationList(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.requireUser(w, r); !ok {
 		return
 	}
-	rows, err := a.DB.Query(`SELECT id,service_station_name,city,address,phone FROM ev_maintenance_station ORDER BY id`)
+	docs, err := a.DB.Find("ev_maintenance_station", bson.M{}, bson.D{{Key: "id", Value: 1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id int
-		var name, city, addr, phone string
-		_ = rows.Scan(&id, &name, &city, &addr, &phone)
+	for _, doc := range docs {
 		list = append(list, map[string]any{
-			"id": id, "serviceStationName": name, "city": city, "address": addr, "phone": phone, "remark": "",
+			"id": store.Int64(doc, "id"), "serviceStationName": store.Str(doc, "service_station_name"),
+			"city": store.Str(doc, "city"), "address": store.Str(doc, "address"), "phone": store.Str(doc, "phone"), "remark": "",
 		})
 	}
 	response.OK(w, "", list)
@@ -64,14 +63,15 @@ func (a *API) MaintAppointment(w http.ResponseWriter, r *http.Request) {
 	no := fmt.Sprintf("MA%d", time.Now().UnixNano())
 	mt, _ := timefmt.ParseLocal(body.MaintenanceTime)
 	planID, price, _ := biz.ResolveMaintPlan(a.DB, body.MaintenanceServiceStationID, body.PlanID, body.Type)
-	res, err := a.DB.Exec(`INSERT INTO ev_maintenance_appointment (appoint_no,user_id,car_id,station_id,station_name,customer_name,customer_phone,maintenance_time,status,total_price,plan_id,create_time) VALUES (?,?,?,?,?,?,?,?,0,?,?,?)`,
-		no, uid, body.CarID, body.MaintenanceServiceStationID, body.MaintenanceServiceStationName,
-		body.CustomerName, body.CustomerPhone, mt, price, planID, now)
+	id, err := a.DB.InsertAuto("ev_maintenance_appointment", "id", bson.M{
+		"appoint_no": no, "user_id": uid, "car_id": body.CarID, "station_id": body.MaintenanceServiceStationID,
+		"station_name": body.MaintenanceServiceStationName, "customer_name": body.CustomerName, "customer_phone": body.CustomerPhone,
+		"maintenance_time": mt, "status": 0, "total_price": price, "plan_id": planID, "create_time": now,
+	})
 	if err != nil {
 		response.BizErr(w, "预约失败")
 		return
 	}
-	id, _ := res.LastInsertId()
 	biz.SyncVehicleOpsStatus(a.DB, body.CarID)
 	response.OK(w, "", map[string]any{"id": id, "paymentAmount": price, "paymentId": id, "status": 0, "statusLabel": biz.MaintStatusLabel(0)})
 }
@@ -81,24 +81,20 @@ func (a *API) MaintAppointmentList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := a.DB.Query(`SELECT id,appoint_no,car_id,station_id,station_name,customer_name,customer_phone,maintenance_time,status,total_price,create_time FROM ev_maintenance_appointment WHERE user_id=? ORDER BY id DESC`, uid)
-
+	docs, err := a.DB.Find("ev_maintenance_appointment", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id, carID, stID, status int
-		var no, stName, cname, cphone string
-		var price float64
-		var mt, ct sql.NullTime
-		_ = rows.Scan(&id, &no, &carID, &stID, &stName, &cname, &cphone, &mt, &status, &price, &ct)
+	for _, doc := range docs {
+		status := int(store.Int64(doc, "status"))
 		list = append(list, map[string]any{
-			"id": id, "appointNo": no, "carId": carID, "stationId": stID, "stationName": stName,
-			"customerName": cname, "customerPhone": cphone, "maintenanceTime": timefmt.Format(mt.Time),
-			"status": status, "statusLabel": biz.MaintStatusLabel(status), "totalPrice": price, "createTime": timefmt.Format(ct.Time),
+			"id": store.Int64(doc, "id"), "appointNo": store.Str(doc, "appoint_no"), "carId": store.Int64(doc, "car_id"),
+			"stationId": store.Int64(doc, "station_id"), "stationName": store.Str(doc, "station_name"),
+			"customerName": store.Str(doc, "customer_name"), "customerPhone": store.Str(doc, "customer_phone"),
+			"maintenanceTime": fmtDocTime(doc, "maintenance_time"), "status": status, "statusLabel": biz.MaintStatusLabel(status),
+			"totalPrice": store.Float(doc, "total_price"), "createTime": fmtDocTime(doc, "create_time"),
 		})
 	}
 	response.OK(w, "", list)

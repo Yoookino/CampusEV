@@ -1,8 +1,10 @@
 package biz
 
 import (
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
-	"database/sql"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 type HealthDetail struct {
@@ -46,25 +48,23 @@ func brakeScoreFromStars(avg float64, count int) int {
 	return score
 }
 
-func RecalcVehicleHealth(db *sql.DB, carID int64) (HealthDetail, error) {
+func RecalcVehicleHealth(db *store.DB, carID int64) (HealthDetail, error) {
 	d := HealthDetail{CarID: carID, TireScore: 90, BatteryScore: 80, BrakeScore: 80, BatterySOC: 80, BatteryHealth: 100}
-	rows, err := db.Query(`SELECT tire_position,pressure,temperature,warning_level,create_time FROM ev_tire_pressure WHERE car_id=? ORDER BY id DESC`, carID)
+	tires, err := db.Find("ev_tire_pressure", bson.M{"car_id": carID}, bson.D{{Key: "id", Value: -1}}, 0, 0)
 	if err != nil {
 		return d, err
 	}
 	seen := map[string]bool{}
 	latestWarn := 0
 	tireSum, tireN := 0, 0
-	for rows.Next() {
-		var pos string
-		var pressure, temp float64
-		var warn int
-		var ct sql.NullTime
-		_ = rows.Scan(&pos, &pressure, &temp, &warn, &ct)
+	for _, doc := range tires {
+		pos := store.Str(doc, "tire_position")
 		if seen[pos] {
 			continue
 		}
 		seen[pos] = true
+		warn := int(store.Int64(doc, "warning_level"))
+		pressure := store.Float(doc, "pressure")
 		if warn > latestWarn {
 			latestWarn = warn
 		}
@@ -81,21 +81,24 @@ func RecalcVehicleHealth(db *sql.DB, carID int64) (HealthDetail, error) {
 		}
 		tireSum += part
 		tireN++
+		ct, _ := store.TimeVal(doc, "create_time")
 		d.Tires = append(d.Tires, map[string]any{
-			"tirePosition": pos, "pressure": pressure, "temperature": temp,
-			"warningLevel": warn, "createTime": timefmt.Format(ct.Time),
+			"tirePosition": pos, "pressure": pressure, "temperature": store.Float(doc, "temperature"),
+			"warningLevel": warn, "createTime": timefmt.Format(ct),
 		})
 	}
-	_ = rows.Close()
 	if tireN > 0 {
 		d.TireScore = tireSum / tireN
 	}
 	d.TireWarning = latestWarn
 
-	var soc, health, bst int
-	err = db.QueryRow(`SELECT soc, COALESCE(health,100), status FROM ev_battery WHERE vehicle_id=? ORDER BY battery_id DESC LIMIT 1`, carID).
-		Scan(&soc, &health, &bst)
-	if err == nil {
+	if bats, err := db.Find("ev_battery", bson.M{"vehicle_id": carID}, bson.D{{Key: "battery_id", Value: -1}}, 0, 1); err == nil && len(bats) > 0 {
+		soc := int(store.Int64(bats[0], "soc"))
+		health := int(store.Int64(bats[0], "health"))
+		if !store.Has(bats[0], "health") {
+			health = 100
+		}
+		bst := int(store.Int64(bats[0], "status"))
 		d.BatterySOC = soc
 		d.BatteryHealth = health
 		d.BatteryStatus = bst
@@ -118,30 +121,32 @@ func RecalcVehicleHealth(db *sql.DB, carID int64) (HealthDetail, error) {
 		}
 	}
 
-	var avg sql.NullFloat64
-	var cnt int
-	_ = db.QueryRow(`SELECT AVG(score), COUNT(*) FROM ev_brake_rating WHERE car_id=?`, carID).Scan(&avg, &cnt)
+	ratings, _ := db.Find("ev_brake_rating", bson.M{"car_id": carID}, nil, 0, 0)
+	cnt := len(ratings)
 	d.BrakeCount = cnt
-	if avg.Valid {
-		d.BrakeScore = brakeScoreFromStars(avg.Float64, cnt)
+	if cnt > 0 {
+		sum := 0.0
+		for _, doc := range ratings {
+			sum += store.Float(doc, "score")
+		}
+		d.BrakeScore = brakeScoreFromStars(sum/float64(cnt), cnt)
 	}
 
 	d.Score = (d.TireScore*35 + d.BatteryScore*35 + d.BrakeScore*30) / 100
 	d.Label = HealthLabel(d.Score)
 	d.Offline, d.OfflineReason = healthShouldOffline(db, carID, d)
-	_, _ = db.Exec(`UPDATE ev_vehicle SET health_score=?, health_label=?, brake_score=?, battery_soc=? WHERE car_id=?`,
-		d.Score, d.Label, d.BrakeScore, d.BatterySOC, carID)
+	_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{
+		"health_score": d.Score, "health_label": d.Label, "brake_score": d.BrakeScore, "battery_soc": d.BatterySOC,
+	})
 	return d, nil
 }
 
-func healthShouldOffline(db *sql.DB, carID int64, d HealthDetail) (bool, string) {
-	var openFault int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM ev_fault_report WHERE car_id=? AND status IN (0,1)`, carID).Scan(&openFault)
+func healthShouldOffline(db *store.DB, carID int64, d HealthDetail) (bool, string) {
+	openFault, _ := db.Count("ev_fault_report", bson.M{"car_id": carID, "status": bson.M{"$in": []int{0, 1}}})
 	if openFault > 0 {
 		return true, "存在未处理故障"
 	}
-	var openMaint int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM ev_maintenance_appointment WHERE car_id=? AND status IN (0,1,2)`, carID).Scan(&openMaint)
+	openMaint, _ := db.Count("ev_maintenance_appointment", bson.M{"car_id": carID, "status": bson.M{"$in": []int{0, 1, 2}}})
 	if openMaint > 0 {
 		return true, "车辆维保进行中"
 	}
@@ -157,40 +162,35 @@ func healthShouldOffline(db *sql.DB, carID int64, d HealthDetail) (bool, string)
 	return false, ""
 }
 
-func SyncVehicleOpsStatus(db *sql.DB, carID int64) {
+func SyncVehicleOpsStatus(db *store.DB, carID int64) {
 	d, _ := RecalcVehicleHealth(db, carID)
-	var status int
-	_ = db.QueryRow(`SELECT status FROM ev_vehicle WHERE car_id=?`, carID).Scan(&status)
+	doc, err := db.FindOne("ev_vehicle", bson.M{"car_id": carID})
+	if err != nil {
+		return
+	}
+	status := int(store.Int64(doc, "status"))
 	if status == 2 || status == 3 || status == 5 {
 		return
 	}
 	if d.Offline {
-		_, _ = db.Exec(`UPDATE ev_vehicle SET status=4 WHERE car_id=? AND status IN (1,4)`, carID)
+		_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID, "status": bson.M{"$in": []int{1, 4}}}, bson.M{"status": 4})
 		return
 	}
-	_, _ = db.Exec(`UPDATE ev_vehicle SET status=1 WHERE car_id=? AND status=4`, carID)
+	_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID, "status": 4}, bson.M{"status": 1})
 }
 
-func RideBrakeRated(db *sql.DB, rideID int64) bool {
-	var n int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM ev_brake_rating WHERE ride_id=?`, rideID).Scan(&n)
+func RideBrakeRated(db *store.DB, rideID int64) bool {
+	n, _ := db.Count("ev_brake_rating", bson.M{"ride_id": rideID})
 	return n > 0
 }
 
-func RecalcAllVehicleHealth(db *sql.DB) {
-	rows, err := db.Query(`SELECT car_id FROM ev_vehicle`)
+func RecalcAllVehicleHealth(db *store.DB) {
+	docs, err := db.Find("ev_vehicle", bson.M{}, nil, 0, 0)
 	if err != nil {
 		return
 	}
-	defer rows.Close()
-	ids := []int64{}
-	for rows.Next() {
-		var id int64
-		_ = rows.Scan(&id)
-		ids = append(ids, id)
-	}
-	for _, id := range ids {
-		SyncVehicleOpsStatus(db, id)
+	for _, doc := range docs {
+		SyncVehicleOpsStatus(db, store.Int64(doc, "car_id"))
 	}
 }
 

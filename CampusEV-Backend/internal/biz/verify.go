@@ -1,62 +1,57 @@
 package biz
 
 import (
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"database/sql"
 	"strings"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
-// ProcessAllPendingAutoReviews 后台列表前调用，处理全库待审记录（≥10 秒自动通过）
-func ProcessAllPendingAutoReviews(db *sql.DB) {
+func ProcessAllPendingAutoReviews(db *store.DB) {
 	now := time.Now().In(time.Local)
-	_, _ = db.Exec(`UPDATE ev_realname SET status=1, reviewer='自动审核', reviewed_at=?, update_time=? WHERE status=0 AND create_time<=?`,
-		now, now, now.Add(-10*time.Second))
-	_, _ = db.Exec(`UPDATE ev_driver_license SET status=1, reviewer='自动审核', reviewed_at=?, update_time=? WHERE status=0 AND create_time<=?`,
-		now, now, now.Add(-10*time.Second))
-	_, _ = db.Exec(`UPDATE ev_rfid_pass SET status=1, issued_at=?, update_time=? WHERE status=0 AND create_time<=?`,
-		now, now, now.Add(-10*time.Second))
+	cut := now.Add(-10 * time.Second)
+	_, _ = db.SetMany("ev_realname", bson.M{"status": 0, "create_time": bson.M{"$lte": cut}}, bson.M{"status": 1, "reviewer": "自动审核", "reviewed_at": now, "update_time": now})
+	_, _ = db.SetMany("ev_driver_license", bson.M{"status": 0, "create_time": bson.M{"$lte": cut}}, bson.M{"status": 1, "reviewer": "自动审核", "reviewed_at": now, "update_time": now})
+	_, _ = db.SetMany("ev_rfid_pass", bson.M{"status": 0, "create_time": bson.M{"$lte": cut}}, bson.M{"status": 1, "issued_at": now, "update_time": now})
 }
 
-func ProcessPendingAutoReviews(db *sql.DB, uid int64) {
+func ProcessPendingAutoReviews(db *store.DB, uid int64) {
 	now := time.Now().In(time.Local)
-	var ct time.Time
-	var id int64
-	err := db.QueryRow(`SELECT id, create_time FROM ev_realname WHERE user_id=? AND status=0`, uid).Scan(&id, &ct)
-	if err == nil && now.Sub(ct) >= 10*time.Second {
-		_, _ = db.Exec(`UPDATE ev_realname SET status=1, reviewer='自动审核', reviewed_at=?, update_time=? WHERE id=?`, now, now, id)
-	}
-	var lid int64
-	var lct time.Time
-	err = db.QueryRow(`SELECT id, create_time FROM ev_driver_license WHERE user_id=? AND status=0 ORDER BY id DESC LIMIT 1`, uid).Scan(&lid, &lct)
-	if err == nil && now.Sub(lct) >= 10*time.Second {
-		_, _ = db.Exec(`UPDATE ev_driver_license SET status=1, reviewer='自动审核', reviewed_at=?, update_time=? WHERE id=?`, now, now, lid)
-	}
-	rows, _ := db.Query(`SELECT id, create_time FROM ev_rfid_pass WHERE user_id=? AND status=0`, uid)
-	for rows.Next() {
-		var pid int64
-		var pct time.Time
-		_ = rows.Scan(&pid, &pct)
-		if now.Sub(pct) >= 10*time.Second {
-			_, _ = db.Exec(`UPDATE ev_rfid_pass SET status=1, issued_at=?, update_time=? WHERE id=?`, now, now, pid)
+	if doc, err := db.FindOne("ev_realname", bson.M{"user_id": uid, "status": 0}); err == nil {
+		if ct, ok := store.TimeVal(doc, "create_time"); ok && now.Sub(ct) >= 10*time.Second {
+			_, _ = db.Set("ev_realname", bson.M{"id": store.Int64(doc, "id")}, bson.M{"status": 1, "reviewer": "自动审核", "reviewed_at": now, "update_time": now})
 		}
 	}
-	_ = rows.Close()
-	// 驾照过期
-	_, _ = db.Exec(`UPDATE ev_driver_license SET status=3, update_time=? WHERE user_id=? AND status=1 AND valid_until IS NOT NULL AND valid_until < CURDATE()`, now, uid)
+	if docs, err := db.Find("ev_driver_license", bson.M{"user_id": uid, "status": 0}, bson.D{{Key: "id", Value: -1}}, 0, 1); err == nil && len(docs) > 0 {
+		if ct, ok := store.TimeVal(docs[0], "create_time"); ok && now.Sub(ct) >= 10*time.Second {
+			_, _ = db.Set("ev_driver_license", bson.M{"id": store.Int64(docs[0], "id")}, bson.M{"status": 1, "reviewer": "自动审核", "reviewed_at": now, "update_time": now})
+		}
+	}
+	passes, _ := db.Find("ev_rfid_pass", bson.M{"user_id": uid, "status": 0}, nil, 0, 0)
+	for _, doc := range passes {
+		if ct, ok := store.TimeVal(doc, "create_time"); ok && now.Sub(ct) >= 10*time.Second {
+			_, _ = db.Set("ev_rfid_pass", bson.M{"id": store.Int64(doc, "id")}, bson.M{"status": 1, "issued_at": now, "update_time": now})
+		}
+	}
+	today := LocalDay(now)
+	licenses, _ := db.Find("ev_driver_license", bson.M{"user_id": uid, "status": 1}, nil, 0, 0)
+	for _, doc := range licenses {
+		if until, ok := store.TimeVal(doc, "valid_until"); ok && until.Before(today) {
+			_, _ = db.Set("ev_driver_license", bson.M{"id": store.Int64(doc, "id")}, bson.M{"status": 3, "update_time": now})
+		}
+	}
 }
 
-func RealNameAPIStatus(db *sql.DB, uid int64) int {
+func RealNameAPIStatus(db *store.DB, uid int64) int {
 	ProcessPendingAutoReviews(db, uid)
-	var status int
-	err := db.QueryRow(`SELECT status FROM ev_realname WHERE user_id=?`, uid).Scan(&status)
-	if err == sql.ErrNoRows {
-		return 0
-	}
+	doc, err := db.FindOne("ev_realname", bson.M{"user_id": uid})
 	if err != nil {
 		return 0
 	}
-	switch status {
+	switch store.Int64(doc, "status") {
 	case 0:
 		return 1
 	case 1:
@@ -68,17 +63,13 @@ func RealNameAPIStatus(db *sql.DB, uid int64) int {
 	}
 }
 
-func LicenseAPIStatus(db *sql.DB, uid int64) int {
+func LicenseAPIStatus(db *store.DB, uid int64) int {
 	ProcessPendingAutoReviews(db, uid)
-	var status int
-	err := db.QueryRow(`SELECT status FROM ev_driver_license WHERE user_id=? ORDER BY id DESC LIMIT 1`, uid).Scan(&status)
-	if err == sql.ErrNoRows {
+	docs, err := db.Find("ev_driver_license", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 1)
+	if err != nil || len(docs) == 0 {
 		return 0
 	}
-	if err != nil {
-		return 0
-	}
-	switch status {
+	switch store.Int64(docs[0], "status") {
 	case 0:
 		return 1
 	case 1:
@@ -92,7 +83,7 @@ func LicenseAPIStatus(db *sql.DB, uid int64) int {
 	}
 }
 
-func RealNamePassed(db *sql.DB, uid int64) bool {
+func RealNamePassed(db *store.DB, uid int64) bool {
 	return RealNameAPIStatus(db, uid) == 2
 }
 
@@ -104,17 +95,25 @@ func MaskIDNumber(s string) string {
 	return s[:3] + strings.Repeat("*", len(s)-7) + s[len(s)-4:]
 }
 
-func EnsureUserCampus(db *sql.DB, uid int64) (schoolID, campusID int64, campusName string, err error) {
-	err = db.QueryRow(`SELECT u.school_id, u.campus_id, COALESCE(c.name,'') FROM sys_user u LEFT JOIN ev_campus c ON u.campus_id=c.id WHERE u.user_id=?`, uid).
-		Scan(&schoolID, &campusID, &campusName)
+func EnsureUserCampus(db *store.DB, uid int64) (schoolID, campusID int64, campusName string, err error) {
+	user, err := db.FindOne("sys_user", bson.M{"user_id": uid})
+	if err != nil {
+		return 0, 0, "", err
+	}
+	schoolID = store.Int64(user, "school_id")
+	campusID = store.Int64(user, "campus_id")
+	if campus, e := db.FindOne("ev_campus", bson.M{"id": campusID}); e == nil {
+		campusName = store.Str(campus, "name")
+	}
 	return
 }
 
-func IsVehicleRentedByOther(db *sql.DB, carID, uid int64, now time.Time) bool {
-	var rentUID sql.NullInt64
-	var exp sql.NullTime
-	_ = db.QueryRow(`SELECT rent_user_id, rent_expire_time FROM ev_vehicle WHERE car_id=?`, carID).Scan(&rentUID, &exp)
-	return VehicleRentedByOther(rentUID, exp, uid, now)
+func IsVehicleRentedByOther(db *store.DB, carID, uid int64, now time.Time) bool {
+	doc, err := db.FindOne("ev_vehicle", bson.M{"car_id": carID})
+	if err != nil {
+		return false
+	}
+	return vehicleRentedByOtherDoc(doc, uid, now)
 }
 
 func VehicleRentedByOther(rentUID sql.NullInt64, exp sql.NullTime, uid int64, now time.Time) bool {
@@ -128,41 +127,66 @@ func VehicleCurrentlyRented(rentUID sql.NullInt64, exp sql.NullTime, now time.Ti
 	return rentUID.Valid && exp.Valid && exp.Time.After(now)
 }
 
-func UserEffectiveMonthlyRent(db *sql.DB, uid, carID int64, now time.Time) bool {
-	var rentUID sql.NullInt64
-	var exp sql.NullTime
-	_ = db.QueryRow(`SELECT rent_user_id, rent_expire_time FROM ev_vehicle WHERE car_id=?`, carID).Scan(&rentUID, &exp)
-	return rentUID.Valid && rentUID.Int64 == uid && exp.Valid && exp.Time.After(now)
+func vehicleRentedByOtherDoc(doc bson.M, uid int64, now time.Time) bool {
+	if !store.Has(doc, "rent_user_id") {
+		return false
+	}
+	exp, ok := store.TimeVal(doc, "rent_expire_time")
+	if !ok {
+		return false
+	}
+	return exp.After(now) && store.Int64(doc, "rent_user_id") != uid
 }
 
-// UserCanChargeVehicle 充电只允许本人私人车辆，或本人仍在租期内的月租车辆。
-// 扫码骑行、月卡用户不能用共享车或他人车辆充电。
-func UserCanChargeVehicle(db *sql.DB, carID, uid int64, now time.Time) bool {
-	var nature int
-	var owner, rentUID sql.NullInt64
-	var exp sql.NullTime
-	err := db.QueryRow(`SELECT plate_nature, owner_user_id, rent_user_id, rent_expire_time FROM ev_vehicle WHERE car_id=?`, carID).
-		Scan(&nature, &owner, &rentUID, &exp)
+func UserEffectiveMonthlyRent(db *store.DB, uid, carID int64, now time.Time) bool {
+	doc, err := db.FindOne("ev_vehicle", bson.M{"car_id": carID})
+	if err != nil || !store.Has(doc, "rent_user_id") {
+		return false
+	}
+	exp, ok := store.TimeVal(doc, "rent_expire_time")
+	return ok && store.Int64(doc, "rent_user_id") == uid && exp.After(now)
+}
+
+func UserCanChargeVehicle(db *store.DB, carID, uid int64, now time.Time) bool {
+	doc, err := db.FindOne("ev_vehicle", bson.M{"car_id": carID})
 	if err != nil {
 		return false
 	}
-	if nature == 2 && owner.Valid && owner.Int64 == uid {
+	if store.Int64(doc, "plate_nature") == 2 && store.Has(doc, "owner_user_id") && store.Int64(doc, "owner_user_id") == uid {
 		return true
 	}
-	return rentUID.Valid && rentUID.Int64 == uid && exp.Valid && exp.Time.After(now)
+	return UserEffectiveMonthlyRent(db, uid, carID, now)
 }
 
-func SelectBestPass(db *sql.DB, uid int64, now time.Time) (passID int64, ok bool) {
-	var id int64
-	err := db.QueryRow(`SELECT id FROM ev_user_pass WHERE user_id=? AND kind=1 AND status=1 AND remaining_count>0 AND expire_time>? ORDER BY expire_time ASC LIMIT 1`,
-		uid, now).Scan(&id)
-	return id, err == nil
+func SelectBestPass(db *store.DB, uid int64, now time.Time) (passID int64, ok bool) {
+	docs, err := db.Find("ev_user_pass", bson.M{
+		"user_id": uid, "kind": 1, "status": 1, "remaining_count": bson.M{"$gt": 0}, "expire_time": bson.M{"$gt": now},
+	}, bson.D{{Key: "expire_time", Value: 1}}, 0, 1)
+	if err != nil || len(docs) == 0 {
+		return 0, false
+	}
+	return store.Int64(docs[0], "id"), true
 }
 
-func ExpireLazyUserPasses(db *sql.DB, uid int64, now time.Time) {
-	_, _ = db.Exec(`UPDATE ev_user_pass SET status=3 WHERE user_id=? AND status=1 AND expire_time<?`, uid, now)
+func ExpireLazyUserPasses(db *store.DB, uid int64, now time.Time) {
+	_, _ = db.SetMany("ev_user_pass", bson.M{"user_id": uid, "status": 1, "expire_time": bson.M{"$lt": now}}, bson.M{"status": 3})
 }
 
 func GenTxnTime() time.Time {
 	return timefmt.Now()
+}
+
+func NullInt(doc bson.M, key string) sql.NullInt64 {
+	if !store.Has(doc, key) {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: store.Int64(doc, key), Valid: true}
+}
+
+func NullTime(doc bson.M, key string) sql.NullTime {
+	t, ok := store.TimeVal(doc, key)
+	if !ok {
+		return sql.NullTime{}
+	}
+	return sql.NullTime{Time: t, Valid: true}
 }

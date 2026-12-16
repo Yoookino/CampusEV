@@ -1,9 +1,11 @@
 package biz
 
 import (
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"fmt"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func MaintStatusLabel(st int) string {
@@ -23,37 +25,31 @@ func MaintStatusLabel(st int) string {
 	}
 }
 
-func ResolveMaintPlan(db *sql.DB, stationID, planID int64, maintType int) (id int64, price float64, name string) {
+func ResolveMaintPlan(db *store.DB, stationID, planID int64, maintType int) (id int64, price float64, name string) {
 	if planID > 0 {
-		err := db.QueryRow(`SELECT id, price, plan_name FROM ev_maintenance_plan WHERE id=?`, planID).Scan(&id, &price, &name)
-		if err == nil {
-			return
+		if doc, err := db.FindOne("ev_maintenance_plan", bson.M{"id": planID}); err == nil {
+			return store.Int64(doc, "id"), store.Float(doc, "price"), store.Str(doc, "plan_name")
 		}
 	}
-	err := db.QueryRow(`SELECT id, price, plan_name FROM ev_maintenance_plan WHERE station_id=? AND maintenance_type=? ORDER BY id LIMIT 1`, stationID, maintType).
-		Scan(&id, &price, &name)
-	if err == nil {
-		return
+	docs, _ := db.Find("ev_maintenance_plan", bson.M{"station_id": stationID, "maintenance_type": maintType}, bson.D{{Key: "id", Value: 1}}, 0, 1)
+	if len(docs) == 0 {
+		docs, _ = db.Find("ev_maintenance_plan", bson.M{"station_id": stationID}, bson.D{{Key: "id", Value: 1}}, 0, 1)
 	}
-	_ = db.QueryRow(`SELECT id, price, plan_name FROM ev_maintenance_plan WHERE station_id=? ORDER BY id LIMIT 1`, stationID).
-		Scan(&id, &price, &name)
-	if id == 0 {
-		price = 99
-		name = "常规维保"
+	if len(docs) == 0 {
+		return 0, 99, "常规维保"
 	}
-	return
+	return store.Int64(docs[0], "id"), store.Float(docs[0], "price"), store.Str(docs[0], "plan_name")
 }
 
-func AdvanceMaint(db *sql.DB, uid, appointID int64, toStatus int, admin bool) error {
-	var owner, carID int64
-	var status int
-	err := db.QueryRow(`SELECT user_id, car_id, status FROM ev_maintenance_appointment WHERE id=?`, appointID).Scan(&owner, &carID, &status)
+func AdvanceMaint(db *store.DB, uid, appointID int64, toStatus int, admin bool) error {
+	doc, err := db.FindOne("ev_maintenance_appointment", bson.M{"id": appointID})
 	if err != nil {
 		return fmt.Errorf("预约不存在")
 	}
-	if !admin && owner != uid {
+	if !admin && store.Int64(doc, "user_id") != uid {
 		return fmt.Errorf("预约不存在")
 	}
+	status := int(store.Int64(doc, "status"))
 	if status == 3 || status == 4 {
 		return fmt.Errorf("预约已结束")
 	}
@@ -66,26 +62,23 @@ func AdvanceMaint(db *sql.DB, uid, appointID int64, toStatus int, admin bool) er
 	if toStatus == 4 && status != 0 && status != 1 {
 		return fmt.Errorf("当前状态不可取消")
 	}
-	_, err = db.Exec(`UPDATE ev_maintenance_appointment SET status=? WHERE id=?`, toStatus, appointID)
+	_, err = db.Set("ev_maintenance_appointment", bson.M{"id": appointID}, bson.M{"status": toStatus})
 	if err != nil {
 		return err
 	}
-	SyncVehicleOpsStatus(db, carID)
+	SyncVehicleOpsStatus(db, store.Int64(doc, "car_id"))
 	return nil
 }
 
-func PayMaint(db *sql.DB, uid, appointID int64) (map[string]any, error) {
-	var owner, carID int64
-	var status int
-	var price float64
-	err := db.QueryRow(`SELECT user_id, car_id, status, total_price FROM ev_maintenance_appointment WHERE id=?`, appointID).
-		Scan(&owner, &carID, &status, &price)
-	if err != nil || owner != uid {
+func PayMaint(db *store.DB, uid, appointID int64) (map[string]any, error) {
+	doc, err := db.FindOne("ev_maintenance_appointment", bson.M{"id": appointID})
+	if err != nil || store.Int64(doc, "user_id") != uid {
 		return nil, fmt.Errorf("预约不存在")
 	}
-	if status != 2 {
+	if store.Int64(doc, "status") != 2 {
 		return nil, fmt.Errorf("当前预约无需支付")
 	}
+	price := store.Float(doc, "total_price")
 	if price < 0 {
 		price = 0
 	}
@@ -99,11 +92,24 @@ func PayMaint(db *sql.DB, uid, appointID int64) (map[string]any, error) {
 		}
 	}
 	now := timefmt.Now()
-	_, _ = db.Exec(`UPDATE ev_maintenance_appointment SET status=3, payment_method='BALANCE', payment_time=? WHERE id=? AND status=2`, now, appointID)
-	_, _ = db.Exec(`UPDATE ev_tire_pressure SET warning_level=0 WHERE car_id=? AND warning_level>0`, carID)
-	_, _ = db.Exec(`UPDATE ev_battery SET health=LEAST(100, health+8), status=IF(status=4,2,status) WHERE vehicle_id=?`, carID)
-	_, _ = db.Exec(`INSERT INTO ev_brake_rating (user_id,car_id,ride_id,score,comment,create_time) VALUES (?,?,?,?,?,?)`,
-		uid, carID, -appointID, 5, "维保后刹车复检合格", now)
+	carID := store.Int64(doc, "car_id")
+	_, _ = db.Set("ev_maintenance_appointment", bson.M{"id": appointID, "status": 2}, bson.M{"status": 3, "payment_method": "BALANCE", "payment_time": now})
+	_, _ = db.SetMany("ev_tire_pressure", bson.M{"car_id": carID, "warning_level": bson.M{"$gt": 0}}, bson.M{"warning_level": 0})
+	bats, _ := db.Find("ev_battery", bson.M{"vehicle_id": carID}, nil, 0, 0)
+	for _, bat := range bats {
+		health := int(store.Int64(bat, "health")) + 8
+		if health > 100 {
+			health = 100
+		}
+		status := int(store.Int64(bat, "status"))
+		if status == 4 {
+			status = 2
+		}
+		_, _ = db.Set("ev_battery", bson.M{"battery_id": store.Int64(bat, "battery_id")}, bson.M{"health": health, "status": status})
+	}
+	_, _ = db.InsertAuto("ev_brake_rating", "id", bson.M{
+		"user_id": uid, "car_id": carID, "ride_id": -appointID, "score": 5, "comment": "维保后刹车复检合格", "create_time": now,
+	})
 	SyncVehicleOpsStatus(db, carID)
 	bal, _ := WalletBalance(db, uid)
 	return map[string]any{"id": appointID, "status": 3, "statusLabel": MaintStatusLabel(3), "balance": bal, "amount": price}, nil

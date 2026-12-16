@@ -1,42 +1,42 @@
 package biz
 
 import (
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"fmt"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 const SwapFee = 2.00
 
-func UserCanSwapVehicle(db *sql.DB, uid, carID int64) (bool, string) {
-	var nature int
-	var owner sql.NullInt64
-	err := db.QueryRow(`SELECT plate_nature, owner_user_id FROM ev_vehicle WHERE car_id=?`, carID).Scan(&nature, &owner)
+func UserCanSwapVehicle(db *store.DB, uid, carID int64) (bool, string) {
+	doc, err := db.FindOne("ev_vehicle", bson.M{"car_id": carID})
 	if err != nil {
 		return false, "车辆不存在"
 	}
-	if nature == 2 && owner.Valid && owner.Int64 == uid {
+	if store.Int64(doc, "plate_nature") == 2 && store.Has(doc, "owner_user_id") && store.Int64(doc, "owner_user_id") == uid {
 		return true, ""
 	}
 	if UserEffectiveMonthlyRent(db, uid, carID, time.Now()) {
 		return true, ""
 	}
-	var riding int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM ev_ride_order WHERE user_id=? AND car_id=? AND status=1`, uid, carID).Scan(&riding)
-	if riding > 0 {
+	n, _ := db.Count("ev_ride_order", bson.M{"user_id": uid, "car_id": carID, "status": 1})
+	if n > 0 {
 		return true, ""
 	}
 	return false, "仅本人私人车、月租车或当前骑行车辆可换电"
 }
 
-func EnsureVehicleBattery(db *sql.DB, carID int64) (batteryID int64, soc int, err error) {
-	err = db.QueryRow(`SELECT battery_id, soc FROM ev_battery WHERE vehicle_id=? ORDER BY battery_id DESC LIMIT 1`, carID).Scan(&batteryID, &soc)
-	if err == nil {
-		return batteryID, soc, nil
+func EnsureVehicleBattery(db *store.DB, carID int64) (batteryID int64, soc int, err error) {
+	docs, err := db.Find("ev_battery", bson.M{"vehicle_id": carID}, bson.D{{Key: "battery_id", Value: -1}}, 0, 1)
+	if err == nil && len(docs) > 0 {
+		return store.Int64(docs[0], "battery_id"), int(store.Int64(docs[0], "soc")), nil
 	}
-	var cap float64
-	_ = db.QueryRow(`SELECT battery_capacity, battery_soc FROM ev_vehicle WHERE car_id=?`, carID).Scan(&cap, &soc)
+	car, _ := db.FindOne("ev_vehicle", bson.M{"car_id": carID})
+	cap := store.Float(car, "battery_capacity")
+	soc = int(store.Int64(car, "battery_soc"))
 	if soc <= 0 {
 		soc = 35
 	}
@@ -44,22 +44,24 @@ func EnsureVehicleBattery(db *sql.DB, carID int64) (batteryID int64, soc int, er
 		cap = 1.5
 	}
 	no := fmt.Sprintf("BAT-CAR-%d-%d", carID, time.Now().UnixNano()%100000)
-	res, err := db.Exec(`INSERT INTO ev_battery (battery_no,capacity,soc,health,status,vehicle_id) VALUES (?,?,?,?,2,?)`,
-		no, cap, soc, 90, carID)
-	if err != nil {
-		return 0, 0, err
+	id, err := db.InsertAuto("ev_battery", "battery_id", bson.M{
+		"battery_no": no, "capacity": cap, "soc": soc, "health": 90, "status": 2, "vehicle_id": carID,
+	})
+	return id, soc, err
+}
+
+func PickCabinetBattery(db *store.DB, cabinetID int64) (int64, error) {
+	docs, err := db.Find("ev_battery", bson.M{
+		"cabinet_id": cabinetID, "status": bson.M{"$in": []int{1, 3}}, "vehicle_id": nil,
+		"soc": bson.M{"$gte": 80}, "health": bson.M{"$gte": 70},
+	}, bson.D{{Key: "soc", Value: -1}, {Key: "health", Value: -1}, {Key: "battery_id", Value: 1}}, 0, 1)
+	if err != nil || len(docs) == 0 {
+		return 0, store.ErrNoDocuments
 	}
-	id, _ := res.LastInsertId()
-	return id, soc, nil
+	return store.Int64(docs[0], "battery_id"), nil
 }
 
-func PickCabinetBattery(db *sql.DB, cabinetID int64) (int64, error) {
-	var id int64
-	err := db.QueryRow(`SELECT battery_id FROM ev_battery WHERE cabinet_id=? AND status IN (1,3) AND vehicle_id IS NULL AND soc>=80 AND health>=70 ORDER BY soc DESC, health DESC, battery_id LIMIT 1`, cabinetID).Scan(&id)
-	return id, err
-}
-
-func PerformSwap(db *sql.DB, uid, carID, cabinetID int64) (map[string]any, error) {
+func PerformSwap(db *store.DB, uid, carID, cabinetID int64) (map[string]any, error) {
 	if HasPendingOrder(db, uid) {
 		return nil, fmt.Errorf("您有待支付订单，请先支付或取消")
 	}
@@ -67,18 +69,15 @@ func PerformSwap(db *sql.DB, uid, carID, cabinetID int64) (map[string]any, error
 	if !ok {
 		return nil, fmt.Errorf("%s", msg)
 	}
-	var campusID, cabCampus int64
-	var cabStatus int
-	var stationID sql.NullInt64
-	err := db.QueryRow(`SELECT campus_id FROM ev_vehicle WHERE car_id=?`, carID).Scan(&campusID)
+	car, err := db.FindOne("ev_vehicle", bson.M{"car_id": carID})
 	if err != nil {
 		return nil, fmt.Errorf("车辆不存在")
 	}
-	err = db.QueryRow(`SELECT campus_id, status, station_id FROM ev_swap_cabinet WHERE id=?`, cabinetID).Scan(&cabCampus, &cabStatus, &stationID)
-	if err != nil || cabStatus != 1 {
+	cab, err := db.FindOne("ev_swap_cabinet", bson.M{"id": cabinetID})
+	if err != nil || store.Int64(cab, "status") != 1 {
 		return nil, fmt.Errorf("换电柜不可用")
 	}
-	if cabCampus != campusID {
+	if store.Int64(cab, "campus_id") != store.Int64(car, "campus_id") {
 		return nil, fmt.Errorf("只能使用当前车辆所在校区的换电柜")
 	}
 	oldID, _, err := EnsureVehicleBattery(db, carID)
@@ -102,30 +101,32 @@ func PerformSwap(db *sql.DB, uid, carID, cabinetID int64) (map[string]any, error
 		}
 	}
 	now := timefmt.Now()
-	_, err = db.Exec(`UPDATE ev_battery SET status=3, vehicle_id=NULL, cabinet_id=?, station_id=? WHERE battery_id=?`,
-		cabinetID, stationID, oldID)
-	if err != nil {
+	var station any
+	if store.Has(cab, "station_id") {
+		station = store.Int64(cab, "station_id")
+	}
+	if _, err = db.Set("ev_battery", bson.M{"battery_id": oldID}, bson.M{"status": 3, "vehicle_id": nil, "cabinet_id": cabinetID, "station_id": station}); err != nil {
 		return nil, fmt.Errorf("换电失败")
 	}
-	_, err = db.Exec(`UPDATE ev_battery SET status=2, vehicle_id=?, cabinet_id=NULL WHERE battery_id=?`, carID, newID)
-	if err != nil {
+	if _, err = db.Set("ev_battery", bson.M{"battery_id": newID}, bson.M{"status": 2, "vehicle_id": carID, "cabinet_id": nil}); err != nil {
 		return nil, fmt.Errorf("换电失败")
 	}
-	var soc int
-	var cap float64
-	_ = db.QueryRow(`SELECT soc, capacity FROM ev_battery WHERE battery_id=?`, newID).Scan(&soc, &cap)
-	_, _ = db.Exec(`UPDATE ev_vehicle SET battery_soc=?, battery_capacity=? WHERE car_id=?`, soc, cap, carID)
+	neu, _ := db.FindOne("ev_battery", bson.M{"battery_id": newID})
+	soc := int(store.Int64(neu, "soc"))
+	cap := store.Float(neu, "capacity")
+	_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{"battery_soc": soc, "battery_capacity": cap})
 	stID := int64(0)
-	if stationID.Valid {
-		stID = stationID.Int64
+	if store.Has(cab, "station_id") {
+		stID = store.Int64(cab, "station_id")
 	}
 	no := fmt.Sprintf("SW%d%d", uid, time.Now().UnixNano())
-	res, err := db.Exec(`INSERT INTO ev_battery_swap (swap_no,user_id,vehicle_id,old_battery_id,new_battery_id,station_id,cabinet_id,amount,payment_method,status,swap_time) VALUES (?,?,?,?,?,?,?,?,?,1,?)`,
-		no, uid, carID, oldID, newID, stID, cabinetID, amount, payMethod, now)
+	swapID, err := db.InsertAuto("ev_battery_swap", "swap_id", bson.M{
+		"swap_no": no, "user_id": uid, "vehicle_id": carID, "old_battery_id": oldID, "new_battery_id": newID,
+		"station_id": stID, "cabinet_id": cabinetID, "amount": amount, "payment_method": payMethod, "status": 1, "swap_time": now,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("换电记录写入失败")
 	}
-	swapID, _ := res.LastInsertId()
 	if amount > 0 {
 		if err := WalletDeduct(db, uid, amount, "SWAP", swapID, "换电费用"); err != nil {
 			return nil, fmt.Errorf("余额不足，请先充值")

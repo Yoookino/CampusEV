@@ -1,7 +1,7 @@
 package biz
 
 import (
-	"database/sql"
+	"campus-ev/internal/store"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 const (
@@ -42,7 +44,7 @@ type openMeteoResponse struct {
 	} `json:"current"`
 }
 
-func StartWeatherSync(db *sql.DB) {
+func StartWeatherSync(db *store.DB) {
 	go func() {
 		refreshLiveWeather(db)
 		ticker := time.NewTicker(weatherTTL)
@@ -58,7 +60,7 @@ func isFuzhou(city string) bool {
 	return c == "" || c == "福州" || c == "福州市" || strings.EqualFold(c, "Fuzhou")
 }
 
-func refreshLiveWeather(db *sql.DB) {
+func refreshLiveWeather(db *store.DB) {
 	liveWeather.mu.Lock()
 	defer liveWeather.mu.Unlock()
 	now := time.Now()
@@ -128,21 +130,21 @@ func FetchFuzhouWeather() (WeatherInfo, error) {
 	return info, nil
 }
 
-func persistWeather(db *sql.DB, info WeatherInfo) {
+func persistWeather(db *store.DB, info WeatherInfo) {
 	if db == nil {
 		return
 	}
 	today := time.Now().In(time.Local).Format("2006-01-02")
-	res, err := db.Exec(`UPDATE ev_weather SET weather=?,temperature=?,wind=?,humidity=? WHERE city=? AND weather_date=?`,
-		info.Weather, info.Temperature, info.Wind, info.Humidity, "福州", today)
-	if err != nil {
+	n, err := db.Set("ev_weather", bson.M{"city": "福州", "weather_date": today}, bson.M{
+		"weather": info.Weather, "temperature": info.Temperature, "wind": info.Wind, "humidity": info.Humidity,
+	})
+	if err != nil || n > 0 {
 		return
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		_, _ = db.Exec(`INSERT INTO ev_weather (city,weather_date,weather,temperature,wind,humidity) VALUES (?,?,?,?,?,?)`,
-			"福州", today, info.Weather, info.Temperature, info.Wind, info.Humidity)
-	}
+	_, _ = db.InsertAuto("ev_weather", "id", bson.M{
+		"city": "福州", "weather_date": today, "weather": info.Weather,
+		"temperature": info.Temperature, "wind": info.Wind, "humidity": info.Humidity,
+	})
 }
 
 func MapWeatherCode(code int, precip float64) string {

@@ -14,6 +14,12 @@ struct DataIntResponse: Decodable {
     let data: Int?
 }
 
+/// 提交类接口只判断 code。后端 data 可能是数字，也可能是对象。
+struct AckResponse: Decodable {
+    let code: Int?
+    let msg: String?
+}
+
 struct DataStringResponse: Decodable {
     let code: Int?
     let msg: String?
