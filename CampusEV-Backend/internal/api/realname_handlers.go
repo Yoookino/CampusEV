@@ -4,16 +4,16 @@ import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/response"
-	"campus-ev/internal/timefmt"
-	"database/sql"
+	"campus-ev/internal/store"
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *API) UploadFile(w http.ResponseWriter, r *http.Request) {
-	_, ok := a.requireUser(w, r)
-	if !ok {
+	if _, ok := a.requireUser(w, r); !ok {
 		return
 	}
 	if err := r.ParseMultipartForm(10 << 20); err != nil {
@@ -40,27 +40,20 @@ func (a *API) RealnameMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	biz.ProcessPendingAutoReviews(a.DB, uid)
-	var id, idType, status int
-	var realName, idNum, front, back, studentNo string
-	var schoolID, campusID int64
-	var stuCard, reject string
-	var ct, reviewed sql.NullTime
-	err := a.DB.QueryRow(`SELECT id,id_type,real_name,id_number,id_front_img,id_back_img,student_no,school_id,campus_id,student_card_img,status,reject_reason,create_time,reviewed_at FROM ev_realname WHERE user_id=?`, uid).
-		Scan(&id, &idType, &realName, &idNum, &front, &back, &studentNo, &schoolID, &campusID, &stuCard, &status, &reject, &ct, &reviewed)
-	if err == sql.ErrNoRows {
+	doc, found := a.one("ev_realname", bson.M{"user_id": uid})
+	if !found {
 		response.OK(w, "", nil)
 		return
 	}
-	if err != nil {
-		response.BizErr(w, "查询失败")
-		return
-	}
-	apiSt := biz.RealNameAPIStatus(a.DB, uid)
+	status := int(store.Int64(doc, "status"))
 	response.OK(w, "", map[string]any{
-		"id": id, "idType": idType, "realName": realName, "idNumber": biz.MaskIDNumber(idNum),
-		"idFrontImg": front, "idBackImg": back, "studentNo": studentNo, "schoolId": schoolID, "campusId": campusID,
-		"studentCardImg": stuCard, "status": apiSt, "statusLabel": labels.RealNameStatus(status),
-		"rejectReason": reject, "createTime": timefmt.Format(ct.Time), "reviewedAt": timefmt.Format(reviewed.Time),
+		"id": store.Int64(doc, "id"), "idType": store.Int64(doc, "id_type"), "realName": store.Str(doc, "real_name"),
+		"idNumber": biz.MaskIDNumber(store.Str(doc, "id_number")),
+		"idFrontImg": store.Str(doc, "id_front_img"), "idBackImg": store.Str(doc, "id_back_img"),
+		"studentNo": store.Str(doc, "student_no"), "schoolId": store.Int64(doc, "school_id"), "campusId": store.Int64(doc, "campus_id"),
+		"studentCardImg": store.Str(doc, "student_card_img"), "status": biz.RealNameAPIStatus(a.DB, uid),
+		"statusLabel": labels.RealNameStatus(status), "rejectReason": store.Str(doc, "reject_reason"),
+		"createTime": fmtDocTime(doc, "create_time"), "reviewedAt": fmtDocTime(doc, "reviewed_at"),
 	})
 }
 
@@ -92,9 +85,9 @@ func (a *API) RealnameSubmit(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "请填写必填信息")
 		return
 	}
-	var status int
-	err := a.DB.QueryRow(`SELECT status FROM ev_realname WHERE user_id=?`, uid).Scan(&status)
-	if err == nil {
+	existing, has := a.one("ev_realname", bson.M{"user_id": uid})
+	if has {
+		status := store.Int64(existing, "status")
 		if status == 1 {
 			response.BizErr(w, "已完成实名认证")
 			return
@@ -104,29 +97,33 @@ func (a *API) RealnameSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var dup int
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_realname WHERE user_id<>? AND status<>2 AND (id_number=? OR student_no=?)`, uid, body.IDNumber, body.StudentNo).Scan(&dup)
-	if dup > 0 {
+	if a.count("ev_realname", bson.M{
+		"user_id": bson.M{"$ne": uid}, "status": bson.M{"$ne": 2},
+		"$or":     []bson.M{{"id_number": body.IDNumber}, {"student_no": body.StudentNo}},
+	}) > 0 {
 		response.BizErr(w, "该证件或学号已被其他账号绑定")
 		return
 	}
 	now := time.Now().In(time.Local)
-	if err == sql.ErrNoRows {
-		res, e := a.DB.Exec(`INSERT INTO ev_realname (user_id,id_type,real_name,id_number,id_front_img,id_back_img,student_no,school_id,campus_id,student_card_img,status,create_time,update_time) VALUES (?,?,?,?,?,?,?,?,?,?,0,?,?)`,
-			uid, body.IDType, body.RealName, body.IDNumber, body.IDFrontImg, body.IDBackImg, body.StudentNo, body.SchoolID, body.CampusID, body.StudentCardImg, now, now)
-		if e != nil {
+	fields := bson.M{
+		"id_type": body.IDType, "real_name": body.RealName, "id_number": body.IDNumber,
+		"id_front_img": body.IDFrontImg, "id_back_img": body.IDBackImg, "student_no": body.StudentNo,
+		"school_id": body.SchoolID, "campus_id": body.CampusID, "student_card_img": body.StudentCardImg,
+		"status": 0, "reject_reason": "", "create_time": now, "update_time": now,
+	}
+	if !has {
+		fields["user_id"] = uid
+		id, err := a.DB.InsertAuto("ev_realname", "id", fields)
+		if err != nil {
 			response.BizErr(w, "提交失败")
 			return
 		}
-		id, _ := res.LastInsertId()
 		response.OK(w, "", map[string]any{"id": id, "status": 0})
 		return
 	}
-	_, _ = a.DB.Exec(`UPDATE ev_realname SET id_type=?,real_name=?,id_number=?,id_front_img=?,id_back_img=?,student_no=?,school_id=?,campus_id=?,student_card_img=?,status=0,reject_reason='',create_time=?,update_time=? WHERE user_id=?`,
-		body.IDType, body.RealName, body.IDNumber, body.IDFrontImg, body.IDBackImg, body.StudentNo, body.SchoolID, body.CampusID, body.StudentCardImg, now, now, uid)
-	var id int64
-	_ = a.DB.QueryRow(`SELECT id FROM ev_realname WHERE user_id=?`, uid).Scan(&id)
-	response.OK(w, "", map[string]any{"id": id, "status": 0})
+	_, _ = a.DB.Set("ev_realname", bson.M{"user_id": uid}, fields)
+	doc, _ := a.one("ev_realname", bson.M{"user_id": uid})
+	response.OK(w, "", map[string]any{"id": store.Int64(doc, "id"), "status": 0})
 }
 
 func (a *API) LicenseMe(w http.ResponseWriter, r *http.Request) {
@@ -135,34 +132,27 @@ func (a *API) LicenseMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	biz.ProcessPendingAutoReviews(a.DB, uid)
-	var id, status int
-	var licNo, class, img, reject string
-	var vf, vu sql.NullTime
-	var ct, reviewed sql.NullTime
-	err := a.DB.QueryRow(`SELECT id,license_no,license_class,valid_from,valid_until,image_path,status,reject_reason,create_time,reviewed_at FROM ev_driver_license WHERE user_id=? ORDER BY id DESC LIMIT 1`, uid).
-		Scan(&id, &licNo, &class, &vf, &vu, &img, &status, &reject, &ct, &reviewed)
-	if err == sql.ErrNoRows {
+	docs, err := a.DB.Find("ev_driver_license", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 1)
+	if err != nil || len(docs) == 0 {
 		response.OK(w, "", nil)
 		return
 	}
-	if err != nil {
-		response.BizErr(w, "查询失败")
-		return
-	}
-	apiSt := biz.LicenseAPIStatus(a.DB, uid)
+	doc := docs[0]
+	status := int(store.Int64(doc, "status"))
 	response.OK(w, "", map[string]any{
-		"id": id, "licenseNo": licNo, "licenseClass": class,
-		"validFrom": formatDate(vf), "validUntil": formatDate(vu),
-		"imagePath": img, "status": apiSt, "statusLabel": labels.LicenseStatus(status),
-		"rejectReason": reject, "createTime": timefmt.Format(ct.Time), "reviewedAt": timefmt.Format(reviewed.Time),
+		"id": store.Int64(doc, "id"), "licenseNo": store.Str(doc, "license_no"), "licenseClass": store.Str(doc, "license_class"),
+		"validFrom": formatDateDoc(doc, "valid_from"), "validUntil": formatDateDoc(doc, "valid_until"),
+		"imagePath": store.Str(doc, "image_path"), "status": biz.LicenseAPIStatus(a.DB, uid),
+		"statusLabel": labels.LicenseStatus(status), "rejectReason": store.Str(doc, "reject_reason"),
+		"createTime": fmtDocTime(doc, "create_time"), "reviewedAt": fmtDocTime(doc, "reviewed_at"),
 	})
 }
 
-func formatDate(t sql.NullTime) string {
-	if !t.Valid {
-		return ""
+func formatDateDoc(doc bson.M, key string) string {
+	if t, ok := store.TimeVal(doc, key); ok {
+		return t.Format("2006-01-02")
 	}
-	return t.Time.Format("2006-01-02")
+	return store.Str(doc, key)
 }
 
 func (a *API) LicenseSubmit(w http.ResponseWriter, r *http.Request) {
@@ -194,31 +184,28 @@ func (a *API) LicenseSubmit(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "有效期无效")
 		return
 	}
-	var st int
-	err = a.DB.QueryRow(`SELECT status FROM ev_driver_license WHERE user_id=? ORDER BY id DESC LIMIT 1`, uid).Scan(&st)
-	if err == nil && st == 0 {
+	docs, _ := a.DB.Find("ev_driver_license", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 1)
+	if len(docs) > 0 && store.Int64(docs[0], "status") == 0 {
 		response.BizErr(w, "审核中，请稍候")
 		return
 	}
 	now := time.Now().In(time.Local)
-	var vf interface{} = body.ValidFrom
-	if body.ValidFrom == "" {
-		vf = nil
-	}
-	if err == sql.ErrNoRows {
-		res, e := a.DB.Exec(`INSERT INTO ev_driver_license (user_id,license_no,license_class,valid_from,valid_until,image_path,status,create_time,update_time) VALUES (?,?,?,?,?,?,0,?,?)`,
-			uid, body.LicenseNo, class, vf, vu, body.ImagePath, now, now)
-		if e != nil {
-			response.BizErr(w, "提交失败")
-			return
+	var vf any
+	if body.ValidFrom != "" {
+		if t, e := time.ParseInLocation("2006-01-02", body.ValidFrom, time.Local); e == nil {
+			vf = t
+		} else {
+			vf = body.ValidFrom
 		}
-		id, _ := res.LastInsertId()
-		response.OK(w, "", map[string]any{"id": id, "status": 0})
+	}
+	id, err := a.DB.InsertAuto("ev_driver_license", "id", bson.M{
+		"user_id": uid, "license_no": body.LicenseNo, "license_class": class,
+		"valid_from": vf, "valid_until": vu, "image_path": body.ImagePath, "status": 0,
+		"create_time": now, "update_time": now,
+	})
+	if err != nil {
+		response.BizErr(w, "提交失败")
 		return
 	}
-	_, _ = a.DB.Exec(`INSERT INTO ev_driver_license (user_id,license_no,license_class,valid_from,valid_until,image_path,status,create_time,update_time) VALUES (?,?,?,?,?,?,0,?,?)`,
-		uid, body.LicenseNo, class, vf, vu, body.ImagePath, now, now)
-	var id int64
-	_ = a.DB.QueryRow(`SELECT id FROM ev_driver_license WHERE user_id=? ORDER BY id DESC LIMIT 1`, uid).Scan(&id)
 	response.OK(w, "", map[string]any{"id": id, "status": 0})
 }

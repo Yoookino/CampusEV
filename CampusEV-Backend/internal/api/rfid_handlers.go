@@ -5,12 +5,14 @@ import (
 	"campus-ev/internal/labels"
 	"campus-ev/internal/media"
 	"campus-ev/internal/response"
-	"campus-ev/internal/timefmt"
-	"database/sql"
+	"campus-ev/internal/store"
 	"encoding/json"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 var passNoRe = regexp.MustCompile(`^[A-Z0-9]{4,32}$`)
@@ -21,32 +23,23 @@ func (a *API) RFIDPasses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	biz.ProcessPendingAutoReviews(a.DB, uid)
-	rows, err := a.DB.Query(`SELECT p.id,p.pass_no,p.status,p.remark,p.issued_at,p.create_time,v.id,v.plate_city,v.plate_no FROM ev_rfid_pass p LEFT JOIN ev_private_vehicle v ON v.rfid_pass_id=p.id WHERE p.user_id=? ORDER BY p.id DESC`, uid)
+	docs, err := a.DB.Find("ev_rfid_pass", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id, status int
-		var passNo, remark string
-		var issued sql.NullTime
-		var ct sql.NullTime
-		var vid sql.NullInt64
-		var pcity, pno sql.NullString
-		_ = rows.Scan(&id, &passNo, &status, &remark, &issued, &ct, &vid, &pcity, &pno)
-		var bound any = nil
-		var plate string
-		if vid.Valid {
-			bound = vid.Int64
-			if pcity.Valid && pno.Valid {
-				plate = pcity.String + "·" + pno.String
-			}
+	for _, p := range docs {
+		status := int(store.Int64(p, "status"))
+		var bound any
+		plate := ""
+		if pv, found := a.one("ev_private_vehicle", bson.M{"rfid_pass_id": store.Int64(p, "id")}); found {
+			bound = store.Int64(pv, "id")
+			plate = store.Str(pv, "plate_city") + "·" + store.Str(pv, "plate_no")
 		}
 		list = append(list, map[string]any{
-			"id": id, "passNo": passNo, "status": status, "statusLabel": labels.RFIDPassStatus(status),
-			"remark": remark, "issuedAt": timefmt.Format(issued.Time), "createTime": timefmt.Format(ct.Time),
+			"id": store.Int64(p, "id"), "passNo": store.Str(p, "pass_no"), "status": status, "statusLabel": labels.RFIDPassStatus(status),
+			"remark": store.Str(p, "remark"), "issuedAt": fmtDocTime(p, "issued_at"), "createTime": fmtDocTime(p, "create_time"),
 			"boundVehicleId": bound, "boundPlate": plate,
 		})
 	}
@@ -68,19 +61,18 @@ func (a *API) RFIDApply(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "通行证编号格式无效")
 		return
 	}
-	var exists int
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_rfid_pass WHERE pass_no=?`, no).Scan(&exists)
-	if exists > 0 {
+	if a.DB.Exists("ev_rfid_pass", bson.M{"pass_no": no}) {
 		response.BizErr(w, "该通行证编号已被登记")
 		return
 	}
 	now := biz.GenTxnTime()
-	res, err := a.DB.Exec(`INSERT INTO ev_rfid_pass (pass_no,user_id,status,remark,create_time,update_time) VALUES (?,?,0,?,?,?)`, no, uid, body.Remark, now, now)
+	id, err := a.DB.InsertAuto("ev_rfid_pass", "id", bson.M{
+		"pass_no": no, "user_id": uid, "status": 0, "remark": body.Remark, "create_time": now, "update_time": now,
+	})
 	if err != nil {
 		response.BizErr(w, "申请失败")
 		return
 	}
-	id, _ := res.LastInsertId()
 	response.OK(w, "", map[string]any{"id": id, "status": 0})
 }
 
@@ -97,21 +89,17 @@ func (a *API) RFIDCancel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id := r.PathValue("id")
-	var owner int
-	var status int
-	err := a.DB.QueryRow(`SELECT user_id, status FROM ev_rfid_pass WHERE id=?`, id).Scan(&owner, &status)
-	if err != nil || int64(owner) != uid {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	pass, found := a.one("ev_rfid_pass", bson.M{"id": id})
+	if !found || store.Int64(pass, "user_id") != uid {
 		response.BizErr(w, "通行证不存在")
 		return
 	}
-	var bound int
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_private_vehicle WHERE rfid_pass_id=?`, id).Scan(&bound)
-	if bound > 0 {
+	if a.count("ev_private_vehicle", bson.M{"rfid_pass_id": id}) > 0 {
 		response.BizErr(w, "请先解绑车辆")
 		return
 	}
-	_, _ = a.DB.Exec(`UPDATE ev_rfid_pass SET status=3, update_time=? WHERE id=?`, biz.GenTxnTime(), id)
+	_, _ = a.DB.Set("ev_rfid_pass", bson.M{"id": id}, bson.M{"status": 3, "update_time": biz.GenTxnTime()})
 	response.OK(w, "", 1)
 }
 
@@ -120,13 +108,12 @@ func (a *API) rfidStatusChange(w http.ResponseWriter, r *http.Request, from, to 
 	if !ok {
 		return
 	}
-	id := r.PathValue("id")
-	res, err := a.DB.Exec(`UPDATE ev_rfid_pass SET status=?, update_time=? WHERE id=? AND user_id=? AND status=?`, to, biz.GenTxnTime(), id, uid, from)
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	n, err := a.DB.Set("ev_rfid_pass", bson.M{"id": id, "user_id": uid, "status": from}, bson.M{"status": to, "update_time": biz.GenTxnTime()})
 	if err != nil {
 		response.BizErr(w, "操作失败")
 		return
 	}
-	n, _ := res.RowsAffected()
 	if n == 0 {
 		response.BizErr(w, "状态不允许此操作")
 		return
@@ -139,28 +126,23 @@ func (a *API) RFIDLogs(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id := r.PathValue("id")
-	var owner int64
-	_ = a.DB.QueryRow(`SELECT user_id FROM ev_rfid_pass WHERE id=?`, id).Scan(&owner)
-	if owner != uid {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	pass, found := a.one("ev_rfid_pass", bson.M{"id": id})
+	if !found || store.Int64(pass, "user_id") != uid {
 		response.BizErr(w, "无权查看")
 		return
 	}
-	rows, err := a.DB.Query(`SELECT id,gate_name,direction,access_time FROM ev_rfid_access_log WHERE pass_id=? ORDER BY id DESC`, id)
+	docs, err := a.DB.Find("ev_rfid_access_log", bson.M{"pass_id": id}, bson.D{{Key: "id", Value: -1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var lid, dir int
-		var gate string
-		var at sql.NullTime
-		_ = rows.Scan(&lid, &gate, &dir, &at)
+	for _, doc := range docs {
+		dir := int(store.Int64(doc, "direction"))
 		list = append(list, map[string]any{
-			"id": lid, "gateName": gate, "direction": dir, "directionLabel": labels.RFIDDirection(dir),
-			"accessTime": timefmt.Format(at.Time),
+			"id": store.Int64(doc, "id"), "gateName": store.Str(doc, "gate_name"), "direction": dir,
+			"directionLabel": labels.RFIDDirection(dir), "accessTime": fmtDocTime(doc, "access_time"),
 		})
 	}
 	response.OK(w, "", list)
@@ -171,22 +153,21 @@ func (a *API) PrivateVehiclesList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := a.DB.Query(`SELECT v.id,v.plate_city,v.plate_no,v.brand,v.model,v.color,v.vin,v.rfid_pass_id,p.pass_no,v.status,v.create_time FROM ev_private_vehicle v JOIN ev_rfid_pass p ON v.rfid_pass_id=p.id WHERE v.user_id=? ORDER BY v.id DESC`, uid)
+	docs, err := a.DB.Find("ev_private_vehicle", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id, rfidID, status int
-		var city, pno, brand, model, color, vin, passNo string
-		var ct sql.NullTime
-		_ = rows.Scan(&id, &city, &pno, &brand, &model, &color, &vin, &rfidID, &passNo, &status, &ct)
+	for _, v := range docs {
+		pass, _ := a.one("ev_rfid_pass", bson.M{"id": store.Int64(v, "rfid_pass_id")})
+		brand := store.Str(v, "brand")
 		list = append(list, map[string]any{
-			"id": id, "plateCity": city, "plateNo": pno, "plateNature": 2, "plateNatureLabel": "私人",
-			"brand": brand, "model": model, "color": color, "vin": vin,
-			"rfidPassId": rfidID, "rfidPassNo": passNo, "status": status, "createTime": timefmt.Format(ct.Time),
+			"id": store.Int64(v, "id"), "plateCity": store.Str(v, "plate_city"), "plateNo": store.Str(v, "plate_no"),
+			"plateNature": 2, "plateNatureLabel": "私人", "brand": brand, "model": store.Str(v, "model"),
+			"color": store.Str(v, "color"), "vin": store.Str(v, "vin"),
+			"rfidPassId": store.Int64(v, "rfid_pass_id"), "rfidPassNo": store.Str(pass, "pass_no"),
+			"status": store.Int64(v, "status"), "createTime": fmtDocTime(v, "create_time"),
 			"imagePaths": []string{media.BrandImage(brand)},
 		})
 	}
@@ -222,30 +203,26 @@ func (a *API) PrivateVehicleCreate(w http.ResponseWriter, r *http.Request) {
 	if body.PlateCity == "" {
 		body.PlateCity = "福州"
 	}
-	var passUID int
-	var passSt int
-	err := a.DB.QueryRow(`SELECT user_id, status FROM ev_rfid_pass WHERE id=?`, body.RFIDPassID).Scan(&passUID, &passSt)
-	if err != nil || int64(passUID) != uid || passSt != 1 {
+	pass, found := a.one("ev_rfid_pass", bson.M{"id": body.RFIDPassID})
+	if !found || store.Int64(pass, "user_id") != uid || store.Int64(pass, "status") != 1 {
 		response.BizErr(w, "通行证无效")
 		return
 	}
-	var bound int
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_private_vehicle WHERE rfid_pass_id=?`, body.RFIDPassID).Scan(&bound)
-	if bound > 0 {
+	if a.count("ev_private_vehicle", bson.M{"rfid_pass_id": body.RFIDPassID}) > 0 {
 		response.BizErr(w, "通行证已绑定车辆")
 		return
 	}
 	if body.PlateNo == "" {
 		body.PlateNo = genPlateNo()
 	}
-	now := biz.GenTxnTime()
-	res, err := a.DB.Exec(`INSERT INTO ev_private_vehicle (user_id,plate_city,plate_no,brand,model,color,vin,rfid_pass_id,status,create_time) VALUES (?,?,?,?,?,?,?,?,1,?)`,
-		uid, body.PlateCity, body.PlateNo, body.Brand, body.Model, body.Color, body.VIN, body.RFIDPassID, now)
+	id, err := a.DB.InsertAuto("ev_private_vehicle", "id", bson.M{
+		"user_id": uid, "plate_city": body.PlateCity, "plate_no": body.PlateNo, "brand": body.Brand, "model": body.Model,
+		"color": body.Color, "vin": body.VIN, "rfid_pass_id": body.RFIDPassID, "status": 1, "create_time": biz.GenTxnTime(),
+	})
 	if err != nil {
 		response.BizErr(w, "添加失败")
 		return
 	}
-	id, _ := res.LastInsertId()
 	response.OK(w, "", map[string]any{"id": id})
 }
 
@@ -254,9 +231,8 @@ func (a *API) PrivateVehicleDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	id := r.PathValue("id")
-	_, err := a.DB.Exec(`DELETE FROM ev_private_vehicle WHERE id=? AND user_id=?`, id, uid)
-	if err != nil {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if _, err := a.DB.DeleteOne("ev_private_vehicle", bson.M{"id": id, "user_id": uid}); err != nil {
 		response.BizErr(w, "删除失败")
 		return
 	}

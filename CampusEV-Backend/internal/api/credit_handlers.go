@@ -4,10 +4,13 @@ import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/response"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *API) CreditMe(w http.ResponseWriter, r *http.Request) {
@@ -32,48 +35,40 @@ func (a *API) CreditLogs(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := a.DB.Query(`SELECT id,change_amount,before_score,after_score,type,reason,create_time FROM ev_credit_log WHERE user_id=? ORDER BY id DESC`, uid)
+	docs, err := a.DB.Find("ev_credit_log", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id int64
-		var chg, before, after, typ int
-		var reason string
-		var ct time.Time
-		_ = rows.Scan(&id, &chg, &before, &after, &typ, &reason, &ct)
+	for _, doc := range docs {
+		typ := int(store.Int64(doc, "type"))
 		list = append(list, map[string]any{
-			"id": id, "changeAmount": chg, "beforeScore": before, "afterScore": after,
-			"type": typ, "typeLabel": labels.CreditLogType(typ), "reason": reason, "createTime": timefmt.Format(ct),
+			"id": store.Int64(doc, "id"), "changeAmount": store.Int64(doc, "change_amount"),
+			"beforeScore": store.Int64(doc, "before_score"), "afterScore": store.Int64(doc, "after_score"),
+			"type": typ, "typeLabel": labels.CreditLogType(typ), "reason": store.Str(doc, "reason"),
+			"createTime": fmtDocTime(doc, "create_time"),
 		})
 	}
 	response.OK(w, "", list)
 }
 
 func (a *API) CreditRules(w http.ResponseWriter, r *http.Request) {
-	uid, ok := a.requireUser(w, r)
-	if !ok {
+	if _, ok := a.requireUser(w, r); !ok {
 		return
 	}
-	_ = uid
-	rows, err := a.DB.Query(`SELECT id,code,name,category,points,description FROM ev_credit_rule WHERE enabled=1 ORDER BY id`)
+	docs, err := a.DB.Find("ev_credit_rule", bson.M{"enabled": 1}, bson.D{{Key: "id", Value: 1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id int64
-		var cat, pts int
-		var code, name, desc string
-		_ = rows.Scan(&id, &code, &name, &cat, &pts, &desc)
+	for _, doc := range docs {
+		cat := int(store.Int64(doc, "category"))
 		list = append(list, map[string]any{
-			"id": id, "code": code, "name": name, "category": cat, "categoryLabel": labels.CreditCategory(cat),
-			"points": pts, "description": desc,
+			"id": store.Int64(doc, "id"), "code": store.Str(doc, "code"), "name": store.Str(doc, "name"),
+			"category": cat, "categoryLabel": labels.CreditCategory(cat),
+			"points": store.Int64(doc, "points"), "description": store.Str(doc, "description"),
 		})
 	}
 	response.OK(w, "", list)
@@ -85,20 +80,17 @@ func (a *API) CreditLearningVideos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().In(time.Local)
-	rows, err := a.DB.Query(`SELECT id,title,description,duration_sec,points,cover FROM ev_learning_video WHERE enabled=1 ORDER BY sort, id`)
+	docs, err := a.DB.Find("ev_learning_video", bson.M{"enabled": 1}, bson.D{{Key: "sort", Value: 1}, {Key: "id", Value: 1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id int64
-		var dur, pts int
-		var title, desc, cover string
-		_ = rows.Scan(&id, &title, &desc, &dur, &pts, &cover)
+	for _, doc := range docs {
+		id := store.Int64(doc, "id")
 		list = append(list, map[string]any{
-			"id": id, "title": title, "description": desc, "durationSec": dur, "points": pts, "cover": cover,
+			"id": id, "title": store.Str(doc, "title"), "description": store.Str(doc, "description"),
+			"durationSec": store.Int64(doc, "duration_sec"), "points": store.Int64(doc, "points"), "cover": store.Str(doc, "cover"),
 			"learnedToday": biz.VideoLearnedToday(a.DB, uid, id, now),
 		})
 	}
@@ -118,13 +110,13 @@ func (a *API) CreditLearningComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().In(time.Local)
-	var title string
-	var vpts int
-	err := a.DB.QueryRow(`SELECT title, points FROM ev_learning_video WHERE id=? AND enabled=1`, body.VideoID).Scan(&title, &vpts)
-	if err != nil {
+	video, found := a.one("ev_learning_video", bson.M{"id": body.VideoID, "enabled": 1})
+	if !found {
 		response.BizErr(w, "视频不存在")
 		return
 	}
+	title := store.Str(video, "title")
+	vpts := int(store.Int64(video, "points"))
 	score, _ := biz.EnsureCreditAccount(a.DB, uid)
 	today, month, _ := biz.LearnPointsTodayMonth(a.DB, uid, now)
 	if today >= 5 {
@@ -135,29 +127,26 @@ func (a *API) CreditLearningComplete(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "本月学习积分已达上限（20分）")
 		return
 	}
-	roomToday := 5 - today
-	roomMonth := 20 - month
-	roomScore := 100 - score
 	gain := vpts
-	if gain > roomToday {
-		gain = roomToday
+	if room := 5 - today; gain > room {
+		gain = room
 	}
-	if gain > roomMonth {
-		gain = roomMonth
+	if room := 20 - month; gain > room {
+		gain = room
 	}
-	if gain > roomScore {
-		gain = roomScore
+	if room := 100 - score; gain > room {
+		gain = room
 	}
 	if gain <= 0 {
 		response.BizErr(w, "当前无需加分")
 		return
 	}
 	after := score + gain
-	_, _ = a.DB.Exec(`UPDATE ev_credit_account SET score=?, updated_at=? WHERE user_id=?`, after, timefmt.Now(), uid)
-	_, _ = a.DB.Exec(`INSERT INTO ev_credit_log (user_id,change_amount,before_score,after_score,type,reason,create_time) VALUES (?,?,?,?,2,?,?)`,
-		uid, gain, score, after, "完成学习："+title, timefmt.Now())
-	_, _ = a.DB.Exec(`INSERT INTO ev_learning_record (user_id,video_id,points,create_time) VALUES (?,?,?,?)`, uid, body.VideoID, gain, now)
-	today += gain
-	month += gain
-	response.OK(w, "", map[string]any{"points": gain, "score": after, "todayLearnPoints": today, "monthLearnPoints": month})
+	_, _ = a.DB.Set("ev_credit_account", bson.M{"user_id": uid}, bson.M{"score": after, "updated_at": timefmt.Now()})
+	_, _ = a.DB.InsertAuto("ev_credit_log", "id", bson.M{
+		"user_id": uid, "change_amount": gain, "before_score": score, "after_score": after,
+		"type": 2, "reason": "完成学习：" + title, "create_time": timefmt.Now(),
+	})
+	_, _ = a.DB.InsertAuto("ev_learning_record", "id", bson.M{"user_id": uid, "video_id": body.VideoID, "points": gain, "create_time": now})
+	response.OK(w, "", map[string]any{"points": gain, "score": after, "todayLearnPoints": today + gain, "monthLearnPoints": month + gain})
 }

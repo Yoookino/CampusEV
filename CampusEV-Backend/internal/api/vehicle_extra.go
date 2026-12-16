@@ -3,9 +3,11 @@ package api
 import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *API) vehicleHealthMap(carID int64) map[string]any {
@@ -17,20 +19,21 @@ func (a *API) vehicleHealthMap(carID int64) map[string]any {
 	}
 }
 
-func (a *API) vehicleV2Map(carID int, uid int64, plateCity string, plateNature int, rentPrice float64, cond string, campusID int64, rentUID sql.NullInt64, rentExp sql.NullTime) map[string]any {
+func (a *API) vehicleV2Map(doc bson.M, uid int64) map[string]any {
 	rented := false
-	var retExp any = nil
+	var retExp any
 	now := time.Now()
-	if rentUID.Valid && rentExp.Valid && rentUID.Int64 == uid && rentExp.Time.After(now) {
-		rented = true
-		retExp = timefmt.Format(rentExp.Time)
+	if store.Has(doc, "rent_user_id") && store.Int64(doc, "rent_user_id") == uid {
+		if exp, ok := store.TimeVal(doc, "rent_expire_time"); ok && exp.After(now) {
+			rented = true
+			retExp = timefmt.Format(exp)
+		}
 	}
-	var lon, lat float64
-	_ = a.DB.QueryRow(`SELECT longitude, latitude FROM ev_vehicle WHERE car_id=?`, carID).Scan(&lon, &lat)
 	return map[string]any{
-		"plateCity": plateCity, "plateNature": plateNature, "plateNatureLabel": labels.PlateNature(plateNature),
-		"monthlyRentPrice": rentPrice, "conditionLabel": cond, "campusId": campusID,
-		"rentedByMe": rented, "rentExpireTime": retExp,
-		"longitude": lon, "latitude": lat,
+		"plateCity": store.Str(doc, "plate_city"), "plateNature": store.Int64(doc, "plate_nature"),
+		"plateNatureLabel": labels.PlateNature(int(store.Int64(doc, "plate_nature"))),
+		"monthlyRentPrice": store.Float(doc, "monthly_rent_price"), "conditionLabel": store.Str(doc, "condition_label"),
+		"campusId": store.Int64(doc, "campus_id"), "rentedByMe": rented, "rentExpireTime": retExp,
+		"longitude": store.Float(doc, "longitude"), "latitude": store.Float(doc, "latitude"),
 	}
 }

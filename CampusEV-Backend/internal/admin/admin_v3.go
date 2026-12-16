@@ -3,12 +3,15 @@ package admin
 import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"fmt"
 	"html/template"
 	"net/http"
 	"strconv"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *Admin) registerV3(mux *http.ServeMux) {
@@ -28,23 +31,17 @@ func (a *Admin) AdminOrderLocks(w http.ResponseWriter, r *http.Request) {
 	d.Title = "订单锁"
 	d.Nav = "order-locks"
 	d.Headers = []string{"ID", "手机", "车牌", "类型", "订单号", "锁定时间", "到期", "剩余(分)", "状态"}
-	showAll := r.URL.Query().Get("all") == "1"
-	q := `SELECT l.id,u.phonenumber,v.license_tag,l.order_type,l.order_id,l.locked_at,l.expire_at,l.status
-		FROM ev_order_lock l JOIN sys_user u ON l.user_id=u.user_id JOIN ev_vehicle v ON l.vehicle_id=v.car_id WHERE 1=1`
-	if !showAll {
-		q += ` AND l.status=1`
+	filter := bson.M{}
+	if r.URL.Query().Get("all") != "1" {
+		filter["status"] = 1
 	}
-	q += ` ORDER BY l.id DESC LIMIT 100`
 	now := time.Now().In(time.Local)
-	rows, _ := a.DB.Query(q)
-	for rows.Next() {
-		var id, oid int64
-		var orderType, phone, lic string
-		var locked, expire time.Time
-		var st int
-		_ = rows.Scan(&id, &phone, &lic, &orderType, &oid, &locked, &expire, &st)
+	for _, doc := range a.docs("ev_order_lock", filter, bson.D{{Key: "id", Value: -1}}, 100) {
+		id := di(doc, "id")
+		st := int(di(doc, "status"))
+		expire, _ := store.TimeVal(doc, "expire_at")
 		remain := 0
-		if st == 1 {
+		if st == 1 && !expire.IsZero() {
 			remain = int(expire.Sub(now).Minutes())
 			if remain < 0 {
 				remain = 0
@@ -57,23 +54,22 @@ func (a *Admin) AdminOrderLocks(w http.ResponseWriter, r *http.Request) {
 		} else {
 			actions = template.HTML(fmt.Sprintf(`<form class="inline" method="POST" action="/admin/order-locks/%d/release"><button class="btn btn-sm">手动释放</button></form>`, id))
 		}
-		otype := orderType
-		if orderType == "ride" {
+		otype := ds(doc, "order_type")
+		if otype == "ride" {
 			otype = "骑行"
-		} else if orderType == "charging" {
+		} else if otype == "charging" {
 			otype = "充电"
 		}
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				template.HTML(strconv.FormatInt(id, 10)), template.HTML(phone), template.HTML(lic),
-				template.HTML(otype), template.HTML(strconv.FormatInt(oid, 10)),
-				template.HTML(timefmt.Format(locked)), template.HTML(timefmt.Format(expire)),
+				template.HTML(strconv.FormatInt(id, 10)), template.HTML(a.phoneOf(di(doc, "user_id"))), template.HTML(a.plateOf(di(doc, "vehicle_id"))),
+				template.HTML(otype), template.HTML(strconv.FormatInt(di(doc, "order_id"), 10)),
+				template.HTML(docTime(doc, "locked_at")), template.HTML(docTime(doc, "expire_at")),
 				template.HTML(strconv.Itoa(remain)), template.HTML(statusLabel),
 			},
 			Actions: actions,
 		})
 	}
-	_ = rows.Close()
 	a.renderPage(w, "crud_list", d)
 }
 
@@ -100,45 +96,36 @@ func (a *Admin) AdminFaultReports(w http.ResponseWriter, r *http.Request) {
 	stF := r.URL.Query().Get("status")
 	d.Filters = []FilterField{{Name: "status", Label: "状态", Value: stF, Type: "select", Options: faultStatusOpts()}}
 	d.Headers = []string{"ID", "编号", "手机", "车牌", "类型", "描述", "状态", "时间", "处理备注"}
-	q := `SELECT f.id,f.report_no,u.phonenumber,v.license_tag,f.fault_type,f.description,f.status,f.create_time,f.handle_remark,f.id
-		FROM ev_fault_report f JOIN sys_user u ON f.user_id=u.user_id JOIN ev_vehicle v ON f.car_id=v.car_id WHERE 1=1`
-	args := []any{}
+	filter := bson.M{}
 	if stF != "" {
-		q += ` AND f.status=?`
-		args = append(args, stF)
+		filter["status"] = formInt(stF, 0)
 	}
-	if d.Q != "" {
-		like := "%" + d.Q + "%"
-		q += ` AND (f.report_no LIKE ? OR f.description LIKE ? OR v.license_tag LIKE ? OR u.phonenumber LIKE ?)`
-		args = append(args, like, like, like, like)
-	}
-	q += ` ORDER BY f.id DESC LIMIT 200`
-	rows, _ := a.DB.Query(q, args...)
-	for rows.Next() {
-		var id, fid int64
-		var no, phone, lic, desc, remark string
-		var ft, status int
-		var ct time.Time
-		_ = rows.Scan(&id, &no, &phone, &lic, &ft, &desc, &status, &ct, &remark, &fid)
-		if len(desc) > 40 {
-			desc = desc[:40] + "…"
+	for _, doc := range a.docs("ev_fault_report", filter, bson.D{{Key: "id", Value: -1}}, 200) {
+		phone := a.phoneOf(di(doc, "user_id"))
+		lic := a.plateOf(di(doc, "car_id"))
+		if !matchQ(d.Q, ds(doc, "report_no"), ds(doc, "description"), lic, phone) {
+			continue
 		}
-		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/fault-reports/edit?id=%d">编辑</a>`, fid)
-		acts += deleteConfirmForm("/admin/fault-reports/delete", "id", strconv.FormatInt(fid, 10))
+		id := di(doc, "id")
+		desc := ds(doc, "description")
+		if len([]rune(desc)) > 40 {
+			desc = string([]rune(desc)[:40]) + "…"
+		}
+		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/fault-reports/edit?id=%d">编辑</a>`, id)
+		acts += deleteConfirmForm("/admin/fault-reports/delete", "id", strconv.FormatInt(id, 10))
 		acts += fmt.Sprintf(`<form class="inline" method="POST" action="/admin/fault-reports/%d/handle">
 <input type="hidden" name="status" value="1"><input name="remark" placeholder="备注"><button class="btn btn-sm">处理中</button></form>
 <form class="inline" method="POST" action="/admin/fault-reports/%d/handle"><input type="hidden" name="status" value="2"><button class="btn btn-sm">完成</button></form>
-<form class="inline" method="POST" action="/admin/fault-reports/%d/handle"><input type="hidden" name="status" value="3"><input name="remark" placeholder="驳回原因"><button class="btn btn-sm btn-danger">驳回</button></form>`, fid, fid, fid)
+<form class="inline" method="POST" action="/admin/fault-reports/%d/handle"><input type="hidden" name="status" value="3"><input name="remark" placeholder="驳回原因"><button class="btn btn-sm btn-danger">驳回</button></form>`, id, id, id)
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				h(strconv.FormatInt(id, 10)), h(no), h(phone),
-				h(lic), h(labels.FaultType(ft)), h(desc),
-				h(labels.FaultStatus(status)), h(timefmt.Format(ct)), h(remark),
+				h(strconv.FormatInt(id, 10)), h(ds(doc, "report_no")), h(phone),
+				h(lic), h(labels.FaultType(int(di(doc, "fault_type")))), h(desc),
+				h(labels.FaultStatus(int(di(doc, "status")))), h(docTime(doc, "create_time")), h(ds(doc, "handle_remark")),
 			},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	a.applyFlash(&d, r)
 	a.renderPage(w, "crud_list", d)
 }
@@ -148,18 +135,17 @@ func (a *Admin) AdminFaultReportHandle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	id := r.PathValue("id")
+	id := id64(r.PathValue("id"))
 	st, _ := strconv.Atoi(r.FormValue("status"))
 	if st < 1 || st > 3 {
 		st = 1
 	}
 	now := timefmt.Now()
-	_, _ = a.DB.Exec(`UPDATE ev_fault_report SET status=?, handle_remark=?, handler='管理员', update_time=? WHERE id=?`,
-		st, r.FormValue("remark"), now, id)
-	var carID int64
-	_ = a.DB.QueryRow(`SELECT car_id FROM ev_fault_report WHERE id=?`, id).Scan(&carID)
-	if carID > 0 {
-		biz.SyncVehicleOpsStatus(a.DB, carID)
+	_, _ = a.DB.Set("ev_fault_report", bson.M{"id": id}, bson.M{"status": st, "handle_remark": r.FormValue("remark"), "handler": "管理员", "update_time": now})
+	if doc := a.one("ev_fault_report", bson.M{"id": id}); doc != nil {
+		if carID := di(doc, "car_id"); carID > 0 {
+			biz.SyncVehicleOpsStatus(a.DB, carID)
+		}
 	}
 	redirectList(w, r, "/admin/fault-reports", "处理完成", true)
 }

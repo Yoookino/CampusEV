@@ -1,7 +1,6 @@
 package db
 
 import (
-	"database/sql"
 	"fmt"
 	"math"
 	"math/rand"
@@ -9,12 +8,15 @@ import (
 
 	"campus-ev/internal/biz"
 	"campus-ev/internal/media"
+	"campus-ev/internal/store"
+
+	"go.mongodb.org/mongo-driver/bson"
 	"golang.org/x/crypto/bcrypt"
 )
 
-func Seed(db *sql.DB) error {
-	var n int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM sys_user`).Scan(&n); err != nil {
+func Seed(db *store.DB) error {
+	n, err := db.Count("sys_user", bson.M{})
+	if err != nil {
 		return err
 	}
 	if n > 0 {
@@ -26,10 +28,13 @@ func Seed(db *sql.DB) error {
 	if err := backfillMedia(db); err != nil {
 		return err
 	}
-	return seedV5(db)
+	if err := seedV5(db); err != nil {
+		return err
+	}
+	return padCourseData(db)
 }
 
-func seedSupplement(db *sql.DB) error {
+func seedSupplement(db *store.DB) error {
 	if err := backfillEBikeScale(db); err != nil {
 		return err
 	}
@@ -39,156 +44,187 @@ func seedSupplement(db *sql.DB) error {
 	if err := backfillMedia(db); err != nil {
 		return err
 	}
-	return seedV5(db)
+	if err := seedV5(db); err != nil {
+		return err
+	}
+	return padCourseData(db)
 }
 
-func backfillActiveChargeCars(db *sql.DB) error {
-	rows, err := db.Query(`SELECT order_id, user_id, car_id FROM ev_charging_order WHERE order_type=1`)
+func insertID(db *store.DB, coll, key string, id int64, doc bson.M) error {
+	doc[key] = id
+	doc["_id"] = id
+	return db.Insert(coll, doc)
+}
+
+func bumpSeq(db *store.DB, coll, key string) error {
+	docs, err := db.Find(coll, bson.M{}, bson.D{{Key: key, Value: -1}}, 0, 1)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	type active struct{ oid, uid, carID int64 }
-	var list []active
-	for rows.Next() {
-		var a active
-		if err := rows.Scan(&a.oid, &a.uid, &a.carID); err != nil {
-			continue
-		}
-		list = append(list, a)
+	var max int64
+	if len(docs) > 0 {
+		max = store.Int64(docs[0], key)
 	}
-	now := time.Now()
-	for _, a := range list {
-		if biz.UserCanChargeVehicle(db, a.carID, a.uid, now) {
-			continue
-		}
-		var next int64
-		err := db.QueryRow(`SELECT car_id FROM ev_vehicle
-			WHERE status=1 AND (
-				(plate_nature=2 AND owner_user_id=?)
-				OR (rent_user_id=? AND rent_expire_time IS NOT NULL AND rent_expire_time>?)
-			)
-			ORDER BY plate_nature DESC, car_id LIMIT 1`, a.uid, a.uid, now).Scan(&next)
-		if err != nil || next == 0 {
-			continue
-		}
-		_, _ = db.Exec(`UPDATE ev_charging_order SET car_id=? WHERE order_id=? AND order_type=1`, next, a.oid)
-		_, _ = db.Exec(`UPDATE ev_vehicle SET status=3 WHERE car_id=?`, next)
-		var still int
-		_ = db.QueryRow(`SELECT COUNT(*) FROM ev_charging_order WHERE car_id=? AND order_type=1`, a.carID).Scan(&still)
-		if still == 0 {
-			_, _ = db.Exec(`UPDATE ev_vehicle SET status=1 WHERE car_id=? AND status=3`, a.carID)
+	return db.EnsureSeq(coll, max)
+}
+
+func syncCounters(db *store.DB) error {
+	pairs := [][2]string{
+		{"ev_school", "id"}, {"ev_campus", "id"}, {"sys_user", "user_id"}, {"ev_admin", "id"},
+		{"ev_station", "station_id"}, {"ev_pile", "pile_id"}, {"ev_vehicle", "car_id"},
+		{"ev_swap_cabinet", "id"}, {"ev_battery", "battery_id"}, {"ev_battery_swap", "swap_id"},
+		{"ev_brake_rating", "id"}, {"ev_charging_order", "order_id"}, {"ev_ride_order", "ride_id"},
+		{"ev_wallet_txn", "id"}, {"ev_pass_product", "id"}, {"ev_user_pass", "id"}, {"ev_pass_usage", "id"},
+		{"ev_credit_log", "id"}, {"ev_credit_rule", "id"}, {"ev_learning_video", "id"}, {"ev_learning_record", "id"},
+		{"ev_realname", "id"}, {"ev_driver_license", "id"}, {"ev_rfid_pass", "id"}, {"ev_private_vehicle", "id"},
+		{"ev_rfid_access_log", "id"}, {"ev_speed_period", "id"}, {"ev_car_mileage", "mileage_id"},
+		{"ev_maintenance_station", "id"}, {"ev_maintenance_plan", "id"}, {"ev_maintenance_appointment", "id"},
+		{"ev_tire_pressure", "id"}, {"ev_weather", "id"}, {"ev_city", "id"}, {"ev_sms_code", "id"},
+		{"ev_home_pile", "id"}, {"ev_home_pile_share", "id"}, {"ev_order_lock", "id"}, {"ev_fault_report", "id"},
+	}
+	for _, p := range pairs {
+		if err := bumpSeq(db, p[0], p[1]); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func backfillEBikeScale(db *sql.DB) error {
-	if _, err := db.Exec(`UPDATE ev_pile SET capacity = CASE WHEN rate=1 THEN 0.48 ELSE 0.24 END WHERE capacity >= 3`); err != nil {
-		return err
+func nextSeedID(db *store.DB, coll, key string) int64 {
+	docs, _ := db.Find(coll, bson.M{}, bson.D{{Key: key, Value: -1}}, 0, 1)
+	if len(docs) == 0 {
+		return 1
 	}
-	_, _ = db.Exec(`UPDATE ev_home_pile SET power=0.24 WHERE power >= 3`)
+	return store.Int64(docs[0], key) + 1
+}
 
-	rows, err := db.Query(`SELECT o.order_id, o.pile_id, o.car_id, o.station_id, o.charged_quantity, o.charging_duration, o.order_type, o.payment_amount
-		FROM ev_charging_order o WHERE o.order_type IN (2,3) AND o.charging_duration > 0`)
+func backfillActiveChargeCars(db *store.DB) error {
+	orders, err := db.Find("ev_charging_order", bson.M{"order_type": 1}, nil, 0, 0)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	type row struct {
-		id, pileID, carID, stationID int64
-		qty, dur, paid               float64
-		orderType                    int
-	}
-	var list []row
-	for rows.Next() {
-		var r row
-		if err := rows.Scan(&r.id, &r.pileID, &r.carID, &r.stationID, &r.qty, &r.dur, &r.orderType, &r.paid); err != nil {
+	now := time.Now()
+	for _, order := range orders {
+		uid := store.Int64(order, "user_id")
+		carID := store.Int64(order, "car_id")
+		if biz.UserCanChargeVehicle(db, carID, uid, now) {
 			continue
 		}
-		list = append(list, r)
+		cars, _ := db.Find("ev_vehicle", bson.M{"status": 1}, bson.D{{Key: "plate_nature", Value: -1}, {Key: "car_id", Value: 1}}, 0, 0)
+		var next int64
+		for _, car := range cars {
+			if biz.UserCanChargeVehicle(db, store.Int64(car, "car_id"), uid, now) {
+				next = store.Int64(car, "car_id")
+				break
+			}
+		}
+		if next == 0 {
+			continue
+		}
+		_, _ = db.Set("ev_charging_order", bson.M{"order_id": store.Int64(order, "order_id"), "order_type": 1}, bson.M{"car_id": next})
+		_, _ = db.Set("ev_vehicle", bson.M{"car_id": next}, bson.M{"status": 3})
+		still, _ := db.Count("ev_charging_order", bson.M{"car_id": carID, "order_type": 1})
+		if still == 0 {
+			_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID, "status": 3}, bson.M{"status": 1})
+		}
 	}
-	for _, r := range list {
+	return nil
+}
+
+func backfillEBikeScale(db *store.DB) error {
+	piles, _ := db.Find("ev_pile", bson.M{"capacity": bson.M{"$gte": 3}}, nil, 0, 0)
+	for _, p := range piles {
+		cap := 0.24
+		if store.Int64(p, "rate") == 1 {
+			cap = 0.48
+		}
+		_, _ = db.Set("ev_pile", bson.M{"pile_id": store.Int64(p, "pile_id")}, bson.M{"capacity": cap})
+	}
+	_, _ = db.SetMany("ev_home_pile", bson.M{"power": bson.M{"$gte": 3}}, bson.M{"power": 0.24})
+
+	orders, err := db.Find("ev_charging_order", bson.M{"order_type": bson.M{"$in": []int{2, 3}}, "charging_duration": bson.M{"$gt": 0}}, nil, 0, 0)
+	if err != nil {
+		return err
+	}
+	for _, r := range orders {
 		var rate int
 		var capacity, battery, price float64
-		_ = db.QueryRow(`SELECT rate, capacity FROM ev_pile WHERE pile_id=?`, r.pileID).Scan(&rate, &capacity)
-		_ = db.QueryRow(`SELECT battery_capacity FROM ev_vehicle WHERE car_id=?`, r.carID).Scan(&battery)
-		_ = db.QueryRow(`SELECT electricity_price FROM ev_station WHERE station_id=?`, r.stationID).Scan(&price)
-		qty := biz.SessionKWh(r.dur, biz.PilePowerKW(rate, capacity), battery)
-		if math.Abs(qty-r.qty) < 0.01 {
+		if pile, err := db.FindOne("ev_pile", bson.M{"pile_id": store.Int64(r, "pile_id")}); err == nil {
+			rate = int(store.Int64(pile, "rate"))
+			capacity = store.Float(pile, "capacity")
+		}
+		if car, err := db.FindOne("ev_vehicle", bson.M{"car_id": store.Int64(r, "car_id")}); err == nil {
+			battery = store.Float(car, "battery_capacity")
+		}
+		if st, err := db.FindOne("ev_station", bson.M{"station_id": store.Int64(r, "station_id")}); err == nil {
+			price = store.Float(st, "electricity_price")
+		}
+		qty := biz.SessionKWh(store.Float(r, "charging_duration"), biz.PilePowerKW(rate, capacity), battery)
+		if math.Abs(qty-store.Float(r, "charged_quantity")) < 0.01 {
 			continue
 		}
 		elec := math.Round(qty*price*100) / 100
 		svc := math.Round(qty*0.2*100) / 100
 		total := math.Round((elec+svc)*100) / 100
-		paid := r.paid
+		paid := store.Float(r, "payment_amount")
 		if paid > 0 {
 			paid = total
 		}
-		_, _ = db.Exec(`UPDATE ev_charging_order SET charged_quantity=?, electricity_cost=?, service_fee=?, total_amount=?, payment_amount=? WHERE order_id=?`,
-			qty, elec, svc, total, paid, r.id)
+		_, _ = db.Set("ev_charging_order", bson.M{"order_id": store.Int64(r, "order_id")}, bson.M{
+			"charged_quantity": qty, "electricity_cost": elec, "service_fee": svc, "total_amount": total, "payment_amount": paid,
+		})
 	}
 	return nil
 }
 
-func backfillMedia(db *sql.DB) error {
+func backfillMedia(db *store.DB) error {
 	if err := media.EnsureSeedFiles(); err != nil {
 		return err
 	}
-	rows, err := db.Query(`SELECT car_id, COALESCE(the_brand_of_the_vehicle, car_name, ''), COALESCE(image_paths,'') FROM ev_vehicle`)
+	cars, err := db.Find("ev_vehicle", bson.M{}, nil, 0, 0)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var brand, imgs string
-		if err := rows.Scan(&id, &brand, &imgs); err != nil {
+	for _, car := range cars {
+		imgs := store.Strings(car, "image_paths")
+		raw := store.Str(car, "image_paths")
+		if len(imgs) > 0 && !(len(imgs) == 1 && (imgs[0] == "" || imgs[0] == "[]")) {
 			continue
 		}
-		if imgs != "" && imgs != "[]" && imgs != "null" {
+		if raw != "" && raw != "[]" && raw != "null" {
 			continue
 		}
-		path := media.BrandImage(brand)
-		_, _ = db.Exec(`UPDATE ev_vehicle SET image_paths=? WHERE car_id=?`, fmt.Sprintf(`["%s"]`, path), id)
+		brand := store.Str(car, "the_brand_of_the_vehicle")
+		if brand == "" {
+			brand = store.Str(car, "car_name")
+		}
+		_, _ = db.Set("ev_vehicle", bson.M{"car_id": store.Int64(car, "car_id")}, bson.M{"image_paths": []string{media.BrandImage(brand)}})
 	}
-	stRows, err := db.Query(`SELECT station_id, station_name, COALESCE(pic_path,'') FROM ev_station`)
+	stations, err := db.Find("ev_station", bson.M{}, nil, 0, 0)
 	if err != nil {
 		return err
 	}
-	defer stRows.Close()
-	for stRows.Next() {
-		var id int64
-		var name, pic string
-		if err := stRows.Scan(&id, &name, &pic); err != nil {
+	for _, st := range stations {
+		if store.Str(st, "pic_path") != "" {
 			continue
 		}
-		if pic != "" {
-			continue
-		}
-		_, _ = db.Exec(`UPDATE ev_station SET pic_path=? WHERE station_id=?`, media.StationImage(name), id)
+		_, _ = db.Set("ev_station", bson.M{"station_id": store.Int64(st, "station_id")}, bson.M{"pic_path": media.StationImage(store.Str(st, "station_name"))})
 	}
-	_, _ = db.Exec(`UPDATE sys_user SET avatar=? WHERE avatar='' OR avatar IS NULL`, media.SeedPath("avatar-default.jpg"))
-	vRows, err := db.Query(`SELECT id, title, COALESCE(cover,'') FROM ev_learning_video`)
+	_, _ = db.SetMany("sys_user", bson.M{"$or": []bson.M{{"avatar": ""}, {"avatar": nil}}}, bson.M{"avatar": media.SeedPath("avatar-default.jpg")})
+	videos, err := db.Find("ev_learning_video", bson.M{}, nil, 0, 0)
 	if err != nil {
 		return err
 	}
-	defer vRows.Close()
-	for vRows.Next() {
-		var id int64
-		var title, cover string
-		if err := vRows.Scan(&id, &title, &cover); err != nil {
+	for _, v := range videos {
+		if store.Str(v, "cover") != "" {
 			continue
 		}
-		if cover != "" {
-			continue
-		}
-		_, _ = db.Exec(`UPDATE ev_learning_video SET cover=? WHERE id=?`, media.LearnCover(title), id)
+		_, _ = db.Set("ev_learning_video", bson.M{"id": store.Int64(v, "id")}, bson.M{"cover": media.LearnCover(store.Str(v, "title"))})
 	}
 	return nil
 }
 
-func seedAll(db *sql.DB) error {
+func seedAll(db *store.DB) error {
 	rng := rand.New(rand.NewSource(42))
 	now := time.Now().In(time.Local)
 	academicYear := biz.CurrentAcademicYear(now)
@@ -196,9 +232,7 @@ func seedAll(db *sql.DB) error {
 	hash, _ := bcrypt.GenerateFromPassword([]byte("123456"), bcrypt.DefaultCost)
 	adminHash, _ := bcrypt.GenerateFromPassword([]byte(seedAdminPassword()), bcrypt.DefaultCost)
 
-	_, err := db.Exec(`INSERT INTO ev_school (name, code, create_time) VALUES (?,?,?)`,
-		"阳光学院", "YGU", now)
-	if err != nil {
+	if err := insertID(db, "ev_school", "id", 1, bson.M{"name": "阳光学院", "code": "YGU", "create_time": now}); err != nil {
 		return err
 	}
 	campuses := []struct {
@@ -208,10 +242,10 @@ func seedAll(db *sql.DB) error {
 		{"阳光学院（校本部）", "福州市马尾区登龙路99号", 119.447887, 26.005046},
 		{"阳光学院（滨海校区）", "福州市长乐区古槐镇屿头村金滨路999号", 119.563298, 25.898735},
 	}
-	for _, c := range campuses {
-		_, err := db.Exec(`INSERT INTO ev_campus (school_id, name, address, longitude, latitude, create_time) VALUES (1,?,?,?,?,?)`,
-			c.name, c.addr, c.lon, c.lat, now)
-		if err != nil {
+	for i, c := range campuses {
+		if err := insertID(db, "ev_campus", "id", int64(i+1), bson.M{
+			"school_id": int64(1), "name": c.name, "address": c.addr, "longitude": c.lon, "latitude": c.lat, "create_time": now,
+		}); err != nil {
 			return err
 		}
 	}
@@ -230,34 +264,38 @@ func seedAll(db *sql.DB) error {
 		if i%2 == 0 {
 			campusID = 2
 		}
-		users = append(users, userSpec{
-			fmt.Sprintf("138000000%02d", i+1), name, string(hash), campusID,
-		})
+		users = append(users, userSpec{fmt.Sprintf("138000000%02d", i+1), name, string(hash), campusID})
 	}
 
 	phoneToUID := make(map[string]int64, len(users))
-	for _, u := range users {
-		res, err := db.Exec(`INSERT INTO sys_user (user_name,nick_name,phonenumber,password,avatar,email,sex,status,school_id,campus_id,create_time) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			u.phone, u.nick, u.phone, u.pwd, media.SeedPath("avatar-default.jpg"), "", "0", "0", 1, u.campusID, now)
-		if err != nil {
+	var txnID int64
+	var creditLogID int64
+	var realnameID int64
+	for i, u := range users {
+		uid := int64(i + 1)
+		if err := insertID(db, "sys_user", "user_id", uid, bson.M{
+			"user_name": u.phone, "nick_name": u.nick, "phonenumber": u.phone, "password": u.pwd,
+			"avatar": media.SeedPath("avatar-default.jpg"), "email": "", "sex": "0", "status": "0",
+			"school_id": int64(1), "campus_id": u.campusID, "create_time": now,
+		}); err != nil {
 			return err
 		}
-		id, _ := res.LastInsertId()
-		phoneToUID[u.phone] = id
+		phoneToUID[u.phone] = uid
 
 		balance := 50.0 + float64(rng.Intn(251))
 		if u.phone == "13812340721" {
 			balance = 200.0
 		}
 		balance = float64(int(balance*100+0.5)) / 100
-		_, err = db.Exec(`INSERT INTO ev_wallet (user_id, balance, updated_at) VALUES (?,?,?)`, id, balance, now)
-		if err != nil {
+		if err := db.Insert("ev_wallet", bson.M{"_id": uid, "user_id": uid, "balance": balance, "updated_at": now}); err != nil {
 			return err
 		}
-		txnNo := fmt.Sprintf("TXNINIT%d", id)
-		_, err = db.Exec(`INSERT INTO ev_wallet_txn (txn_no,user_id,txn_type,amount,balance_before,balance_after,channel,ref_type,ref_id,remark,create_time) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			txnNo, id, 1, balance, 0, balance, "WECHAT", "", nil, "种子数据初始充值", now)
-		if err != nil {
+		txnID++
+		if err := insertID(db, "ev_wallet_txn", "id", txnID, bson.M{
+			"txn_no": fmt.Sprintf("TXNINIT%d", uid), "user_id": uid, "txn_type": 1, "amount": balance,
+			"balance_before": 0.0, "balance_after": balance, "channel": "WECHAT", "ref_type": "", "ref_id": nil,
+			"remark": "种子数据初始充值", "create_time": now,
+		}); err != nil {
 			return err
 		}
 
@@ -267,35 +305,39 @@ func seedAll(db *sql.DB) error {
 		} else if u.phone == "13800000003" {
 			score = 35
 		}
-		_, err = db.Exec(`INSERT INTO ev_credit_account (user_id, score, academic_year, updated_at) VALUES (?,?,?,?)`,
-			id, score, academicYear, now)
-		if err != nil {
+		if err := db.Insert("ev_credit_account", bson.M{"_id": uid, "user_id": uid, "score": score, "academic_year": academicYear, "updated_at": now}); err != nil {
 			return err
 		}
 		if u.phone == "13800000001" {
-			_, err = db.Exec(`INSERT INTO ev_credit_log (user_id,change_amount,before_score,after_score,type,reason,ref_type,ref_id,operator,create_time) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-				id, -45, 100, 55, 1, "超速行驶等多项违规", "RULE", nil, "系统", now.Add(-48*time.Hour))
-			if err != nil {
+			creditLogID++
+			if err := insertID(db, "ev_credit_log", "id", creditLogID, bson.M{
+				"user_id": uid, "change_amount": -45, "before_score": 100, "after_score": 55, "type": 1,
+				"reason": "超速行驶等多项违规", "ref_type": "RULE", "ref_id": nil, "operator": "系统", "create_time": now.Add(-48 * time.Hour),
+			}); err != nil {
 				return err
 			}
 		}
 		if u.phone == "13800000003" {
-			_, err = db.Exec(`INSERT INTO ev_credit_log (user_id,change_amount,before_score,after_score,type,reason,ref_type,ref_id,operator,create_time) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-				id, -65, 100, 35, 1, "逆行/闯红灯及超时未还车", "RULE", nil, "系统", now.Add(-72*time.Hour))
-			if err != nil {
+			creditLogID++
+			if err := insertID(db, "ev_credit_log", "id", creditLogID, bson.M{
+				"user_id": uid, "change_amount": -65, "before_score": 100, "after_score": 35, "type": 1,
+				"reason": "逆行/闯红灯及超时未还车", "ref_type": "RULE", "ref_id": nil, "operator": "系统", "create_time": now.Add(-72 * time.Hour),
+			}); err != nil {
 				return err
 			}
-			_, err = db.Exec(`INSERT INTO ev_realname (user_id,id_type,real_name,id_number,student_no,school_id,campus_id,status,reviewer,reviewed_at,create_time,update_time) VALUES (?,1,?,?,?,1,2,1,'种子数据',?,?,?)`,
-				id, u.nick, "350102200001011235", "20260003", now, now, now)
-			if err != nil {
+			realnameID++
+			if err := insertID(db, "ev_realname", "id", realnameID, bson.M{
+				"user_id": uid, "id_type": 1, "real_name": u.nick, "id_number": "350102200001011235", "student_no": "20260003",
+				"school_id": int64(1), "campus_id": int64(2), "status": 1, "reviewer": "种子数据",
+				"reviewed_at": now, "create_time": now, "update_time": now,
+				"id_front_img": "", "id_back_img": "", "student_card_img": "", "reject_reason": "",
+			}); err != nil {
 				return err
 			}
 		}
 	}
 
-	_, err = db.Exec(`INSERT INTO ev_admin (username,password,nickname,create_time) VALUES (?,?,?,?)`,
-		"admin", string(adminHash), "系统管理员", now)
-	if err != nil {
+	if err := insertID(db, "ev_admin", "id", 1, bson.M{"username": "admin", "password": string(adminHash), "nickname": "系统管理员", "create_time": now}); err != nil {
 		return err
 	}
 
@@ -311,10 +353,11 @@ func seedAll(db *sql.DB) error {
 		{"月卡·60次", 60, 30, 69.00, "30天内有效60次骑行", 3},
 		{"7日卡·10次", 10, 7, 9.90, "7天内有效10次骑行", 4},
 	}
-	for _, p := range passProducts {
-		_, err := db.Exec(`INSERT INTO ev_pass_product (name,count,valid_days,price,description,active,sort,create_time) VALUES (?,?,?,?,?,1,?,?)`,
-			p.name, p.count, p.validDays, p.price, p.desc, p.sort, now)
-		if err != nil {
+	for i, p := range passProducts {
+		if err := insertID(db, "ev_pass_product", "id", int64(i+1), bson.M{
+			"name": p.name, "count": p.count, "valid_days": p.validDays, "price": p.price,
+			"description": p.desc, "active": 1, "sort": p.sort, "create_time": now,
+		}); err != nil {
 			return err
 		}
 	}
@@ -336,10 +379,11 @@ func seedAll(db *sql.DB) error {
 		{"false_info", "虚假实名/证件", 2, 20, "提交虚假实名或证件信息"},
 		{"unpaid", "欠费不支付", 2, 10, "骑行欠费长期未支付"},
 	}
-	for _, r := range creditRules {
-		_, err := db.Exec(`INSERT INTO ev_credit_rule (code,name,category,points,description,enabled,create_time) VALUES (?,?,?,?,?,1,?)`,
-			r.code, r.name, r.category, r.points, r.desc, now)
-		if err != nil {
+	for i, r := range creditRules {
+		if err := insertID(db, "ev_credit_rule", "id", int64(i+1), bson.M{
+			"code": r.code, "name": r.name, "category": r.category, "points": r.points,
+			"description": r.desc, "enabled": 1, "create_time": now,
+		}); err != nil {
 			return err
 		}
 	}
@@ -353,46 +397,50 @@ func seedAll(db *sql.DB) error {
 		{"校园电动车规范骑行", "校园内骑行规范与礼让行人", 180, 2, 2},
 		{"事故预防与应急处理", "常见事故预防与紧急处置", 300, 2, 3},
 	}
-	for _, v := range videos {
-		_, err := db.Exec(`INSERT INTO ev_learning_video (title,description,duration_sec,points,cover,video_url,enabled,sort,create_time) VALUES (?,?,?,?,?,?,1,?,?)`,
-			v.title, v.desc, v.dur, v.points, media.LearnCover(v.title), "", v.sort, now)
-		if err != nil {
+	for i, v := range videos {
+		if err := insertID(db, "ev_learning_video", "id", int64(i+1), bson.M{
+			"title": v.title, "description": v.desc, "duration_sec": v.dur, "points": v.points,
+			"cover": media.LearnCover(v.title), "video_url": "", "enabled": 1, "sort": v.sort, "create_time": now,
+		}); err != nil {
 			return err
 		}
 	}
 
-	_, err = db.Exec(`INSERT INTO ev_speed_period (campus_id,name,days_of_week,start_time,end_time,max_speed,enabled,create_time) VALUES (NULL,?,?,?,?,?,1,?)`,
-		"下课时段（上午）", "1,2,3,4,5", "11:40:00", "12:10:00", 20, now)
-	if err != nil {
+	if err := insertID(db, "ev_speed_period", "id", 1, bson.M{
+		"campus_id": nil, "name": "下课时段（上午）", "days_of_week": "1,2,3,4,5",
+		"start_time": "11:40:00", "end_time": "12:10:00", "max_speed": 20, "enabled": 1, "create_time": now,
+	}); err != nil {
 		return err
 	}
-	_, err = db.Exec(`INSERT INTO ev_speed_period (campus_id,name,days_of_week,start_time,end_time,max_speed,enabled,create_time) VALUES (NULL,?,?,?,?,?,1,?)`,
-		"下课时段（傍晚）", "1,2,3,4,5", "17:20:00", "17:50:00", 20, now)
-	if err != nil {
+	if err := insertID(db, "ev_speed_period", "id", 2, bson.M{
+		"campus_id": nil, "name": "下课时段（傍晚）", "days_of_week": "1,2,3,4,5",
+		"start_time": "17:20:00", "end_time": "17:50:00", "max_speed": 20, "enabled": 1, "create_time": now,
+	}); err != nil {
 		return err
 	}
 
 	uid1 := phoneToUID["13812340721"]
 	uidZhang := phoneToUID["13800000001"]
-	passRes, err := db.Exec(`INSERT INTO ev_rfid_pass (pass_no,user_id,status,remark,issued_at,create_time,update_time) VALUES (?,?,1,?,?,?,?)`,
-		"E2A1B3C4D5", uid1, "", now, now, now)
-	if err != nil {
+	if err := insertID(db, "ev_rfid_pass", "id", 1, bson.M{
+		"pass_no": "E2A1B3C4D5", "user_id": uid1, "status": 1, "remark": "",
+		"issued_at": now, "create_time": now, "update_time": now,
+	}); err != nil {
 		return err
 	}
-	passID1, _ := passRes.LastInsertId()
-	_, err = db.Exec(`INSERT INTO ev_rfid_access_log (pass_id,campus_id,gate_name,direction,access_time) VALUES (?,?,?,?,?)`,
-		passID1, 1, "东门", 1, now.Add(-2*time.Hour))
-	if err != nil {
+	if err := insertID(db, "ev_rfid_access_log", "id", 1, bson.M{
+		"pass_id": int64(1), "campus_id": int64(1), "gate_name": "东门", "direction": 1, "access_time": now.Add(-2 * time.Hour),
+	}); err != nil {
 		return err
 	}
-	_, err = db.Exec(`INSERT INTO ev_rfid_access_log (pass_id,campus_id,gate_name,direction,access_time) VALUES (?,?,?,?,?)`,
-		passID1, 1, "东门", 2, now.Add(-90*time.Minute))
-	if err != nil {
+	if err := insertID(db, "ev_rfid_access_log", "id", 2, bson.M{
+		"pass_id": int64(1), "campus_id": int64(1), "gate_name": "东门", "direction": 2, "access_time": now.Add(-90 * time.Minute),
+	}); err != nil {
 		return err
 	}
-	_, err = db.Exec(`INSERT INTO ev_rfid_pass (pass_no,user_id,status,remark,issued_at,create_time,update_time) VALUES (?,?,0,?,NULL,?,?)`,
-		"A1B2C3D4", uidZhang, "待审核申请", now, now)
-	if err != nil {
+	if err := insertID(db, "ev_rfid_pass", "id", 2, bson.M{
+		"pass_no": "A1B2C3D4", "user_id": uidZhang, "status": 0, "remark": "待审核申请",
+		"issued_at": nil, "create_time": now, "update_time": now,
+	}); err != nil {
 		return err
 	}
 
@@ -408,13 +456,15 @@ func seedAll(db *sql.DB) error {
 	}
 	stationIDs := make([]int64, 0, 4)
 	stationCampus := make([]int64, 0, 4)
-	for _, s := range stations {
-		res, err := db.Exec(`INSERT INTO ev_station (station_name,address,longitude,latitude,electricity_price,pic_path,status,campus_id,create_time) VALUES (?,?,?,?,?,?,?,?,?)`,
-			s.name, s.addr, s.lon, s.lat, s.price, media.StationImage(s.name), "0", s.campusID, now)
-		if err != nil {
+	for i, s := range stations {
+		id := int64(i + 1)
+		if err := insertID(db, "ev_station", "station_id", id, bson.M{
+			"station_name": s.name, "address": s.addr, "longitude": s.lon, "latitude": s.lat,
+			"electricity_price": s.price, "pic_path": media.StationImage(s.name), "status": "0",
+			"campus_id": s.campusID, "covered": 0, "create_time": now,
+		}); err != nil {
 			return err
 		}
-		id, _ := res.LastInsertId()
 		stationIDs = append(stationIDs, id)
 		stationCampus = append(stationCampus, s.campusID)
 	}
@@ -422,9 +472,11 @@ func seedAll(db *sql.DB) error {
 	states := []int{3, 3, 3, 2, 2, 2, 2, 5, 5, 1}
 	pileCounts := []int{12, 10, 10, 10}
 	pileIdx := 0
+	var pileID int64
 	for si, sid := range stationIDs {
 		for j := 1; j <= pileCounts[si]; j++ {
 			pileIdx++
+			pileID++
 			st := states[pileIdx%len(states)]
 			rate := 1
 			if j%3 == 0 {
@@ -438,10 +490,11 @@ func seedAll(db *sql.DB) error {
 			if j%4 == 0 {
 				volt = 2
 			}
-			_, err := db.Exec(`INSERT INTO ev_pile (station_id,pile_name,pile_no,pile_type,pile_state,voltage,rate,capacity,addr,franchisees,license_tag,create_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-				sid, fmt.Sprintf("%d号充电桩", j), fmt.Sprintf("CD-%c%03d", 'A'+si, j),
-				ptype, st, volt, rate, biz.PilePowerKW(rate, 0), stations[si].addr, "校园能源", "", now)
-			if err != nil {
+			if err := insertID(db, "ev_pile", "pile_id", pileID, bson.M{
+				"station_id": sid, "pile_name": fmt.Sprintf("%d号充电桩", j), "pile_no": fmt.Sprintf("CD-%c%03d", 'A'+si, j),
+				"pile_type": ptype, "pile_state": st, "voltage": volt, "rate": rate, "capacity": biz.PilePowerKW(rate, 0),
+				"addr": stations[si].addr, "franchisees": "校园能源", "license_tag": "", "create_time": now,
+			}); err != nil {
 				return err
 			}
 		}
@@ -471,14 +524,14 @@ func seedAll(db *sql.DB) error {
 			campusID = 2
 		}
 		plateNature := 1
-		var ownerID sql.NullInt64
+		var owner any
 		if i > 42 {
 			plateNature = 2
-			owner := int64(2 + (i-43)%9)
+			ownerID := int64(2 + (i-43)%9)
 			if i == 43 {
-				owner = 1
+				ownerID = 1
 			}
-			ownerID = sql.NullInt64{Int64: owner, Valid: true}
+			owner = ownerID
 		}
 		tier := (i - 1) % 3
 		var rentPrice float64
@@ -495,9 +548,8 @@ func seedAll(db *sql.DB) error {
 			rentPrice = 800 + float64(rng.Intn(101))
 		}
 		licenseTag := fmt.Sprintf("福州·%s", genPlateSuffix(i*97+13))
-
 		status := 1
-		var curStation sql.NullInt64
+		var curStation any
 		if i == 5 {
 			status = 2
 		} else if i == 8 {
@@ -508,11 +560,11 @@ func seedAll(db *sql.DB) error {
 		if status == 1 && i%7 == 0 {
 			stIdx := (i - 1) % 4
 			if campusID == stationCampus[stIdx] {
-				curStation = sql.NullInt64{Int64: stationIDs[stIdx], Valid: true}
+				curStation = stationIDs[stIdx]
 			} else {
 				for idx, cid := range stationCampus {
 					if cid == campusID {
-						curStation = sql.NullInt64{Int64: stationIDs[idx], Valid: true}
+						curStation = stationIDs[idx]
 						break
 					}
 				}
@@ -525,9 +577,9 @@ func seedAll(db *sql.DB) error {
 				break
 			}
 		}
-		if curStation.Valid {
+		if curStation != nil {
 			for idx, sid := range stationIDs {
-				if sid == curStation.Int64 {
+				if sid == curStation.(int64) {
 					lon, lat = stations[idx].lon, stations[idx].lat
 					break
 				}
@@ -536,29 +588,36 @@ func seedAll(db *sql.DB) error {
 			lon += float64(i%5-2) * 0.00042
 			lat += float64(i%7-3) * 0.00031
 		}
-		mile := 60 + rng.Intn(60)
-		power := 400 + rng.Intn(800)
-		res, err := db.Exec(`INSERT INTO ev_vehicle (car_name,car_models,license_tag,frame_number,total_power,total_torque,battery_capacity,battery_brand,consume_electricity,standard_total_mileage,drive_type,conductor,wheelbase,curb_weight,trunk_volume,the_brand_of_the_vehicle,unique_identification_of_the_vehicle,image_paths,status,current_station_id,longitude,latitude,campus_id,plate_city,plate_nature,monthly_rent_price,condition_label,owner_user_id,remark,create_time,update_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			b.brand, b.model, licenseTag, fmt.Sprintf("FN%08d", i),
-			power, 80+rng.Intn(40), 1.0+float64(rng.Intn(10))/10, "宁德",
-			1.2, mile, "后轮驱动", 1700+rng.Intn(200), 1200+rng.Intn(100), 55+rng.Intn(15), 20,
-			b.brand, fmt.Sprintf("UID-%d", i), fmt.Sprintf(`["%s"]`, media.BrandImage(b.brand)), status, curStation, lon, lat, campusID, "福州", plateNature, rentPrice, condLabel, ownerID, "", now, now)
-		if err != nil {
+		cid := int64(i)
+		if err := insertID(db, "ev_vehicle", "car_id", cid, bson.M{
+			"car_name": b.brand, "car_models": b.model, "license_tag": licenseTag, "frame_number": fmt.Sprintf("FN%08d", i),
+			"total_power": 400 + rng.Intn(800), "total_torque": 80 + rng.Intn(40), "battery_capacity": 1.0 + float64(rng.Intn(10))/10,
+			"battery_brand": "宁德", "consume_electricity": 1.2, "standard_total_mileage": 60 + rng.Intn(60),
+			"drive_type": "后轮驱动", "conductor": 1700 + rng.Intn(200), "wheelbase": 1200 + rng.Intn(100),
+			"curb_weight": 55 + rng.Intn(15), "trunk_volume": 20, "the_brand_of_the_vehicle": b.brand,
+			"unique_identification_of_the_vehicle": fmt.Sprintf("UID-%d", i),
+			"image_paths": []string{media.BrandImage(b.brand)}, "status": status, "current_station_id": curStation,
+			"longitude": lon, "latitude": lat, "campus_id": campusID, "plate_city": "福州", "plate_nature": plateNature,
+			"monthly_rent_price": rentPrice, "condition_label": condLabel, "owner_user_id": owner, "remark": "",
+			"rent_user_id": nil, "rent_expire_time": nil, "health_score": 80, "health_label": "良好",
+			"brake_score": 80, "battery_soc": 80, "create_time": now, "update_time": now,
+		}); err != nil {
 			return err
 		}
-		cid, _ := res.LastInsertId()
 		carIDs = append(carIDs, cid)
 	}
 
+	var mileageID int64
 	for _, cid := range carIDs {
 		months := 6 + rng.Intn(7)
 		base := 80.0 + float64(rng.Intn(50))
 		for m := 0; m < months; m++ {
 			rm := 202601 + m
 			base += float64(5 + rng.Intn(25))
-			_, err := db.Exec(`INSERT INTO ev_car_mileage (car_id,car_mileage,record_month,create_time) VALUES (?,?,?,?)`,
-				cid, base, rm, now.AddDate(0, -months+m, 0))
-			if err != nil {
+			mileageID++
+			if err := insertID(db, "ev_car_mileage", "mileage_id", mileageID, bson.M{
+				"car_id": cid, "car_mileage": base, "record_month": rm, "create_time": now.AddDate(0, -months+m, 0),
+			}); err != nil {
 				return err
 			}
 		}
@@ -566,16 +625,17 @@ func seedAll(db *sql.DB) error {
 
 	for i := 1; i <= 30; i++ {
 		st := 1 + i%4
-		var vid, sid sql.NullInt64
+		var vid, sid any
 		if st == 2 && i <= len(carIDs) {
-			vid = sql.NullInt64{Int64: carIDs[i-1], Valid: true}
+			vid = carIDs[i-1]
 		}
 		if st == 3 {
-			sid = sql.NullInt64{Int64: stationIDs[i%4], Valid: true}
+			sid = stationIDs[i%4]
 		}
-		_, err := db.Exec(`INSERT INTO ev_battery (battery_no,capacity,soc,status,vehicle_id,station_id) VALUES (?,?,?,?,?,?)`,
-			fmt.Sprintf("BAT-%04d", i), 1.5, 40+rng.Intn(60), st, vid, sid)
-		if err != nil {
+		if err := insertID(db, "ev_battery", "battery_id", int64(i), bson.M{
+			"battery_no": fmt.Sprintf("BAT-%04d", i), "capacity": 1.5, "soc": 40 + rng.Intn(60), "health": 100,
+			"status": st, "vehicle_id": vid, "station_id": sid, "cabinet_id": nil,
+		}); err != nil {
 			return err
 		}
 	}
@@ -586,42 +646,46 @@ func seedAll(db *sql.DB) error {
 		if i%2 == 0 {
 			uid = uid2
 		}
-		_, err := db.Exec(`INSERT INTO ev_battery_swap (swap_no,user_id,vehicle_id,old_battery_id,new_battery_id,station_id,swap_time) VALUES (?,?,?,?,?,?,?)`,
-			fmt.Sprintf("SW%06d", i), uid, carIDs[i%len(carIDs)], i, i+1, stationIDs[i%4], now.Add(-time.Duration(i)*24*time.Hour))
-		if err != nil {
+		if err := insertID(db, "ev_battery_swap", "swap_id", int64(i), bson.M{
+			"swap_no": fmt.Sprintf("SW%06d", i), "user_id": uid, "vehicle_id": carIDs[i%len(carIDs)],
+			"old_battery_id": int64(i), "new_battery_id": int64(i + 1), "station_id": stationIDs[i%4],
+			"cabinet_id": nil, "amount": 0.0, "payment_method": "", "status": 1,
+			"swap_time": now.Add(-time.Duration(i) * 24 * time.Hour),
+		}); err != nil {
 			return err
 		}
 	}
 
-	pileRows, _ := db.Query(`SELECT pile_id, station_id FROM ev_pile WHERE pile_state=3 LIMIT 5`)
-	var pilePairs [][2]int64
-	for pileRows.Next() {
-		var pid, sid int64
-		_ = pileRows.Scan(&pid, &sid)
-		pilePairs = append(pilePairs, [2]int64{pid, sid})
-	}
-	_ = pileRows.Close()
-
-	for k := 0; k < 2 && k < len(pilePairs); k++ {
-		pp := pilePairs[k]
+	idlePiles, _ := db.Find("ev_pile", bson.M{"pile_state": 3}, bson.D{{Key: "pile_id", Value: 1}}, 0, 5)
+	var orderID int64
+	for k := 0; k < 2 && k < len(idlePiles); k++ {
+		pp := idlePiles[k]
 		car := carIDs[20+k]
 		uidPick := uid1
 		if k == 1 {
 			uidPick = uid2
 		}
-		_ = db.QueryRow(`SELECT car_id FROM ev_vehicle WHERE status=1 AND ((plate_nature=2 AND owner_user_id=?) OR (rent_user_id=? AND rent_expire_time>NOW())) ORDER BY plate_nature DESC, car_id LIMIT 1`, uidPick, uidPick).Scan(&car)
-		uid := uid1
-		if k == 1 {
-			uid = uid2
+		cars, _ := db.Find("ev_vehicle", bson.M{"status": 1}, bson.D{{Key: "plate_nature", Value: -1}, {Key: "car_id", Value: 1}}, 0, 0)
+		for _, cdoc := range cars {
+			if biz.UserCanChargeVehicle(db, store.Int64(cdoc, "car_id"), uidPick, now) {
+				car = store.Int64(cdoc, "car_id")
+				break
+			}
 		}
 		bt := now.Add(-30 * time.Minute)
-		_, err := db.Exec(`INSERT INTO ev_charging_order (order_no,user_id,car_id,station_id,pile_id,order_type,begin_time,create_time) VALUES (?,?,?,?,?,?,?,?)`,
-			fmt.Sprintf("CO%s%03d", now.Format("20060102"), k+1), uid, car, pp[1], pp[0], 1, bt, bt)
-		if err != nil {
+		orderID++
+		if err := insertID(db, "ev_charging_order", "order_id", orderID, bson.M{
+			"order_no": fmt.Sprintf("CO%s%03d", now.Format("20060102"), k+1), "user_id": uidPick, "car_id": car,
+			"station_id": store.Int64(pp, "station_id"), "pile_id": store.Int64(pp, "pile_id"), "order_type": 1,
+			"charged_quantity": 0.0, "charging_duration": 0.0, "estimated_remaining_duration": 0.0,
+			"electricity_cost": 0.0, "service_fee": 0.0, "total_amount": 0.0, "payment_amount": 0.0,
+			"payment_method": "", "begin_time": bt, "end_time": nil, "payment_time": nil, "cancel_time": nil,
+			"cancel_reason": "", "create_time": bt,
+		}); err != nil {
 			return err
 		}
-		_, _ = db.Exec(`UPDATE ev_pile SET pile_state=2 WHERE pile_id=?`, pp[0])
-		_, _ = db.Exec(`UPDATE ev_vehicle SET status=3 WHERE car_id=?`, car)
+		_, _ = db.Set("ev_pile", bson.M{"pile_id": store.Int64(pp, "pile_id")}, bson.M{"pile_state": 2})
+		_, _ = db.Set("ev_vehicle", bson.M{"car_id": car}, bson.M{"status": 3})
 	}
 
 	for i := 0; i < 28; i++ {
@@ -629,9 +693,12 @@ func seedAll(db *sql.DB) error {
 		if i < 3 {
 			ot = 2
 		}
-		var pid int64 = 1
-		var sid int64 = stationIDs[0]
-		_ = db.QueryRow(`SELECT pile_id, station_id FROM ev_pile LIMIT 1 OFFSET ?`, i%42).Scan(&pid, &sid)
+		pile, err := db.FindOne("ev_pile", bson.M{"pile_id": int64(i%42 + 1)})
+		var pid, sid int64 = 1, stationIDs[0]
+		if err == nil {
+			pid = store.Int64(pile, "pile_id")
+			sid = store.Int64(pile, "station_id")
+		}
 		car := carIDs[i%len(carIDs)]
 		uid := uid1
 		if i%3 == 0 {
@@ -640,11 +707,18 @@ func seedAll(db *sql.DB) error {
 		dur := 40.0 + float64(rng.Intn(140))
 		var rate int
 		var capacity, battery float64
-		_ = db.QueryRow(`SELECT rate, capacity FROM ev_pile WHERE pile_id=?`, pid).Scan(&rate, &capacity)
-		_ = db.QueryRow(`SELECT battery_capacity FROM ev_vehicle WHERE car_id=?`, car).Scan(&battery)
+		if pile != nil {
+			rate = int(store.Int64(pile, "rate"))
+			capacity = store.Float(pile, "capacity")
+		}
+		if carDoc, err := db.FindOne("ev_vehicle", bson.M{"car_id": car}); err == nil {
+			battery = store.Float(carDoc, "battery_capacity")
+		}
 		qty := biz.SessionKWh(dur, biz.PilePowerKW(rate, capacity), battery)
-		var price float64
-		_ = db.QueryRow(`SELECT electricity_price FROM ev_station WHERE station_id=?`, sid).Scan(&price)
+		price := 1.2
+		if st, err := db.FindOne("ev_station", bson.M{"station_id": sid}); err == nil {
+			price = store.Float(st, "electricity_price")
+		}
 		elec := qty * price
 		svc := qty * 0.2
 		total := elec + svc
@@ -652,16 +726,20 @@ func seedAll(db *sql.DB) error {
 		et := bt.Add(time.Duration(dur) * time.Minute)
 		var payAmt float64
 		var payM string
-		var payT sql.NullTime
+		var payT any
 		if ot == 3 {
 			payAmt = total
 			payM = "BALANCE"
-			payT = sql.NullTime{Time: et, Valid: true}
+			payT = et
 		}
-		_, err := db.Exec(`INSERT INTO ev_charging_order (order_no,user_id,car_id,station_id,pile_id,order_type,charged_quantity,charging_duration,electricity_cost,service_fee,total_amount,payment_amount,payment_method,begin_time,end_time,payment_time,create_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			fmt.Sprintf("COH%05d", i), uid, car, sid, pid, ot, qty, dur, elec, svc, total,
-			payAmt, payM, bt, et, payT, bt)
-		if err != nil {
+		orderID++
+		if err := insertID(db, "ev_charging_order", "order_id", orderID, bson.M{
+			"order_no": fmt.Sprintf("COH%05d", i), "user_id": uid, "car_id": car, "station_id": sid, "pile_id": pid,
+			"order_type": ot, "charged_quantity": qty, "charging_duration": dur, "estimated_remaining_duration": 0.0,
+			"electricity_cost": elec, "service_fee": svc, "total_amount": total, "payment_amount": payAmt,
+			"payment_method": payM, "begin_time": bt, "end_time": et, "payment_time": payT, "cancel_time": nil,
+			"cancel_reason": "", "create_time": bt,
+		}); err != nil {
 			return err
 		}
 	}
@@ -674,19 +752,14 @@ func seedAll(db *sql.DB) error {
 		}
 		return 1
 	}
-
 	feeModes := []string{"BALANCE", "BALANCE", "CARD", "RENT", "BALANCE"}
-	payMethods := map[string]string{
-		"BALANCE": "BALANCE",
-		"CARD":    "CARD",
-		"RENT":    "RENT",
-	}
+	payMethods := map[string]string{"BALANCE": "BALANCE", "CARD": "CARD", "RENT": "RENT"}
 
 	for i := 0; i < 25; i++ {
 		st := 3
 		if i == 0 {
 			st = 1
-			_, _ = db.Exec(`UPDATE ev_vehicle SET status=2, current_station_id=NULL WHERE car_id=?`, carIDs[4])
+			_, _ = db.Set("ev_vehicle", bson.M{"car_id": carIDs[4]}, bson.M{"status": 2, "current_station_id": nil})
 		}
 		car := carIDs[i%len(carIDs)]
 		if i == 0 {
@@ -725,10 +798,11 @@ func seedAll(db *sql.DB) error {
 			feeMode = "BALANCE"
 		}
 		start := now.Add(-time.Duration(i+1) * 3 * time.Hour)
-		var end sql.NullTime
-		var endSt sql.NullInt64
+		var end any
+		var endSt any
 		if st != 1 {
-			end = sql.NullTime{Time: start.Add(time.Duration(dur) * time.Minute), Valid: true}
+			endTime := start.Add(time.Duration(dur) * time.Minute)
+			end = endTime
 			endIdx := (stIdx + 1) % len(stationIDs)
 			if stationCampus[endIdx] != campusID {
 				for j := 0; j < len(stationIDs); j++ {
@@ -738,17 +812,21 @@ func seedAll(db *sql.DB) error {
 					}
 				}
 			}
-			endSt = sql.NullInt64{Int64: stationIDs[endIdx], Valid: true}
+			endSt = stationIDs[endIdx]
 		} else {
 			start = now.Add(-15 * time.Minute)
 		}
-		var payT sql.NullTime
-		if st == 3 && end.Valid {
-			payT = sql.NullTime{Time: end.Time, Valid: true}
+		var payT any
+		if st == 3 && end != nil {
+			payT = end
 		}
-		_, err := db.Exec(`INSERT INTO ev_ride_order (ride_no,user_id,car_id,campus_id,start_station_id,end_station_id,start_time,end_time,duration_min,distance_km,amount,status,fee_mode,payment_method,user_pass_id,payment_time,create_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			fmt.Sprintf("RD%06d", i), uid, car, campusID, stt, endSt, start, end, dur, dist, amt, st, feeMode, payMethod, nil, payT, start)
-		if err != nil {
+		if err := insertID(db, "ev_ride_order", "ride_id", int64(i+1), bson.M{
+			"ride_no": fmt.Sprintf("RD%06d", i), "user_id": uid, "car_id": car, "campus_id": campusID,
+			"start_station_id": stt, "end_station_id": endSt, "start_time": start, "end_time": end,
+			"duration_min": dur, "distance_km": dist, "amount": amt, "status": st, "fee_mode": feeMode,
+			"payment_method": payMethod, "user_pass_id": nil, "payment_time": payT, "cancel_time": nil,
+			"cancel_reason": "", "create_time": start,
+		}); err != nil {
 			return err
 		}
 	}
@@ -760,42 +838,50 @@ func seedAll(db *sql.DB) error {
 		{"校本部快修站", "福州", "马尾区东门内", "0591-55550001"},
 	}
 	maintIDs := make([]int64, 0, 4)
-	for _, m := range maintStations {
-		res, err := db.Exec(`INSERT INTO ev_maintenance_station (service_station_name,city,address,phone,create_time) VALUES (?,?,?,?,?)`,
-			m.name, m.city, m.addr, m.phone, now)
-		if err != nil {
+	for i, m := range maintStations {
+		id := int64(i + 1)
+		if err := insertID(db, "ev_maintenance_station", "id", id, bson.M{
+			"service_station_name": m.name, "city": m.city, "address": m.addr, "phone": m.phone, "create_time": now,
+		}); err != nil {
 			return err
 		}
-		id, _ := res.LastInsertId()
 		maintIDs = append(maintIDs, id)
 	}
+	var planID int64
 	for i, mid := range maintIDs {
 		for j := 1; j <= 2; j++ {
 			mt := 0
 			if j == 2 {
 				mt = 1
 			}
-			_, err := db.Exec(`INSERT INTO ev_maintenance_plan (station_id,plan_name,maintenance_type,price,duration,create_time) VALUES (?,?,?,?,?,?)`,
-				mid, fmt.Sprintf("方案%d-%d", i+1, j), mt, float64(99+j*50), 1+j, now)
-			if err != nil {
+			planID++
+			if err := insertID(db, "ev_maintenance_plan", "id", planID, bson.M{
+				"station_id": mid, "plan_name": fmt.Sprintf("方案%d-%d", i+1, j), "maintenance_type": mt,
+				"price": float64(99 + j*50), "duration": 1 + j, "create_time": now,
+			}); err != nil {
 				return err
 			}
 		}
 	}
 	for i := 0; i < 6; i++ {
-		_, err := db.Exec(`INSERT INTO ev_maintenance_appointment (appoint_no,user_id,car_id,station_id,station_name,customer_name,customer_phone,maintenance_time,status,total_price,create_time) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			fmt.Sprintf("MA%04d", i), uid1, carIDs[i], maintIDs[i%4], maintStations[i%4].name,
-			"张伟", "13800000001", now.Add(time.Duration(i+3)*24*time.Hour), i%4, float64(99+i*20), now)
-		if err != nil {
+		if err := insertID(db, "ev_maintenance_appointment", "id", int64(i+1), bson.M{
+			"appoint_no": fmt.Sprintf("MA%04d", i), "user_id": uid1, "car_id": carIDs[i], "station_id": maintIDs[i%4],
+			"station_name": maintStations[i%4].name, "customer_name": "张伟", "customer_phone": "13800000001",
+			"maintenance_time": now.Add(time.Duration(i+3) * 24 * time.Hour), "status": i % 4,
+			"total_price": float64(99 + i*20), "plan_id": nil, "payment_method": "", "payment_time": nil,
+			"repair_note": "", "create_time": now,
+		}); err != nil {
 			return err
 		}
 	}
 
 	tires := []string{"左前", "右前", "左后", "右后"}
 	for i := 0; i < 20; i++ {
-		_, err := db.Exec(`INSERT INTO ev_tire_pressure (car_id,tire_position,pressure,temperature,warning_level,create_time) VALUES (?,?,?,?,?,?)`,
-			carIDs[i%len(carIDs)], tires[i%4], 2.2+float64(rng.Intn(8))/10, 20+float64(rng.Intn(15)), i%3, now)
-		if err != nil {
+		if err := insertID(db, "ev_tire_pressure", "id", int64(i+1), bson.M{
+			"car_id": carIDs[i%len(carIDs)], "tire_position": tires[i%4],
+			"pressure": 2.2 + float64(rng.Intn(8))/10, "temperature": 20 + float64(rng.Intn(15)),
+			"warning_level": i % 3, "create_time": now,
+		}); err != nil {
 			return err
 		}
 	}
@@ -806,9 +892,8 @@ func seedAll(db *sql.DB) error {
 		{"310100", "上海", "上海"}, {"440100", "广州", "广东"}, {"440300", "深圳", "广东"},
 		{"330100", "杭州", "浙江"}, {"510100", "成都", "四川"}, {"420100", "武汉", "湖北"}, {"610100", "西安", "陕西"},
 	}
-	for _, c := range cities {
-		_, err := db.Exec(`INSERT INTO ev_city (code,name,province) VALUES (?,?,?)`, c.code, c.name, c.prov)
-		if err != nil {
+	for i, c := range cities {
+		if err := insertID(db, "ev_city", "id", int64(i+1), bson.M{"code": c.code, "name": c.name, "province": c.prov}); err != nil {
 			return err
 		}
 	}
@@ -816,30 +901,38 @@ func seedAll(db *sql.DB) error {
 	weathers := []string{"小雨", "多云", "阴", "晴", "小雪", "晴", "多云"}
 	for d := 0; d < 7; d++ {
 		dt := now.AddDate(0, 0, -d)
-		_, err := db.Exec(`INSERT INTO ev_weather (city,weather_date,weather,temperature,wind,humidity) VALUES (?,?,?,?,?,?)`,
-			"福州", dt.Format("2006-01-02"), weathers[d], fmt.Sprintf("%d~%d℃", 12+d, 22+d), "东南风3级", "70%")
-		if err != nil {
+		if err := insertID(db, "ev_weather", "id", int64(d+1), bson.M{
+			"city": "福州", "weather_date": dt.Format("2006-01-02"), "weather": weathers[d],
+			"temperature": fmt.Sprintf("%d~%d℃", 12+d, 22+d), "wind": "东南风3级", "humidity": "70%",
+		}); err != nil {
 			return err
 		}
 	}
 
 	operCar := carIDs[0]
-	_, err = db.Exec(`INSERT INTO ev_fault_report (report_no,user_id,car_id,source,fault_type,description,images,location_text,status,handler,handle_remark,create_time,update_time) VALUES (?,?,?,?,?,?,?,'东门附近',2,'管理员','已更换刹车片',?,?)`,
-		fmt.Sprintf("FR_SEED_%d", 1), uid1, operCar, "scan", 1, "刹车异响", "[]", now.Add(-48*time.Hour), now.Add(-24*time.Hour))
-	if err != nil {
+	if err := insertID(db, "ev_fault_report", "id", 1, bson.M{
+		"report_no": "FR_SEED_1", "user_id": uid1, "car_id": operCar, "source": "scan", "fault_type": 1,
+		"description": "刹车异响", "images": "[]", "location_text": "东门附近", "status": 2,
+		"handler": "管理员", "handle_remark": "已更换刹车片", "order_id": nil,
+		"create_time": now.Add(-48 * time.Hour), "update_time": now.Add(-24 * time.Hour),
+	}); err != nil {
 		return err
 	}
-	_, err = db.Exec(`INSERT INTO ev_fault_report (report_no,user_id,car_id,source,fault_type,description,images,status,create_time,update_time) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-		fmt.Sprintf("FR_SEED_%d", 2), phoneToUID["13800000003"], carIDs[1], "card", 3, "前轮胎压偏低", "[]", 0, now.Add(-12*time.Hour), now.Add(-12*time.Hour))
-	if err != nil {
+	if err := insertID(db, "ev_fault_report", "id", 2, bson.M{
+		"report_no": "FR_SEED_2", "user_id": phoneToUID["13800000003"], "car_id": carIDs[1], "source": "card",
+		"fault_type": 3, "description": "前轮胎压偏低", "images": "[]", "location_text": "", "status": 0,
+		"handler": "", "handle_remark": "", "order_id": nil,
+		"create_time": now.Add(-12 * time.Hour), "update_time": now.Add(-12 * time.Hour),
+	}); err != nil {
 		return err
 	}
-	uid3 := phoneToUID["13800000002"]
-	_, err = db.Exec(`INSERT INTO ev_fault_report (report_no,user_id,car_id,source,fault_type,description,images,status,handler,handle_remark,create_time,update_time) VALUES (?,?,?,?,?,?,?,1,'','处理中',?,?)`,
-		fmt.Sprintf("FR_SEED_%d", 3), uid3, carIDs[2], "scan", 4, "电池续航下降明显", "[]", now.Add(-6*time.Hour), now.Add(-3*time.Hour))
-	if err != nil {
+	if err := insertID(db, "ev_fault_report", "id", 3, bson.M{
+		"report_no": "FR_SEED_3", "user_id": phoneToUID["13800000002"], "car_id": carIDs[2], "source": "scan",
+		"fault_type": 4, "description": "电池续航下降明显", "images": "[]", "location_text": "", "status": 1,
+		"handler": "", "handle_remark": "处理中", "order_id": nil,
+		"create_time": now.Add(-6 * time.Hour), "update_time": now.Add(-3 * time.Hour),
+	}); err != nil {
 		return err
 	}
-
-	return nil
+	return syncCounters(db)
 }

@@ -1,10 +1,12 @@
 package biz
 
 import (
-	"database/sql"
+	"campus-ev/internal/store"
 	"fmt"
 	"strings"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 type SpeedLimitResult struct {
@@ -18,7 +20,7 @@ type SpeedLimitResult struct {
 	WeatherName  string
 }
 
-func EffectiveSpeedLimit(db *sql.DB, uid int64, campusID int64) (SpeedLimitResult, error) {
+func EffectiveSpeedLimit(db *store.DB, uid int64, campusID int64) (SpeedLimitResult, error) {
 	score, _ := EnsureCreditAccount(db, uid)
 	res := SpeedLimitResult{LicenseLim: 25, BaseLimit: 25}
 	if hasValidLicense(db, uid) {
@@ -39,19 +41,20 @@ func EffectiveSpeedLimit(db *sql.DB, uid int64, campusID int64) (SpeedLimitResul
 	if weekday == 0 {
 		weekday = 7
 	}
-	rows, err := db.Query(`SELECT name, max_speed, days_of_week, start_time, end_time FROM ev_speed_period WHERE enabled=1 AND (campus_id IS NULL OR campus_id=?)`, campusID)
+	docs, err := db.Find("ev_speed_period", bson.M{
+		"enabled": 1,
+		"$or":     []bson.M{{"campus_id": nil}, {"campus_id": campusID}},
+	}, nil, 0, 0)
 	if err != nil {
 		return res, err
 	}
-	defer rows.Close()
 	cur := now.Format("15:04:05")
-	for rows.Next() {
-		var name, days string
-		var max int
-		var st, et string
-		if err := rows.Scan(&name, &max, &days, &st, &et); err != nil {
-			continue
-		}
+	for _, doc := range docs {
+		name := store.Str(doc, "name")
+		max := int(store.Int64(doc, "max_speed"))
+		days := store.Str(doc, "days_of_week")
+		st := periodClock(doc, "start_time")
+		et := periodClock(doc, "end_time")
 		if !dayInList(days, weekday) {
 			continue
 		}
@@ -77,6 +80,19 @@ func EffectiveSpeedLimit(db *sql.DB, uid int64, campusID int64) (SpeedLimitResul
 	return res, nil
 }
 
+func periodClock(doc bson.M, key string) string {
+	if s := store.Str(doc, key); s != "" {
+		if len(s) >= 8 {
+			return s[len(s)-8:]
+		}
+		return s
+	}
+	if t, ok := store.TimeVal(doc, key); ok {
+		return t.Format("15:04:05")
+	}
+	return ""
+}
+
 func dayInList(days string, wd int) bool {
 	for _, p := range strings.Split(days, ",") {
 		p = strings.TrimSpace(p)
@@ -92,14 +108,12 @@ func dayInList(days string, wd int) bool {
 	return false
 }
 
-func hasValidLicense(db *sql.DB, uid int64) bool {
-	var status int
-	var until sql.NullTime
-	err := db.QueryRow(`SELECT status, valid_until FROM ev_driver_license WHERE user_id=? ORDER BY id DESC LIMIT 1`, uid).Scan(&status, &until)
-	if err != nil || status != 1 {
+func hasValidLicense(db *store.DB, uid int64) bool {
+	docs, err := db.Find("ev_driver_license", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 1)
+	if err != nil || len(docs) == 0 || store.Int64(docs[0], "status") != 1 {
 		return false
 	}
-	if until.Valid && LicenseDateExpired(until.Time, time.Now()) {
+	if until, ok := store.TimeVal(docs[0], "valid_until"); ok && LicenseDateExpired(until, time.Now()) {
 		return false
 	}
 	return true
@@ -110,7 +124,6 @@ func LocalDay(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.Local)
 }
 
-// LicenseDateExpired 驾照在有效期当天仍有效，按本地日期比较。
 func LicenseDateExpired(until, now time.Time) bool {
 	return LocalDay(until).Before(LocalDay(now))
 }

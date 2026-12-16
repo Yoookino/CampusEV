@@ -3,12 +3,12 @@ package api
 import (
 	"campus-ev/internal/auth"
 	"campus-ev/internal/response"
-	"database/sql"
+	"campus-ev/internal/store"
 	"net/http"
 )
 
 type API struct {
-	DB        *sql.DB
+	DB        *store.DB
 	JWTSecret string
 }
 

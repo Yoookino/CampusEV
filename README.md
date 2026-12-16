@@ -1,6 +1,6 @@
 # 校园电驴 CampusEV
 
-校园共享电动车系统。本仓库同时包含 iOS 客户端、Go + MySQL 后端和 Web 管理后台。
+校园共享电动车系统。本仓库同时包含 iOS 客户端、Go 后端和 Web 管理后台。业务数据在 MongoDB，付款锁和短时状态在 Redis。
 
 客户端默认访问已部署的 HTTPS 接口。本地开发可以把地址改回 `http://127.0.0.1:8088/dev-api`。
 
@@ -16,9 +16,10 @@
 - macOS、Xcode，iOS 17 及以上
 - 模拟器：iPhone 17
 - Go 1.22 及以上
-- MySQL 8 及以上
+- MongoDB 6 及以上，单节点副本集 `rs0`
+- Redis 6 及以上
 
-后端首次启动会建表，并在用户表为空时写入种子数据。
+后端首次启动会创建集合、校验器和索引，并在用户集合为空时写入种子数据。每个业务集合至少 20 条。
 
 ## 2. 启动后端
 
@@ -28,17 +29,20 @@
 cd CampusEV-Backend
 ```
 
-用 root 创建库和最小权限账号：
+先确认 MongoDB 副本集和 Redis 已启动，再创建课程账号：
 
 ```bash
-mysql -uroot -p < scripts/db_security.sql
+bash scripts/mongo_init.sh
+bash scripts/mongo_users.sh
 ```
 
-新建本机 `.env`，不要提交这个文件。DSN 中如果含有 `&`，整行值用单引号包起来。
+新建本机 `.env`，不要提交这个文件。
 
 ```bash
-EV_DSN='ev_app:EvApp@2026@tcp(127.0.0.1:3306)/campus_ev?parseTime=true&charset=utf8mb4&loc=Local&multiStatements=true'
-EV_MIGRATE_DSN='ev_migrator:EvMigrate@2026@tcp(127.0.0.1:3306)/campus_ev?parseTime=true&charset=utf8mb4&loc=Local&multiStatements=true'
+EV_MONGO_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0'
+EV_MONGO_DB=campus_ev
+EV_REDIS_ADDR=127.0.0.1:6379
+EV_REDIS_DB=0
 EV_JWT_SECRET='please-change-to-a-long-random-secret-string'
 EV_PAY_LOCK_MINUTES=30
 EV_PORT=8088
@@ -156,10 +160,10 @@ CampusEV/
     ├── internal/api/    /dev-api
     ├── internal/biz/    计费、限速、健康、换电、天气
     ├── internal/admin/  /admin
-    ├── internal/db/     迁移与种子数据
-    ├── migrations/      schema.sql
+    ├── internal/db/     集合、校验器、索引与种子数据
+    ├── internal/store/  MongoDB 与 Redis
     ├── web/             后台模板与样式
-    ├── scripts/smoke.sh
+    ├── scripts/         冒烟、课程检测、备份恢复
     ├── docs/API.md
     └── README.md
 ```

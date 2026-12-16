@@ -4,14 +4,16 @@ import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/response"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 type faultReportBody struct {
@@ -40,13 +42,7 @@ func (a *API) FaultReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	desc := strings.TrimSpace(body.Description)
-	if body.CarID <= 0 {
-		response.BizErr(w, "车辆不存在")
-		return
-	}
-	var carExists int
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_vehicle WHERE car_id=?`, body.CarID).Scan(&carExists)
-	if carExists == 0 {
+	if body.CarID <= 0 || !a.DB.Exists("ev_vehicle", bson.M{"car_id": body.CarID}) {
 		response.BizErr(w, "车辆不存在")
 		return
 	}
@@ -66,75 +62,75 @@ func (a *API) FaultReport(w http.ResponseWriter, r *http.Request) {
 	if imgs == nil {
 		imgs = []string{}
 	}
-	imgJSON, _ := json.Marshal(imgs)
 	reportNo := fmt.Sprintf("FR%d", time.Now().UnixNano())
 	now := timefmt.Now()
-	var orderID sql.NullInt64
-	if body.OrderID > 0 {
-		orderID = sql.NullInt64{Int64: body.OrderID, Valid: true}
+	doc := bson.M{
+		"report_no": reportNo, "user_id": uid, "car_id": body.CarID, "source": source,
+		"fault_type": body.FaultType, "description": desc, "images": imgs, "location_text": body.LocationText,
+		"status": 0, "handler": "", "handle_remark": "", "create_time": now, "update_time": now,
 	}
-	var lat, lon sql.NullFloat64
+	if body.OrderID > 0 {
+		doc["order_id"] = body.OrderID
+	} else {
+		doc["order_id"] = nil
+	}
 	if body.Latitude != nil {
-		lat = sql.NullFloat64{Float64: *body.Latitude, Valid: true}
+		doc["latitude"] = *body.Latitude
+	} else {
+		doc["latitude"] = nil
 	}
 	if body.Longitude != nil {
-		lon = sql.NullFloat64{Float64: *body.Longitude, Valid: true}
+		doc["longitude"] = *body.Longitude
+	} else {
+		doc["longitude"] = nil
 	}
-	res, err := a.DB.Exec(`INSERT INTO ev_fault_report (report_no,user_id,car_id,order_id,source,fault_type,description,images,location_text,latitude,longitude,status,create_time,update_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?)`,
-		reportNo, uid, body.CarID, orderID, source, body.FaultType, desc, string(imgJSON), body.LocationText, lat, lon, now, now)
+	id, err := a.DB.InsertAuto("ev_fault_report", "id", doc)
 	if err != nil {
 		response.BizErr(w, "申报失败")
 		return
 	}
-	id, _ := res.LastInsertId()
 	biz.SyncVehicleOpsStatus(a.DB, body.CarID)
 	response.OK(w, "申报成功", map[string]any{"id": id, "reportNo": reportNo, "vehicleOffline": true})
 }
 
-func (a *API) faultReportDTO(uid int64, isAdmin bool) func(id int64) (map[string]any, error) {
-	return func(id int64) (map[string]any, error) {
-		q := `SELECT f.id,f.report_no,f.car_id,v.car_name,v.license_tag,f.order_id,f.source,f.fault_type,f.description,f.images,f.location_text,f.latitude,f.longitude,f.status,f.handler,f.handle_remark,f.create_time,f.update_time,f.user_id
-			FROM ev_fault_report f JOIN ev_vehicle v ON f.car_id=v.car_id WHERE f.id=?`
-		var rid int64
-		var reportNo, cname, lic, source, desc, loc, handler, remark, imgRaw string
-		var carID int64
-		var orderID sql.NullInt64
-		var faultType, status int
-		var lat, lon sql.NullFloat64
-		var ct, ut time.Time
-		var ownerUID int64
-		err := a.DB.QueryRow(q, id).Scan(&rid, &reportNo, &carID, &cname, &lic, &orderID, &source, &faultType, &desc, &imgRaw, &loc, &lat, &lon, &status, &handler, &remark, &ct, &ut, &ownerUID)
-		if err != nil {
-			return nil, err
-		}
-		if !isAdmin && ownerUID != uid {
-			return nil, sql.ErrNoRows
-		}
-		var imgs []string
-		_ = json.Unmarshal([]byte(imgRaw), &imgs)
-		if imgs == nil {
-			imgs = []string{}
-		}
-		var oid any = nil
-		if orderID.Valid {
-			oid = orderID.Int64
-		}
-		var latV, lonV any = nil, nil
-		if lat.Valid {
-			latV = lat.Float64
-		}
-		if lon.Valid {
-			lonV = lon.Float64
-		}
-		return map[string]any{
-			"id": rid, "reportNo": reportNo, "carId": carID, "carName": cname, "licenseTag": lic,
-			"orderId": oid, "source": source, "faultType": faultType, "faultTypeLabel": labels.FaultType(faultType),
-			"description": desc, "images": imgs, "locationText": loc, "latitude": latV, "longitude": lonV,
-			"status": status, "statusLabel": labels.FaultStatus(status),
-			"handler": handler, "handleRemark": remark,
-			"createTime": timefmt.Format(ct), "updateTime": timefmt.Format(ut),
-		}, nil
+func (a *API) faultReportDTO(uid int64, isAdmin bool, id int64) (map[string]any, error) {
+	doc, err := a.DB.FindOne("ev_fault_report", bson.M{"id": id})
+	if err != nil {
+		return nil, err
 	}
+	if !isAdmin && store.Int64(doc, "user_id") != uid {
+		return nil, store.ErrNoDocuments
+	}
+	car, _ := a.one("ev_vehicle", bson.M{"car_id": store.Int64(doc, "car_id")})
+	imgs := store.Strings(doc, "images")
+	if len(imgs) == 0 {
+		if raw := store.Str(doc, "images"); raw != "" {
+			_ = json.Unmarshal([]byte(raw), &imgs)
+		}
+	}
+	if imgs == nil {
+		imgs = []string{}
+	}
+	faultType := int(store.Int64(doc, "fault_type"))
+	status := int(store.Int64(doc, "status"))
+	return map[string]any{
+		"id": store.Int64(doc, "id"), "reportNo": store.Str(doc, "report_no"), "carId": store.Int64(doc, "car_id"),
+		"carName": store.Str(car, "car_name"), "licenseTag": store.Str(car, "license_tag"),
+		"orderId": anyID(doc, "order_id"), "source": store.Str(doc, "source"),
+		"faultType": faultType, "faultTypeLabel": labels.FaultType(faultType),
+		"description": store.Str(doc, "description"), "images": imgs, "locationText": store.Str(doc, "location_text"),
+		"latitude": anyFloat(doc, "latitude"), "longitude": anyFloat(doc, "longitude"),
+		"status": status, "statusLabel": labels.FaultStatus(status),
+		"handler": store.Str(doc, "handler"), "handleRemark": store.Str(doc, "handle_remark"),
+		"createTime": fmtDocTime(doc, "create_time"), "updateTime": fmtDocTime(doc, "update_time"),
+	}, nil
+}
+
+func anyFloat(doc bson.M, key string) any {
+	if !store.Has(doc, key) {
+		return nil
+	}
+	return store.Float(doc, key)
 }
 
 func (a *API) FaultReportsList(w http.ResponseWriter, r *http.Request) {
@@ -142,18 +138,14 @@ func (a *API) FaultReportsList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := a.DB.Query(`SELECT id FROM ev_fault_report WHERE user_id=? ORDER BY id DESC`, uid)
+	docs, err := a.DB.Find("ev_fault_report", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
-	build := a.faultReportDTO(uid, false)
 	list := []map[string]any{}
-	for rows.Next() {
-		var id int64
-		_ = rows.Scan(&id)
-		m, err := build(id)
+	for _, doc := range docs {
+		m, err := a.faultReportDTO(uid, false, store.Int64(doc, "id"))
 		if err != nil {
 			continue
 		}
@@ -172,7 +164,7 @@ func (a *API) FaultReportDetail(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "参数错误")
 		return
 	}
-	m, err := a.faultReportDTO(uid, false)(id)
+	m, err := a.faultReportDTO(uid, false, id)
 	if err != nil {
 		response.BizErr(w, "记录不存在")
 		return

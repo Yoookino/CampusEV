@@ -1,33 +1,32 @@
 # CampusEV 后端
 
-校园共享电动车后端。提供 `/dev-api` 接口和管理后台 `/admin`。接口字段与仓库中的 Swift 客户端一致。
+校园共享电动车后端。提供 `/dev-api` 接口和管理后台 `/admin`。接口字段与仓库中的 Swift 客户端一致。业务数据在 MongoDB，付款锁、车辆锁和短信短时状态在 Redis。`/dev-api` 仍由 Go 输出原有 JSON。
 
 ## 环境要求
 
 - Go 1.22 及以上
-- MySQL 8 及以上
+- MongoDB 6 及以上，单节点副本集 `rs0`，地址 `127.0.0.1:27017`
+- Redis 6 及以上，地址 `127.0.0.1:6379`
 - 数据库名 `campus_ev`
+
+多文档事务需要副本集。本机可以只起一个 `mongod`：
+
+```bash
+mkdir -p /tmp/mongo-data /tmp/mongo-log
+mongod --replSet rs0 --bind_ip 127.0.0.1 --port 27017 --dbpath /tmp/mongo-data --logpath /tmp/mongo-log/mongod.log --fork
+mongosh --eval 'rs.initiate({_id:"rs0", members:[{_id:0, host:"127.0.0.1:27017"}]})'
+redis-server --daemonize yes
+```
 
 ## 启动
 
-在本目录执行：
+在本目录新建 `.env`，不要提交。
 
 ```bash
-mysql -uroot -p < scripts/db_security.sql
-```
-
-该脚本创建 `campus_ev`，以及两个本地账号：
-
-| 账号 | 用途 |
-|---|---|
-| `ev_app` | 运行时读写，不含建表权限 |
-| `ev_migrator` | 启动时执行建表和字段迁移 |
-
-新建 `.env`，不要提交。DSN 含 `&` 时，整行值用单引号包起来，并保留 `multiStatements=true`。
-
-```bash
-EV_DSN='ev_app:EvApp@2026@tcp(127.0.0.1:3306)/campus_ev?parseTime=true&charset=utf8mb4&loc=Local&multiStatements=true'
-EV_MIGRATE_DSN='ev_migrator:EvMigrate@2026@tcp(127.0.0.1:3306)/campus_ev?parseTime=true&charset=utf8mb4&loc=Local&multiStatements=true'
+EV_MONGO_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0'
+EV_MONGO_DB=campus_ev
+EV_REDIS_ADDR=127.0.0.1:6379
+EV_REDIS_DB=0
 EV_JWT_SECRET='please-change-to-a-long-random-secret-string'
 EV_PAY_LOCK_MINUTES=30
 EV_PORT=8088
@@ -43,7 +42,7 @@ EV_PORT=8088
 go run ./cmd/server
 ```
 
-默认地址为 `http://127.0.0.1:8088`。启动时先用 `EV_MIGRATE_DSN` 建表，再用 `EV_DSN` 连接。`sys_user` 为空时写入种子数据，重复启动不会重复插入。
+默认地址为 `http://127.0.0.1:8088`。启动时创建集合、JSON Schema 校验器和索引。`sys_user` 为空时写入种子数据，并把每个业务集合补到至少 20 条。重复启动不会重复插入已有种子。
 
 健康检查：`GET /healthz`，返回 `code` 为 200、`msg` 为 `ok`、`data` 为 `up`。
 
@@ -51,8 +50,11 @@ go run ./cmd/server
 
 | 变量 | 说明 |
 |---|---|
-| `EV_DSN` | 必填。运行时 MySQL 连接串 |
-| `EV_MIGRATE_DSN` | 建表连接串。未设置时使用 `EV_DSN` |
+| `EV_MONGO_URI` | MongoDB 连接串，默认带 `replicaSet=rs0` |
+| `EV_MONGO_DB` | 库名，默认 `campus_ev` |
+| `EV_REDIS_ADDR` | Redis 地址，默认 `127.0.0.1:6379` |
+| `EV_REDIS_PASSWORD` | Redis 密码，可空 |
+| `EV_REDIS_DB` | Redis 库号，默认 0 |
 | `EV_JWT_SECRET` | 必填。用户 JWT 密钥 |
 | `EV_ADMIN_PASSWORD` | 可选。至少 12 位。首次写入种子数据时，用它作为管理后台密码 |
 | `AMAP_JS_KEY` | 高德 JS API Key，只保存在环境变量 |
@@ -68,7 +70,7 @@ go run ./cmd/server
 | 其他测试用户 | `13800000001` 至 `13800000008` | `123456` |
 | 本地管理后台 | `admin` | `password` |
 
-`POST /dev-api/wallet/recharge` 的 `channel` 取 `WECHAT`、`ALIPAY`、`CAMPUS_CARD`。充值直接增加余额并写流水。
+`POST /dev-api/wallet/recharge` 的 `channel` 取 `WECHAT`、`ALIPAY`、`CAMPUS_CARD`。同一用户的钱包操作先拿 Redis 键 `pay:wallet:{uid}`，拿不到就返回“支付处理中，请勿重复提交”。最终余额和流水写在 MongoDB 事务里。
 
 实名、驾照和通行证提交后约 10 秒自动通过。
 
@@ -104,18 +106,39 @@ go run ./cmd/server
 
 ## 数据库
 
-表结构在 `migrations/schema.sql`，当前 41 张表。金额、信用分、订单状态等字段带 MySQL `CHECK`。
+业务集合与原来的 41 张表一一对应，另有 `counters` 和 `ev_schema_flag`。金额、信用分、订单状态等约束写在集合的 JSON Schema 校验器里，例如余额 `>= 0`、信用分 `0～100`、刹车评分 `1～5`。唯一约束和联合索引在启动迁移里创建。
 
-种子数据包括两个校区、充电站、60 辆车、换电柜、卡券、信用规则、学习视频和一张演示通行证。部分空闲车停在站点内，其余停在校区附近的站点外，并写入各自坐标。
+种子数据包括学校、校区、充电站、60 辆车、换电柜、卡券、信用规则、学习视频和一张演示通行证。演示学校 id 仍是 1，名称仍是 `阳光学院`；校区 id 1、2 保留，其中 id 1 的名称包含 `校本部`。其余课程补数使用“合作院校”“扩展校区”这类名称。
+
+课程脚本：
+
+```bash
+bash scripts/mongo_init.sh
+bash scripts/mongo_users.sh
+bash scripts/mongo_tests.sh
+bash scripts/mongo_perm_demo.sh
+bash scripts/redis_acl.sh
+bash scripts/backup.sh
+bash scripts/restore.sh
+```
+
+| 脚本 | 作用 |
+|---|---|
+| `scripts/mongo_users.js` | 创建 `ev_app`（读写）、`ev_migrator`（库管理）、`ev_reader`（只读） |
+| `scripts/mongo_tests.sh` | 检查每集合至少 20 条、校验器拒绝、唯一索引、`explain` |
+| `scripts/mongo_perm_demo.sh` | 在临时 `--auth` 实例上演示只读账号写入被拒绝 |
+| `scripts/redis_acl.sh` | 创建 Redis 只读用户，并确认 `SET` 被拒绝 |
+| `scripts/backup.sh` | `mongodump` 后打包到 `backups/` |
+| `scripts/restore.sh` | 用最近一次备份 `mongorestore --drop` |
 
 需要清空本地库时：
 
 ```bash
-mysql -uroot -p -e "DROP DATABASE IF EXISTS campus_ev; CREATE DATABASE campus_ev CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-mysql -uroot -p < scripts/db_security.sql
+mongosh --eval 'db.getSiblingDB("campus_ev").dropDatabase()'
+redis-cli FLUSHDB
 ```
 
-`scripts/backup.sh` 会把库导出到 `backups/`。
+本机默认 `mongod` 可以不开启 `--auth`，应用直接连接。要让 MongoDB 真正执行账号权限，需要用 `--auth` 启动，并在连接串里带上用户名和密码。
 
 ## 目录
 
@@ -125,12 +148,12 @@ internal/api/     /dev-api
 internal/biz/     钱包、信用、限速、健康、换电、天气
 internal/admin/   管理后台
 internal/auth/    JWT 与管理员会话
-internal/db/      连接、迁移、种子、管理员密码
+internal/db/      集合、校验器、索引、种子、管理员密码
+internal/store/   MongoDB 与 Redis
 internal/config/  环境变量
-migrations/       schema.sql
 web/templates/    后台页面
 web/static/       后台样式
-scripts/smoke.sh  冒烟测试
+scripts/          冒烟、课程检测、备份恢复
 docs/API.md       接口文档
 ```
 
@@ -139,9 +162,10 @@ docs/API.md       接口文档
 冒烟脚本会读取本目录 `.env`，删除并重建 `campus_ev`，测试结束后释放 8088 端口。只在本地数据库执行。
 
 ```bash
-go test ./internal/biz ./internal/db
-chmod +x scripts/smoke.sh
+go test ./internal/biz ./internal/db ./internal/api ./internal/admin ./internal/store
+chmod +x scripts/*.sh
 ./scripts/smoke.sh
+bash scripts/mongo_tests.sh
 ```
 
 测试覆盖接口、待支付锁定、注册、自动审核、地图密文、换电、维保，以及管理后台页面和管理端增删改查。

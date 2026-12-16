@@ -2,12 +2,13 @@ package admin
 
 import (
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"fmt"
 	"html/template"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *Admin) VehiclesList(w http.ResponseWriter, r *http.Request) {
@@ -22,42 +23,25 @@ func (a *Admin) VehiclesList(w http.ResponseWriter, r *http.Request) {
 	d.NewURL = "/admin/vehicles/new"
 	d.Q = r.URL.Query().Get("q")
 	d.Headers = []string{"ID", "品牌", "型号", "车牌", "性质", "校区", "车主", "月租价", "车况", "状态"}
-	q := `SELECT v.car_id, v.car_name, v.car_models, v.license_tag, v.plate_nature, c.name,
-		COALESCE(u.phonenumber,''), v.monthly_rent_price, v.condition_label, v.status
-		FROM ev_vehicle v
-		LEFT JOIN ev_campus c ON v.campus_id=c.id
-		LEFT JOIN sys_user u ON v.owner_user_id=u.user_id
-		WHERE 1=1`
-	var args []any
-	if d.Q != "" {
-		like := "%" + d.Q + "%"
-		q += ` AND (v.car_name LIKE ? OR v.car_models LIKE ? OR v.license_tag LIKE ? OR v.frame_number LIKE ? OR u.phonenumber LIKE ?)`
-		args = append(args, like, like, like, like, like)
-	}
-	q += ` ORDER BY v.car_id DESC LIMIT 200`
-	rows, err := a.DB.Query(q, args...)
-	if err != nil {
-		d.Message = "查询失败"
-		d.MsgOK = false
-	} else {
-		for rows.Next() {
-			var id, nature, st int
-			var brand, model, lic, campus, owner, cond string
-			var rent float64
-			_ = rows.Scan(&id, &brand, &model, &lic, &nature, &campus, &owner, &rent, &cond, &st)
-			licShow := lic + " (" + labelsPlateNature(nature) + ")"
-			acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/vehicles/edit?id=%d">编辑</a>`, id)
-			acts += deleteConfirmForm("/admin/vehicles/delete", "id", strconv.Itoa(id))
-			acts += fmt.Sprintf(`<form class="inline" method="POST" action="/admin/vehicles/toggle"><input type="hidden" name="id" value="%d"><button class="btn btn-sm btn-secondary" type="submit">空闲/停用</button></form>`, id)
-			d.Rows = append(d.Rows, ListRow{
-				Cells: []template.HTML{
-					h(strconv.Itoa(id)), h(brand), h(model), h(licShow), h(labelsPlateNature(nature)),
-					h(campus), h(owner), h(fmt.Sprintf("%.2f", rent)), h(cond), h(vehicleStatusLabel(st)),
-				},
-				Actions: template.HTML(acts),
-			})
+	for _, doc := range a.docs("ev_vehicle", bson.M{}, bson.D{{Key: "car_id", Value: -1}}, 200) {
+		owner := a.phoneOf(di(doc, "owner_user_id"))
+		if !matchQ(d.Q, ds(doc, "car_name"), ds(doc, "car_models"), ds(doc, "license_tag"), ds(doc, "frame_number"), owner) {
+			continue
 		}
-		_ = rows.Close()
+		id := di(doc, "car_id")
+		nature := int(di(doc, "plate_nature"))
+		licShow := ds(doc, "license_tag") + " (" + labelsPlateNature(nature) + ")"
+		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/vehicles/edit?id=%d">编辑</a>`, id)
+		acts += deleteConfirmForm("/admin/vehicles/delete", "id", strconv.FormatInt(id, 10))
+		acts += fmt.Sprintf(`<form class="inline" method="POST" action="/admin/vehicles/toggle"><input type="hidden" name="id" value="%d"><button class="btn btn-sm btn-secondary" type="submit">空闲/停用</button></form>`, id)
+		d.Rows = append(d.Rows, ListRow{
+			Cells: []template.HTML{
+				h(strconv.FormatInt(id, 10)), h(ds(doc, "car_name")), h(ds(doc, "car_models")), h(licShow), h(labelsPlateNature(nature)),
+				h(a.nameOf("ev_campus", "id", di(doc, "campus_id"), "name")), h(owner), h(fmt.Sprintf("%.2f", df(doc, "monthly_rent_price"))),
+				h(ds(doc, "condition_label")), h(vehicleStatusLabel(int(di(doc, "status")))),
+			},
+			Actions: template.HTML(acts),
+		})
 	}
 	if len(d.Rows) == 0 {
 		d.EmptyText = "暂无数据"
@@ -79,56 +63,39 @@ func (a *Admin) vehicleFormFields(id int) []FormField {
 		"condition_label": "标准型", "monthly_rent_price": "600", "image_paths": "[]",
 	}
 	if id > 0 {
-		var owner, station sql.NullInt64
-		var img sql.NullString
-		var carName, carModels, lic, plateCity, frame, uid, brand, drive, battBrand, cond, remark string
-		var plateNat, totalPow, totalTor, stdMil, conductor, wheelbase, curb, trunk, st, campus int
-		var battCap, consume, rent, lon, lat float64
-		_ = a.DB.QueryRow(`SELECT car_name,car_models,license_tag,plate_city,plate_nature,campus_id,frame_number,
-			unique_identification_of_the_vehicle,the_brand_of_the_vehicle,total_power,total_torque,battery_capacity,
-			battery_brand,consume_electricity,standard_total_mileage,drive_type,conductor,wheelbase,curb_weight,trunk_volume,
-			condition_label,monthly_rent_price,status,owner_user_id,current_station_id,longitude,latitude,image_paths,remark
-			FROM ev_vehicle WHERE car_id=?`, id).Scan(
-			&carName, &carModels, &lic, &plateCity, &plateNat, &campus, &frame,
-			&uid, &brand, &totalPow, &totalTor, &battCap,
-			&battBrand, &consume, &stdMil, &drive, &conductor, &wheelbase, &curb, &trunk,
-			&cond, &rent, &st, &owner, &station, &lon, &lat, &img, &remark)
-		v["longitude"] = fmt.Sprintf("%g", lon)
-		v["latitude"] = fmt.Sprintf("%g", lat)
-		v["car_name"] = carName
-		v["car_models"] = carModels
-		v["license_tag"] = lic
-		v["plate_city"] = plateCity
-		v["plate_nature"] = strconv.Itoa(plateNat)
-		v["campus_id"] = strconv.Itoa(campus)
-		v["frame_number"] = frame
-		v["unique_identification_of_the_vehicle"] = uid
-		v["the_brand_of_the_vehicle"] = brand
-		v["total_power"] = strconv.Itoa(totalPow)
-		v["total_torque"] = strconv.Itoa(totalTor)
-		v["battery_capacity"] = fmt.Sprintf("%g", battCap)
-		v["battery_brand"] = battBrand
-		v["consume_electricity"] = fmt.Sprintf("%g", consume)
-		v["standard_total_mileage"] = strconv.Itoa(stdMil)
-		v["drive_type"] = drive
-		v["conductor"] = strconv.Itoa(conductor)
-		v["wheelbase"] = strconv.Itoa(wheelbase)
-		v["curb_weight"] = strconv.Itoa(curb)
-		v["trunk_volume"] = strconv.Itoa(trunk)
-		v["condition_label"] = cond
-		v["monthly_rent_price"] = fmt.Sprintf("%g", rent)
-		v["status"] = strconv.Itoa(st)
-		v["remark"] = remark
-		if owner.Valid {
-			v["owner_user_id"] = strconv.FormatInt(owner.Int64, 10)
+		doc := a.one("ev_vehicle", bson.M{"car_id": int64(id)})
+		if doc != nil {
+			v["longitude"] = fmt.Sprintf("%g", df(doc, "longitude"))
+			v["latitude"] = fmt.Sprintf("%g", df(doc, "latitude"))
+			v["car_name"] = ds(doc, "car_name")
+			v["car_models"] = ds(doc, "car_models")
+			v["license_tag"] = ds(doc, "license_tag")
+			v["plate_city"] = ds(doc, "plate_city")
+			v["plate_nature"] = strconv.FormatInt(di(doc, "plate_nature"), 10)
+			v["campus_id"] = strconv.FormatInt(di(doc, "campus_id"), 10)
+			v["frame_number"] = ds(doc, "frame_number")
+			v["unique_identification_of_the_vehicle"] = ds(doc, "unique_identification_of_the_vehicle")
+			v["the_brand_of_the_vehicle"] = ds(doc, "the_brand_of_the_vehicle")
+			v["total_power"] = strconv.FormatInt(di(doc, "total_power"), 10)
+			v["total_torque"] = strconv.FormatInt(di(doc, "total_torque"), 10)
+			v["battery_capacity"] = fmt.Sprintf("%g", df(doc, "battery_capacity"))
+			v["battery_brand"] = ds(doc, "battery_brand")
+			v["consume_electricity"] = fmt.Sprintf("%g", df(doc, "consume_electricity"))
+			v["standard_total_mileage"] = strconv.FormatInt(di(doc, "standard_total_mileage"), 10)
+			v["drive_type"] = ds(doc, "drive_type")
+			v["conductor"] = strconv.FormatInt(di(doc, "conductor"), 10)
+			v["wheelbase"] = strconv.FormatInt(di(doc, "wheelbase"), 10)
+			v["curb_weight"] = strconv.FormatInt(di(doc, "curb_weight"), 10)
+			v["trunk_volume"] = strconv.FormatInt(di(doc, "trunk_volume"), 10)
+			v["condition_label"] = ds(doc, "condition_label")
+			v["monthly_rent_price"] = fmt.Sprintf("%g", df(doc, "monthly_rent_price"))
+			v["status"] = strconv.FormatInt(di(doc, "status"), 10)
+			v["remark"] = ds(doc, "remark")
+			v["owner_user_id"] = idStr(doc, "owner_user_id")
+			v["current_station_id"] = idStr(doc, "current_station_id")
+			v["image_paths"] = imageJSON(doc)
+			v["id"] = strconv.Itoa(id)
 		}
-		if station.Valid {
-			v["current_station_id"] = strconv.FormatInt(station.Int64, 10)
-		}
-		if img.Valid {
-			v["image_paths"] = img.String
-		}
-		v["id"] = strconv.Itoa(id)
 	}
 	fields := []FormField{ffHidden("id", v["id"])}
 	fields = append(fields,
@@ -191,39 +158,35 @@ func (a *Admin) VehicleSave(w http.ResponseWriter, r *http.Request) {
 		redirectList(w, r, "/admin/vehicles", "保存失败：月租价须在450-900之间", false)
 		return
 	}
-	owner := formInt64(r.FormValue("owner_user_id"))
 	station := formInt64(r.FormValue("current_station_id"))
 	lon := formFloat(r.FormValue("longitude"), 0)
 	lat := formFloat(r.FormValue("latitude"), 0)
 	if station.Valid && lon == 0 && lat == 0 {
-		_ = a.DB.QueryRow(`SELECT longitude, latitude FROM ev_station WHERE station_id=?`, station.Int64).Scan(&lon, &lat)
+		if st := a.one("ev_station", bson.M{"station_id": station.Int64}); st != nil {
+			lon, lat = df(st, "longitude"), df(st, "latitude")
+		}
 	}
 	now := timefmt.Now()
-	core := []any{
-		carName, r.FormValue("car_models"), lic, r.FormValue("plate_city"), formInt(r.FormValue("plate_nature"), 1),
-		formInt(r.FormValue("campus_id"), 1), r.FormValue("frame_number"), r.FormValue("unique_identification_of_the_vehicle"),
-		r.FormValue("the_brand_of_the_vehicle"), formInt(r.FormValue("total_power"), 0), formInt(r.FormValue("total_torque"), 0),
-		formFloat(r.FormValue("battery_capacity"), 1), r.FormValue("battery_brand"), formFloat(r.FormValue("consume_electricity"), 0),
-		formInt(r.FormValue("standard_total_mileage"), 80), r.FormValue("drive_type"), formInt(r.FormValue("conductor"), 0),
-		formInt(r.FormValue("wheelbase"), 0), formInt(r.FormValue("curb_weight"), 0), formInt(r.FormValue("trunk_volume"), 0),
-		r.FormValue("condition_label"), rent, formInt(r.FormValue("status"), 1), owner, station, lon, lat,
-		r.FormValue("image_paths"), r.FormValue("remark"),
+	doc := bson.M{
+		"car_name": carName, "car_models": r.FormValue("car_models"), "license_tag": lic, "plate_city": r.FormValue("plate_city"),
+		"plate_nature": formInt(r.FormValue("plate_nature"), 1), "campus_id": formInt(r.FormValue("campus_id"), 1),
+		"frame_number": r.FormValue("frame_number"), "unique_identification_of_the_vehicle": r.FormValue("unique_identification_of_the_vehicle"),
+		"the_brand_of_the_vehicle": r.FormValue("the_brand_of_the_vehicle"), "total_power": formInt(r.FormValue("total_power"), 0),
+		"total_torque": formInt(r.FormValue("total_torque"), 0), "battery_capacity": formFloat(r.FormValue("battery_capacity"), 1),
+		"battery_brand": r.FormValue("battery_brand"), "consume_electricity": formFloat(r.FormValue("consume_electricity"), 0),
+		"standard_total_mileage": formInt(r.FormValue("standard_total_mileage"), 80), "drive_type": r.FormValue("drive_type"),
+		"conductor": formInt(r.FormValue("conductor"), 0), "wheelbase": formInt(r.FormValue("wheelbase"), 0),
+		"curb_weight": formInt(r.FormValue("curb_weight"), 0), "trunk_volume": formInt(r.FormValue("trunk_volume"), 0),
+		"condition_label": r.FormValue("condition_label"), "monthly_rent_price": rent, "status": formInt(r.FormValue("status"), 1),
+		"owner_user_id": formNull(r.FormValue("owner_user_id")), "current_station_id": formNull(r.FormValue("current_station_id")),
+		"longitude": lon, "latitude": lat, "image_paths": r.FormValue("image_paths"), "remark": r.FormValue("remark"), "update_time": now,
 	}
 	var err error
 	if id == "" {
-		args := append(append([]any{}, core...), now, now)
-		_, err = a.DB.Exec(`INSERT INTO ev_vehicle (car_name,car_models,license_tag,plate_city,plate_nature,campus_id,frame_number,
-			unique_identification_of_the_vehicle,the_brand_of_the_vehicle,total_power,total_torque,battery_capacity,battery_brand,
-			consume_electricity,standard_total_mileage,drive_type,conductor,wheelbase,curb_weight,trunk_volume,condition_label,
-			monthly_rent_price,status,owner_user_id,current_station_id,longitude,latitude,image_paths,remark,create_time,update_time) VALUES (
-			?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, args...)
+		doc["create_time"] = now
+		_, err = a.DB.InsertAuto("ev_vehicle", "car_id", doc)
 	} else {
-		args := append(append([]any{}, core...), now, id)
-		_, err = a.DB.Exec(`UPDATE ev_vehicle SET car_name=?,car_models=?,license_tag=?,plate_city=?,plate_nature=?,campus_id=?,
-			frame_number=?,unique_identification_of_the_vehicle=?,the_brand_of_the_vehicle=?,total_power=?,total_torque=?,
-			battery_capacity=?,battery_brand=?,consume_electricity=?,standard_total_mileage=?,drive_type=?,conductor=?,
-			wheelbase=?,curb_weight=?,trunk_volume=?,condition_label=?,monthly_rent_price=?,status=?,owner_user_id=?,
-			current_station_id=?,longitude=?,latitude=?,image_paths=?,remark=?,update_time=? WHERE car_id=?`, args...)
+		_, err = a.DB.Set("ev_vehicle", bson.M{"car_id": id64(id)}, doc)
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/vehicles", "保存失败："+err.Error(), false)
@@ -237,12 +200,11 @@ func (a *Admin) VehicleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	res, err := a.DB.Exec(`DELETE FROM ev_vehicle WHERE car_id=?`, r.FormValue("id"))
+	n, err := a.DB.DeleteOne("ev_vehicle", bson.M{"car_id": id64(r.FormValue("id"))})
 	if err != nil {
 		redirectList(w, r, "/admin/vehicles", "删除失败："+err.Error(), false)
 		return
 	}
-	n, _ := res.RowsAffected()
 	if n == 0 {
 		redirectList(w, r, "/admin/vehicles", "记录不存在", false)
 		return
@@ -255,18 +217,19 @@ func (a *Admin) VehicleToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	id := r.FormValue("id")
-	var st int
-	if err := a.DB.QueryRow(`SELECT status FROM ev_vehicle WHERE car_id=?`, id).Scan(&st); err != nil {
+	id := id64(r.FormValue("id"))
+	doc := a.one("ev_vehicle", bson.M{"car_id": id})
+	if doc == nil {
 		redirectList(w, r, "/admin/vehicles", "车辆不存在", false)
 		return
 	}
+	st := int(di(doc, "status"))
 	newSt := 5
 	if st == 5 {
 		newSt = 1
 	} else if st == 1 {
 		newSt = 5
 	}
-	_, _ = a.DB.Exec(`UPDATE ev_vehicle SET status=?, update_time=? WHERE car_id=?`, newSt, timefmt.Now(), id)
+	_, _ = a.DB.Set("ev_vehicle", bson.M{"car_id": id}, bson.M{"status": newSt, "update_time": timefmt.Now()})
 	redirectList(w, r, "/admin/vehicles", "状态已更新", true)
 }

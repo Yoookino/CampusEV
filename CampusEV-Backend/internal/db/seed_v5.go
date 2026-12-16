@@ -1,18 +1,25 @@
 package db
 
 import (
-	"database/sql"
 	"fmt"
 	"time"
 
 	"campus-ev/internal/biz"
+	"campus-ev/internal/store"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
-func seedV5(db *sql.DB) error {
-	_, _ = db.Exec(`UPDATE ev_station SET covered=1 WHERE station_name LIKE '%东门%' OR station_name LIKE '%图书馆%' OR station_name LIKE '%教学楼%'`)
+func seedV5(db *store.DB) error {
+	stations, _ := db.Find("ev_station", bson.M{}, nil, 0, 0)
+	for _, st := range stations {
+		name := store.Str(st, "station_name")
+		if containsAny(name, "东门", "图书馆", "教学楼") {
+			_, _ = db.Set("ev_station", bson.M{"station_id": store.Int64(st, "station_id")}, bson.M{"covered": 1})
+		}
+	}
 
-	var cabN int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM ev_swap_cabinet`).Scan(&cabN)
+	cabN, _ := db.Count("ev_swap_cabinet", bson.M{})
 	if cabN == 0 {
 		now := time.Now()
 		cabinets := []struct {
@@ -26,103 +33,109 @@ func seedV5(db *sql.DB) error {
 			{"CAB-03", "滨海教学楼换电柜", "福州市长乐区古槐镇金滨路999号", 2, "滨海教学楼充电站", 119.564500, 25.899500},
 			{"CAB-04", "学生公寓换电柜", "福州市长乐区古槐镇学生公寓", 2, "学生公寓充电站", 119.562000, 25.897500},
 		}
-		for _, c := range cabinets {
-			var sid sql.NullInt64
-			_ = db.QueryRow(`SELECT station_id FROM ev_station WHERE station_name=? LIMIT 1`, c.stationName).Scan(&sid)
-			_, err := db.Exec(`INSERT INTO ev_swap_cabinet (cabinet_no,name,campus_id,station_id,address,longitude,latitude,status,create_time) VALUES (?,?,?,?,?,?,?,1,?)`,
-				c.no, c.name, c.campus, sid, c.addr, c.lon, c.lat, now)
-			if err != nil {
+		for i, c := range cabinets {
+			var sid any
+			if st, err := db.FindOne("ev_station", bson.M{"station_name": c.stationName}); err == nil {
+				sid = store.Int64(st, "station_id")
+			}
+			if err := insertID(db, "ev_swap_cabinet", "id", int64(i+1), bson.M{
+				"cabinet_no": c.no, "name": c.name, "campus_id": c.campus, "station_id": sid,
+				"address": c.addr, "longitude": c.lon, "latitude": c.lat, "status": 1, "create_time": now,
+			}); err != nil {
 				return err
 			}
 		}
 	}
 
-	rows, err := db.Query(`SELECT car_id, battery_capacity, campus_id FROM ev_vehicle`)
+	cars, err := db.Find("ev_vehicle", bson.M{}, bson.D{{Key: "car_id", Value: 1}}, 0, 0)
 	if err != nil {
 		return err
 	}
-	type car struct {
-		id, campus int64
-		cap        float64
-	}
-	cars := []car{}
-	for rows.Next() {
-		var c car
-		_ = rows.Scan(&c.id, &c.cap, &c.campus)
-		cars = append(cars, c)
-	}
-	_ = rows.Close()
 	for i, c := range cars {
-		var n int
-		_ = db.QueryRow(`SELECT COUNT(*) FROM ev_battery WHERE vehicle_id=?`, c.id).Scan(&n)
+		carID := store.Int64(c, "car_id")
+		n, _ := db.Count("ev_battery", bson.M{"vehicle_id": carID})
 		if n == 0 {
 			soc := 28 + (i*7)%70
-			_, err := db.Exec(`INSERT INTO ev_battery (battery_no,capacity,soc,health,status,vehicle_id) VALUES (?,?,?,?,2,?)`,
-				fmt.Sprintf("BAT-V-%d", c.id), c.cap, soc, 82+(i%18), c.id)
-			if err != nil {
+			id := nextSeedID(db, "ev_battery", "battery_id")
+			if err := insertID(db, "ev_battery", "battery_id", id, bson.M{
+				"battery_no": fmt.Sprintf("BAT-V-%d", carID), "capacity": store.Float(c, "battery_capacity"),
+				"soc": soc, "health": 82 + (i % 18), "status": 2, "vehicle_id": carID, "station_id": nil, "cabinet_id": nil,
+			}); err != nil {
 				return err
 			}
 		}
-		var soc int
-		_ = db.QueryRow(`SELECT COALESCE(soc,80) FROM ev_battery WHERE vehicle_id=? ORDER BY battery_id DESC LIMIT 1`, c.id).Scan(&soc)
-		_, _ = db.Exec(`UPDATE ev_vehicle SET battery_soc=? WHERE car_id=?`, soc, c.id)
+		bats, _ := db.Find("ev_battery", bson.M{"vehicle_id": carID}, bson.D{{Key: "battery_id", Value: -1}}, 0, 1)
+		soc := 80
+		if len(bats) > 0 {
+			soc = int(store.Int64(bats[0], "soc"))
+		}
+		_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{"battery_soc": soc})
 	}
 
-	cabRows, err := db.Query(`SELECT id, campus_id, station_id FROM ev_swap_cabinet`)
+	cabs, err := db.Find("ev_swap_cabinet", bson.M{}, nil, 0, 0)
 	if err != nil {
 		return err
 	}
-	type cab struct {
-		id, campus int64
-		station    sql.NullInt64
-	}
-	cabs := []cab{}
-	for cabRows.Next() {
-		var c cab
-		_ = cabRows.Scan(&c.id, &c.campus, &c.station)
-		cabs = append(cabs, c)
-	}
-	_ = cabRows.Close()
 	for _, c := range cabs {
-		var ready int
-		_ = db.QueryRow(`SELECT COUNT(*) FROM ev_battery WHERE cabinet_id=? AND status IN (1,3) AND soc>=80`, c.id).Scan(&ready)
-		need := 4 - ready
+		cabID := store.Int64(c, "id")
+		ready, _ := db.Count("ev_battery", bson.M{"cabinet_id": cabID, "status": bson.M{"$in": []int{1, 3}}, "soc": bson.M{"$gte": 80}})
+		need := 4 - int(ready)
 		for i := 0; i < need; i++ {
-			_, err := db.Exec(`INSERT INTO ev_battery (battery_no,capacity,soc,health,status,station_id,cabinet_id) VALUES (?,?,?,?,3,?,?)`,
-				fmt.Sprintf("BAT-CAB-%d-%d-%d", c.id, time.Now().UnixNano()%10000, i), 1.5, 88+i*3, 95, c.station, c.id)
-			if err != nil {
+			id := nextSeedID(db, "ev_battery", "battery_id")
+			var station any
+			if store.Has(c, "station_id") {
+				station = store.Int64(c, "station_id")
+			}
+			if err := insertID(db, "ev_battery", "battery_id", id, bson.M{
+				"battery_no": fmt.Sprintf("BAT-CAB-%d-%d-%d", cabID, time.Now().UnixNano()%10000, i),
+				"capacity": 1.5, "soc": 88 + i*3, "health": 95, "status": 3,
+				"station_id": station, "cabinet_id": cabID, "vehicle_id": nil,
+			}); err != nil {
 				return err
 			}
 		}
 	}
 
-	var brakeN int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM ev_brake_rating WHERE ride_id>0`).Scan(&brakeN)
+	brakeN, _ := db.Count("ev_brake_rating", bson.M{"ride_id": bson.M{"$gt": 0}})
 	if brakeN == 0 {
-		rrows, _ := db.Query(`SELECT ride_id,user_id,car_id FROM ev_ride_order WHERE status=3 ORDER BY ride_id LIMIT 12`)
-		i := 0
-		for rrows.Next() {
-			var rid, uid, cid int64
-			_ = rrows.Scan(&rid, &uid, &cid)
-			score := 3 + i%3
-			_, _ = db.Exec(`INSERT IGNORE INTO ev_brake_rating (user_id,car_id,ride_id,score,comment,create_time) VALUES (?,?,?,?,?,?)`,
-				uid, cid, rid, score, "种子骑行刹车评价", time.Now().Add(-time.Duration(i)*time.Hour))
-			i++
-		}
-		if rrows != nil {
-			_ = rrows.Close()
+		rides, _ := db.Find("ev_ride_order", bson.M{"status": 3}, bson.D{{Key: "ride_id", Value: 1}}, 0, 12)
+		for i, ride := range rides {
+			id := nextSeedID(db, "ev_brake_rating", "id")
+			_ = insertID(db, "ev_brake_rating", "id", id, bson.M{
+				"user_id": store.Int64(ride, "user_id"), "car_id": store.Int64(ride, "car_id"),
+				"ride_id": store.Int64(ride, "ride_id"), "score": 3 + i%3, "comment": "种子骑行刹车评价",
+				"create_time": time.Now().Add(-time.Duration(i) * time.Hour),
+			})
 		}
 	}
 
 	today := time.Now().Format("2006-01-02")
-	var weatherN int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM ev_weather WHERE city='福州' AND weather_date=?`, today).Scan(&weatherN)
+	weatherN, _ := db.Count("ev_weather", bson.M{"city": "福州", "weather_date": today})
 	if weatherN == 0 {
-		_, _ = db.Exec(`INSERT INTO ev_weather (city,weather_date,weather,temperature,wind,humidity) VALUES ('福州',?,'小雨','16~22℃','东北风3级','82%')`, today)
+		id := nextSeedID(db, "ev_weather", "id")
+		_ = insertID(db, "ev_weather", "id", id, bson.M{
+			"city": "福州", "weather_date": today, "weather": "小雨", "temperature": "16~22℃", "wind": "东北风3级", "humidity": "82%",
+		})
 	}
 
-	_, _ = db.Exec(`UPDATE ev_maintenance_appointment SET status=2 WHERE user_id=1 AND status IN (0,1) AND total_price>0 LIMIT 1`)
+	docs, _ := db.Find("ev_maintenance_appointment", bson.M{"user_id": int64(1), "status": bson.M{"$in": []int{0, 1}}, "total_price": bson.M{"$gt": 0}}, bson.D{{Key: "id", Value: 1}}, 0, 1)
+	if len(docs) > 0 {
+		_, _ = db.Set("ev_maintenance_appointment", bson.M{"id": store.Int64(docs[0], "id")}, bson.M{"status": 2})
+	}
 
 	biz.RecalcAllVehicleHealth(db)
-	return nil
+	return syncCounters(db)
+}
+
+func containsAny(s string, parts ...string) bool {
+	for _, p := range parts {
+		if len(p) > 0 && (len(s) >= len(p)) {
+			for i := 0; i+len(p) <= len(s); i++ {
+				if s[i:i+len(p)] == p {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

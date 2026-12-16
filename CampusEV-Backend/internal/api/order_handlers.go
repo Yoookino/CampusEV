@@ -4,13 +4,15 @@ import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/response"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func round2(v float64) float64 {
@@ -18,11 +20,9 @@ func round2(v float64) float64 {
 }
 
 func (a *API) chargeLimits(pileID, carID int64) (float64, float64) {
-	var rate int
-	var capacity, battery float64
-	_ = a.DB.QueryRow(`SELECT rate, capacity FROM ev_pile WHERE pile_id=?`, pileID).Scan(&rate, &capacity)
-	_ = a.DB.QueryRow(`SELECT battery_capacity FROM ev_vehicle WHERE car_id=?`, carID).Scan(&battery)
-	return biz.PilePowerKW(rate, capacity), biz.BatteryKWh(battery)
+	pile, _ := a.one("ev_pile", bson.M{"pile_id": pileID})
+	car, _ := a.one("ev_vehicle", bson.M{"car_id": carID})
+	return biz.PilePowerKW(int(store.Int64(pile, "rate")), store.Float(pile, "capacity")), biz.BatteryKWh(store.Float(car, "battery_capacity"))
 }
 
 func (a *API) sessionQuantity(pileID, carID int64, minutes float64) float64 {
@@ -47,63 +47,60 @@ func capChargeByBalance(qty, price, balance float64) (float64, bool, float64) {
 
 func (a *API) orderMap(uid int64) ([]map[string]any, error) {
 	_ = biz.ReleaseExpiredLocks(a.DB)
-	q := `SELECT o.order_id,o.order_no,o.order_type,o.station_id,s.station_name,s.electricity_price,o.pile_id,p.pile_name,p.pile_no,
-		p.rate,p.capacity,v.battery_capacity,
-		o.car_id,v.license_tag,v.car_models,o.charged_quantity,o.charging_duration,o.estimated_remaining_duration,
-		o.total_amount,o.electricity_cost,o.service_fee,o.payment_amount,o.begin_time,o.end_time,o.payment_method,o.payment_time,o.create_time
-		FROM ev_charging_order o
-		JOIN ev_station s ON o.station_id=s.station_id
-		JOIN ev_pile p ON o.pile_id=p.pile_id
-		JOIN ev_vehicle v ON o.car_id=v.car_id
-		WHERE o.user_id=? ORDER BY o.order_id DESC`
-	rows, err := a.DB.Query(q, uid)
+	docs, err := a.DB.Find("ev_charging_order", bson.M{"user_id": uid}, bson.D{{Key: "order_id", Value: -1}}, 0, 0)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	list := []map[string]any{}
 	now := time.Now()
-	for rows.Next() {
-		var oid, otype, sid, pid, carID, rate int
-		var ono, stName, pName, pNo, lic, models, payM string
-		var qty, dur, est, total, elec, svc, paid, capacity, battery, price float64
-		var bt, et, pt, ct sql.NullTime
-		if err := rows.Scan(&oid, &ono, &otype, &sid, &stName, &price, &pid, &pName, &pNo, &rate, &capacity, &battery, &carID, &lic, &models,
-			&qty, &dur, &est, &total, &elec, &svc, &paid, &bt, &et, &payM, &pt, &ct); err != nil {
-			continue
-		}
-		if otype == 1 && bt.Valid {
-			mins := now.Sub(bt.Time).Minutes()
-			if mins < 0 {
-				mins = 0
+	for _, o := range docs {
+		st, _ := a.one("ev_station", bson.M{"station_id": store.Int64(o, "station_id")})
+		pile, _ := a.one("ev_pile", bson.M{"pile_id": store.Int64(o, "pile_id")})
+		car, _ := a.one("ev_vehicle", bson.M{"car_id": store.Int64(o, "car_id")})
+		otype := int(store.Int64(o, "order_type"))
+		qty := store.Float(o, "charged_quantity")
+		dur := store.Float(o, "charging_duration")
+		est := store.Float(o, "estimated_remaining_duration")
+		total := store.Float(o, "total_amount")
+		elec := store.Float(o, "electricity_cost")
+		svc := store.Float(o, "service_fee")
+		paid := store.Float(o, "payment_amount")
+		price := store.Float(st, "electricity_price")
+		if otype == 1 {
+			if bt, ok := store.TimeVal(o, "begin_time"); ok {
+				mins := now.Sub(bt).Minutes()
+				if mins < 0 {
+					mins = 0
+				}
+				power := biz.PilePowerKW(int(store.Int64(pile, "rate")), store.Float(pile, "capacity"))
+				battery := store.Float(car, "battery_capacity")
+				qty = biz.SessionKWh(mins, power, battery)
+				dur = round2(mins)
+				est = biz.RemainingChargeMinutes(qty, battery, power)
+				bal, _ := biz.WalletBalance(a.DB, uid)
+				qty, _, _ = capChargeByBalance(qty, price, bal)
+				elec = round2(qty * price)
+				svc = round2(qty * 0.2)
+				total = round2(elec + svc)
 			}
-			power := biz.PilePowerKW(rate, capacity)
-			qty = biz.SessionKWh(mins, power, battery)
-			dur = round2(mins)
-			est = biz.RemainingChargeMinutes(qty, battery, power)
-			bal, _ := biz.WalletBalance(a.DB, uid)
-			qty, _, _ = capChargeByBalance(qty, price, bal)
-			elec = round2(qty * price)
-			svc = round2(qty * 0.2)
-			total = round2(elec + svc)
 		}
 		pending := 0.0
 		if otype == 2 {
 			pending = total
 		}
 		item := map[string]any{
-			"chargingOrdersId": oid, "chargingOrdersNo": ono, "chargingOrdersType": otype,
+			"chargingOrdersId": store.Int64(o, "order_id"), "chargingOrdersNo": store.Str(o, "order_no"), "chargingOrdersType": otype,
 			"chargingOrdersTypeLable": labels.ChargingOrderType(otype),
-			"chargingStationId":       sid, "chargingStationName": stName,
-			"chargingPileId": pid, "chargingPileName": pName, "chargingPileNo": pNo,
-			"carId": carID, "licenseTag": lic, "carModels": models,
+			"chargingStationId":       store.Int64(o, "station_id"), "chargingStationName": store.Str(st, "station_name"),
+			"chargingPileId": store.Int64(o, "pile_id"), "chargingPileName": store.Str(pile, "pile_name"), "chargingPileNo": store.Str(pile, "pile_no"),
+			"carId": store.Int64(o, "car_id"), "licenseTag": store.Str(car, "license_tag"), "carModels": store.Str(car, "car_models"),
 			"chargedQuantity": qty, "chargingDuration": dur, "estimatedRemainingDuration": est,
 			"totalOrderAmount": total, "electricityCost": elec, "serviceFee": svc,
 			"paymentAmount": paid, "pendingPaymentAmount": pending, "paidAmount": paid, "actualPaymentAmount": paid,
-			"beginTime": timefmt.Format(bt.Time), "endTime": timefmt.Format(et.Time),
-			"paymentMethod": payM, "paymentTime": timefmt.Format(pt.Time), "createTime": timefmt.Format(ct.Time),
+			"beginTime": fmtDocTime(o, "begin_time"), "endTime": fmtDocTime(o, "end_time"),
+			"paymentMethod": store.Str(o, "payment_method"), "paymentTime": fmtDocTime(o, "payment_time"), "createTime": fmtDocTime(o, "create_time"),
 		}
-		if locked, exp := biz.LockFieldsForOrder(a.DB, "charging", int64(oid)); locked {
+		if locked, exp := biz.LockFieldsForOrder(a.DB, "charging", store.Int64(o, "order_id")); locked {
 			item["locked"] = true
 			item["lockExpireTime"] = exp
 		} else {
@@ -149,41 +146,36 @@ func (a *API) OrdersCreate(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "参数错误")
 		return
 	}
-	var active int
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_charging_order WHERE user_id=? AND order_type=1`, uid).Scan(&active)
-	if active > 0 {
+	if a.count("ev_charging_order", bson.M{"user_id": uid, "order_type": 1}) > 0 {
 		response.BizErr(w, "您有进行中的充电订单")
 		return
 	}
-	var state int
-	var pileStation int64
-	err := a.DB.QueryRow(`SELECT pile_state, station_id FROM ev_pile WHERE pile_id=?`, body.ChargingPileID).Scan(&state, &pileStation)
-	if err != nil || state != 3 {
+	pile, found := a.one("ev_pile", bson.M{"pile_id": body.ChargingPileID})
+	if !found || store.Int64(pile, "pile_state") != 3 {
 		response.BizErr(w, "充电桩不可用")
 		return
 	}
+	pileStation := store.Int64(pile, "station_id")
 	if body.ChargingStationID > 0 && pileStation != body.ChargingStationID {
 		response.BizErr(w, "充电桩与充电站不匹配")
 		return
 	}
 	_, campusID, _, _ := biz.EnsureUserCampus(a.DB, uid)
-	var carStatus int
-	var carCampus int64
-	err = a.DB.QueryRow(`SELECT status, campus_id FROM ev_vehicle WHERE car_id=?`, body.CarID).Scan(&carStatus, &carCampus)
-	if err != nil {
+	car, found := a.one("ev_vehicle", bson.M{"car_id": body.CarID})
+	if !found {
 		response.BizErr(w, "车辆不存在")
 		return
 	}
-	if carStatus != 1 {
+	if store.Int64(car, "status") != 1 {
 		response.BizErr(w, "车辆不可用")
 		return
 	}
-	if carCampus != campusID {
+	if store.Int64(car, "campus_id") != campusID {
 		response.BizErr(w, "只能使用当前校区的车辆")
 		return
 	}
-	var stationCampus int64
-	if err := a.DB.QueryRow(`SELECT campus_id FROM ev_station WHERE station_id=?`, pileStation).Scan(&stationCampus); err != nil || stationCampus != campusID {
+	st, found := a.one("ev_station", bson.M{"station_id": pileStation})
+	if !found || store.Int64(st, "campus_id") != campusID {
 		response.BizErr(w, "只能使用当前校区的充电站")
 		return
 	}
@@ -204,37 +196,29 @@ func (a *API) OrdersCreate(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "余额不足，请先充值")
 		return
 	}
-	pileClaim, err := a.DB.Exec(`UPDATE ev_pile SET pile_state=2 WHERE pile_id=? AND pile_state=3`, body.ChargingPileID)
-	if err != nil {
+	n, err := a.DB.Set("ev_pile", bson.M{"pile_id": body.ChargingPileID, "pile_state": 3}, bson.M{"pile_state": 2})
+	if err != nil || n == 0 {
 		response.BizErr(w, "充电桩不可用")
 		return
 	}
-	if n, _ := pileClaim.RowsAffected(); n == 0 {
-		response.BizErr(w, "充电桩不可用")
-		return
-	}
-	carClaim, err := a.DB.Exec(`UPDATE ev_vehicle SET status=3 WHERE car_id=? AND status=1`, body.CarID)
-	if err != nil {
-		_, _ = a.DB.Exec(`UPDATE ev_pile SET pile_state=3 WHERE pile_id=? AND pile_state=2`, body.ChargingPileID)
-		response.BizErr(w, "车辆不可用")
-		return
-	}
-	if n, _ := carClaim.RowsAffected(); n == 0 {
-		_, _ = a.DB.Exec(`UPDATE ev_pile SET pile_state=3 WHERE pile_id=? AND pile_state=2`, body.ChargingPileID)
+	n, err = a.DB.Set("ev_vehicle", bson.M{"car_id": body.CarID, "status": 1}, bson.M{"status": 3})
+	if err != nil || n == 0 {
+		_, _ = a.DB.Set("ev_pile", bson.M{"pile_id": body.ChargingPileID, "pile_state": 2}, bson.M{"pile_state": 3})
 		response.BizErr(w, "车辆不可用")
 		return
 	}
 	now := timefmt.Now()
 	ono := fmt.Sprintf("CO%d%d", uid, time.Now().UnixNano())
-	res, err := a.DB.Exec(`INSERT INTO ev_charging_order (order_no,user_id,car_id,station_id,pile_id,order_type,begin_time,create_time) VALUES (?,?,?,?,?,1,?,?)`,
-		ono, uid, body.CarID, pileStation, body.ChargingPileID, now, now)
+	id, err := a.DB.InsertAuto("ev_charging_order", "order_id", bson.M{
+		"order_no": ono, "user_id": uid, "car_id": body.CarID, "station_id": pileStation,
+		"pile_id": body.ChargingPileID, "order_type": 1, "begin_time": now, "create_time": now,
+	})
 	if err != nil {
-		_, _ = a.DB.Exec(`UPDATE ev_pile SET pile_state=3 WHERE pile_id=?`, body.ChargingPileID)
-		_, _ = a.DB.Exec(`UPDATE ev_vehicle SET status=1 WHERE car_id=?`, body.CarID)
+		_, _ = a.DB.Set("ev_pile", bson.M{"pile_id": body.ChargingPileID}, bson.M{"pile_state": 3})
+		_, _ = a.DB.Set("ev_vehicle", bson.M{"car_id": body.CarID}, bson.M{"status": 1})
 		response.BizErr(w, "创建订单失败")
 		return
 	}
-	id, _ := res.LastInsertId()
 	response.OK(w, "", id)
 }
 
@@ -245,53 +229,63 @@ func (a *API) OrdersEnd(w http.ResponseWriter, r *http.Request) {
 	}
 	var body chargeBody
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	var oid, pileID, carID, stationID int64
-	var bt time.Time
-	q := `SELECT order_id,pile_id,car_id,station_id,begin_time FROM ev_charging_order WHERE user_id=? AND order_type=1`
-	args := []any{uid}
+	filter := bson.M{"user_id": uid, "order_type": 1}
 	if body.CarID > 0 {
-		q += ` AND car_id=?`
-		args = append(args, body.CarID)
+		filter["car_id"] = body.CarID
 	}
 	if body.ChargingPileID > 0 {
-		q += ` AND pile_id=?`
-		args = append(args, body.ChargingPileID)
+		filter["pile_id"] = body.ChargingPileID
 	}
-	q += ` ORDER BY order_id DESC LIMIT 1`
-	err := a.DB.QueryRow(q, args...).Scan(&oid, &pileID, &carID, &stationID, &bt)
-	if err != nil {
+	docs, err := a.DB.Find("ev_charging_order", filter, bson.D{{Key: "order_id", Value: -1}}, 0, 1)
+	if err != nil || len(docs) == 0 {
 		response.BizErr(w, "没有进行中的订单")
 		return
 	}
+	order := docs[0]
+	oid := store.Int64(order, "order_id")
+	pileID := store.Int64(order, "pile_id")
+	carID := store.Int64(order, "car_id")
+	stationID := store.Int64(order, "station_id")
+	bt, _ := store.TimeVal(order, "begin_time")
 	mins := time.Since(bt).Minutes()
 	if mins < 0 {
 		mins = 0
 	}
 	qty := a.sessionQuantity(pileID, carID, mins)
-	var price float64
-	_ = a.DB.QueryRow(`SELECT electricity_price FROM ev_station WHERE station_id=?`, stationID).Scan(&price)
+	st, _ := a.one("ev_station", bson.M{"station_id": stationID})
+	price := store.Float(st, "electricity_price")
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	qty, _, _ = capChargeByBalance(qty, price, bal)
 	elec := round2(qty * price)
 	svc := round2(qty * 0.2)
 	total := round2(elec + svc)
 	now := timefmt.Now()
-	endRes, err := a.DB.Exec(`UPDATE ev_charging_order SET order_type=2, charged_quantity=?, charging_duration=?, electricity_cost=?, service_fee=?, total_amount=?, end_time=? WHERE order_id=? AND order_type=1`,
-		qty, round2(mins), elec, svc, total, now, oid)
-	if err != nil {
-		response.BizErr(w, "结束充电失败")
-		return
-	}
-	if n, _ := endRes.RowsAffected(); n == 0 {
+	n, err := a.DB.Set("ev_charging_order", bson.M{"order_id": oid, "order_type": 1}, bson.M{
+		"order_type": 2, "charged_quantity": qty, "charging_duration": round2(mins),
+		"electricity_cost": elec, "service_fee": svc, "total_amount": total, "end_time": now,
+	})
+	if err != nil || n == 0 {
 		response.BizErr(w, "没有进行中的订单")
 		return
 	}
-	_, _ = a.DB.Exec(`UPDATE ev_pile SET pile_state=3 WHERE pile_id=?`, pileID)
-	_, _ = a.DB.Exec(`UPDATE ev_vehicle SET status=1 WHERE car_id=?`, carID)
+	_, _ = a.DB.Set("ev_pile", bson.M{"pile_id": pileID}, bson.M{"pile_state": 3})
+	_, _ = a.DB.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{"status": 1})
 	if qty > 0 {
 		socAdd := int(qty / biz.BatteryKWh(0) * 100)
-		_, _ = a.DB.Exec(`UPDATE ev_battery SET soc=LEAST(100, soc+?) WHERE vehicle_id=?`, socAdd, carID)
-		_, _ = a.DB.Exec(`UPDATE ev_vehicle SET battery_soc=LEAST(100, battery_soc+?) WHERE car_id=?`, socAdd, carID)
+		bats, _ := a.DB.Find("ev_battery", bson.M{"vehicle_id": carID}, nil, 0, 0)
+		for _, bat := range bats {
+			soc := int(store.Int64(bat, "soc")) + socAdd
+			if soc > 100 {
+				soc = 100
+			}
+			_, _ = a.DB.Set("ev_battery", bson.M{"battery_id": store.Int64(bat, "battery_id")}, bson.M{"soc": soc})
+		}
+		car, _ := a.one("ev_vehicle", bson.M{"car_id": carID})
+		soc := int(store.Int64(car, "battery_soc")) + socAdd
+		if soc > 100 {
+			soc = 100
+		}
+		_, _ = a.DB.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{"battery_soc": soc})
 	}
 	biz.SyncVehicleOpsStatus(a.DB, carID)
 	_ = biz.LockVehicleForOrder(a.DB, uid, carID, "charging", oid)
@@ -309,30 +303,29 @@ func (a *API) OrdersPayment(w http.ResponseWriter, r *http.Request) {
 	}
 	var body payBody
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	var total float64
-	err := a.DB.QueryRow(`SELECT total_amount FROM ev_charging_order WHERE order_id=? AND user_id=? AND order_type=2`, body.ChargingOrdersID, uid).Scan(&total)
-	if err != nil {
+	order, found := a.one("ev_charging_order", bson.M{"order_id": body.ChargingOrdersID, "user_id": uid, "order_type": 2})
+	if !found {
 		response.BizErr(w, "订单不存在或状态错误")
 		return
 	}
+	total := store.Float(order, "total_amount")
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	if bal < total {
 		response.BizErr(w, "余额不足，请先充值")
 		return
 	}
 	now := timefmt.Now()
-	res, err := a.DB.Exec(`UPDATE ev_charging_order SET order_type=3, payment_method='BALANCE', payment_time=?, payment_amount=? WHERE order_id=? AND user_id=? AND order_type=2`,
-		now, total, body.ChargingOrdersID, uid)
-	if err != nil {
-		response.BizErr(w, "支付失败")
-		return
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := a.DB.Set("ev_charging_order", bson.M{"order_id": body.ChargingOrdersID, "user_id": uid, "order_type": 2}, bson.M{
+		"order_type": 3, "payment_method": "BALANCE", "payment_time": now, "payment_amount": total,
+	})
+	if err != nil || n == 0 {
 		response.BizErr(w, "订单不存在或状态错误")
 		return
 	}
 	if err := biz.WalletDeduct(a.DB, uid, total, "CHARGING", body.ChargingOrdersID, "充电订单支付"); err != nil {
-		_, _ = a.DB.Exec(`UPDATE ev_charging_order SET order_type=2, payment_method='', payment_time=NULL, payment_amount=0 WHERE order_id=? AND user_id=? AND order_type=3`, body.ChargingOrdersID, uid)
+		_, _ = a.DB.Set("ev_charging_order", bson.M{"order_id": body.ChargingOrdersID, "user_id": uid, "order_type": 3}, bson.M{
+			"order_type": 2, "payment_method": "", "payment_time": nil, "payment_amount": 0,
+		})
 		response.BizErr(w, "余额不足，请先充值")
 		return
 	}
@@ -365,43 +358,41 @@ func (a *API) RealTimeCharging(w http.ResponseWriter, r *http.Request) {
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	powerCut := false
 	carID := r.PathValue("carId")
-	var oid, pileID int64
-	var bt sql.NullTime
-	var qty, dur, est float64
-	err := a.DB.QueryRow(`SELECT order_id,pile_id,begin_time,charged_quantity,charging_duration,estimated_remaining_duration FROM ev_charging_order WHERE car_id=? AND user_id=? AND order_type=1 ORDER BY order_id DESC LIMIT 1`, carID, uid).
-		Scan(&oid, &pileID, &bt, &qty, &dur, &est)
-	if err != nil {
+	cid, _ := parseInt64(carID)
+	docs, err := a.DB.Find("ev_charging_order", bson.M{"car_id": cid, "user_id": uid, "order_type": 1}, bson.D{{Key: "order_id", Value: -1}}, 0, 1)
+	if err != nil || len(docs) == 0 {
 		response.OK(w, "", nil)
 		return
 	}
-	if bt.Valid {
-		mins := time.Since(bt.Time).Minutes()
+	order := docs[0]
+	oid := store.Int64(order, "order_id")
+	pileID := store.Int64(order, "pile_id")
+	qty := store.Float(order, "charged_quantity")
+	dur := store.Float(order, "charging_duration")
+	est := store.Float(order, "estimated_remaining_duration")
+	if bt, ok := store.TimeVal(order, "begin_time"); ok {
+		mins := time.Since(bt).Minutes()
 		if mins < 0 {
 			mins = 0
 		}
-		var carIDNum int64
-		_ = a.DB.QueryRow(`SELECT car_id FROM ev_charging_order WHERE order_id=?`, oid).Scan(&carIDNum)
-		qty = a.sessionQuantity(pileID, carIDNum, mins)
+		qty = a.sessionQuantity(pileID, cid, mins)
 		dur = round2(mins)
-		power, battery := a.chargeLimits(pileID, carIDNum)
-		var priceNow float64
-		_ = a.DB.QueryRow(`SELECT s.electricity_price FROM ev_charging_order o JOIN ev_station s ON o.station_id=s.station_id WHERE o.order_id=?`, oid).Scan(&priceNow)
-		qty, powerCut, _ = capChargeByBalance(qty, priceNow, bal)
+		power, battery := a.chargeLimits(pileID, cid)
+		st, _ := a.one("ev_station", bson.M{"station_id": store.Int64(order, "station_id")})
+		qty, powerCut, _ = capChargeByBalance(qty, store.Float(st, "electricity_price"), bal)
 		est = biz.RemainingChargeMinutes(qty, battery, power)
 		if powerCut {
 			est = 0
 		}
 	}
-	var price float64
-	_ = a.DB.QueryRow(`SELECT s.electricity_price FROM ev_charging_order o JOIN ev_station s ON o.station_id=s.station_id WHERE o.order_id=?`, oid).Scan(&price)
-	estCost := round2(qty * (price + 0.2))
+	st, _ := a.one("ev_station", bson.M{"station_id": store.Int64(order, "station_id")})
+	estCost := round2(qty * (store.Float(st, "electricity_price") + 0.2))
 	if estCost > bal {
 		powerCut = true
 	}
-	cid, _ := parseInt64(carID)
 	response.OK(w, "", map[string]any{
 		"homeChargingOrdersId": oid, "carId": cid, "homeChargingPileId": pileID,
-		"beginTime": timefmt.Format(bt.Time), "endTime": "",
+		"beginTime": fmtDocTime(order, "begin_time"), "endTime": "",
 		"chargedQuantity": qty, "chargingDuration": dur, "estimatedRemainingDuration": est,
 		"powerCut": powerCut, "balance": bal,
 	})
@@ -412,8 +403,7 @@ func (a *API) OrdersCheck(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var n int
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_charging_order WHERE user_id=? AND order_type=1`, uid).Scan(&n)
+	n := a.count("ev_charging_order", bson.M{"user_id": uid, "order_type": 1})
 	response.OK(w, "", n > 0)
 }
 

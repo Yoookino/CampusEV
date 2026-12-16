@@ -4,10 +4,11 @@ import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/response"
-	"campus-ev/internal/timefmt"
+	"campus-ev/internal/store"
 	"encoding/json"
 	"net/http"
-	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *API) WalletGet(w http.ResponseWriter, r *http.Request) {
@@ -26,24 +27,20 @@ func (a *API) WalletTransactions(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := a.DB.Query(`SELECT id,txn_no,txn_type,amount,balance_before,balance_after,channel,remark,create_time FROM ev_wallet_txn WHERE user_id=? ORDER BY id DESC`, uid)
+	docs, err := a.DB.Find("ev_wallet_txn", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id, tt int64
-		var no, ch, remark string
-		var amt, bb, ba float64
-		var ct time.Time
-		_ = rows.Scan(&id, &no, &tt, &amt, &bb, &ba, &ch, &remark, &ct)
+	for _, doc := range docs {
+		tt := int(store.Int64(doc, "txn_type"))
+		ch := store.Str(doc, "channel")
 		list = append(list, map[string]any{
-			"id": id, "txnNo": no, "txnType": tt, "txnTypeLabel": labels.WalletTxnType(int(tt)),
-			"amount": amt, "balanceBefore": bb, "balanceAfter": ba,
+			"id": store.Int64(doc, "id"), "txnNo": store.Str(doc, "txn_no"), "txnType": tt, "txnTypeLabel": labels.WalletTxnType(tt),
+			"amount": store.Float(doc, "amount"), "balanceBefore": store.Float(doc, "balance_before"), "balanceAfter": store.Float(doc, "balance_after"),
 			"channel": ch, "channelLabel": labels.WalletChannel(ch),
-			"remark": remark, "createTime": timefmt.Format(ct),
+			"remark": store.Str(doc, "remark"), "createTime": fmtDocTime(doc, "create_time"),
 		})
 	}
 	response.OK(w, "", list)
@@ -73,7 +70,11 @@ func (a *API) WalletRecharge(w http.ResponseWriter, r *http.Request) {
 	}
 	bal, txnNo, err := biz.WalletRecharge(a.DB, uid, body.Amount, ch)
 	if err != nil {
-		response.BizErr(w, "充值失败")
+		msg := "充值失败"
+		if err.Error() == "支付处理中，请勿重复提交" {
+			msg = err.Error()
+		}
+		response.BizErr(w, msg)
 		return
 	}
 	response.OK(w, "", map[string]any{"balance": bal, "txnNo": txnNo})

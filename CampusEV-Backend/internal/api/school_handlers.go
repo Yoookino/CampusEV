@@ -2,52 +2,43 @@ package api
 
 import (
 	"campus-ev/internal/response"
+	"campus-ev/internal/store"
 	"encoding/json"
 	"net/http"
 	"strconv"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *API) SchoolList(w http.ResponseWriter, r *http.Request) {
-	rows, err := a.DB.Query(`SELECT id,name,code FROM ev_school ORDER BY id`)
+	docs, err := a.DB.Find("ev_school", bson.M{}, bson.D{{Key: "id", Value: 1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id int64
-		var name, code string
-		_ = rows.Scan(&id, &name, &code)
-		list = append(list, map[string]any{"id": id, "name": name, "code": code})
+	for _, doc := range docs {
+		list = append(list, map[string]any{"id": store.Int64(doc, "id"), "name": store.Str(doc, "name"), "code": store.Str(doc, "code")})
 	}
 	response.OK(w, "", list)
 }
 
 func (a *API) CampusList(w http.ResponseWriter, r *http.Request) {
 	sid, _ := strconv.ParseInt(r.URL.Query().Get("schoolId"), 10, 64)
-	q := `SELECT id,school_id,name,address,longitude,latitude FROM ev_campus WHERE 1=1`
-	args := []any{}
+	filter := bson.M{}
 	if sid > 0 {
-		q += ` AND school_id=?`
-		args = append(args, sid)
+		filter["school_id"] = sid
 	}
-	q += ` ORDER BY id`
-	rows, err := a.DB.Query(q, args...)
+	docs, err := a.DB.Find("ev_campus", filter, bson.D{{Key: "id", Value: 1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	defer rows.Close()
 	list := []map[string]any{}
-	for rows.Next() {
-		var id, schoolID int64
-		var name, addr string
-		var lon, lat float64
-		_ = rows.Scan(&id, &schoolID, &name, &addr, &lon, &lat)
+	for _, doc := range docs {
 		list = append(list, map[string]any{
-			"id": id, "schoolId": schoolID, "name": name, "address": addr,
-			"longitude": lon, "latitude": lat,
+			"id": store.Int64(doc, "id"), "schoolId": store.Int64(doc, "school_id"), "name": store.Str(doc, "name"),
+			"address": store.Str(doc, "address"), "longitude": store.Float(doc, "longitude"), "latitude": store.Float(doc, "latitude"),
 		})
 	}
 	response.OK(w, "", list)
@@ -65,30 +56,24 @@ func (a *API) CampusSwitch(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "参数错误")
 		return
 	}
-	var schoolID, userSchool int64
-	var name string
-	err := a.DB.QueryRow(`SELECT school_id, name FROM ev_campus WHERE id=?`, body.CampusID).Scan(&schoolID, &name)
-	if err != nil {
+	campus, found := a.one("ev_campus", bson.M{"id": body.CampusID})
+	if !found {
 		response.BizErr(w, "校区不存在")
 		return
 	}
-	_ = a.DB.QueryRow(`SELECT school_id FROM sys_user WHERE user_id=?`, uid).Scan(&userSchool)
-	if schoolID != userSchool {
+	user, _ := a.one("sys_user", bson.M{"user_id": uid})
+	if store.Int64(campus, "school_id") != store.Int64(user, "school_id") {
 		response.BizErr(w, "只能切换本校校区")
 		return
 	}
-	var riding int
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_ride_order WHERE user_id=? AND status=1`, uid).Scan(&riding)
-	if riding > 0 {
+	if a.count("ev_ride_order", bson.M{"user_id": uid, "status": 1}) > 0 {
 		response.BizErr(w, "骑行中不能切换校区")
 		return
 	}
-	var charging int
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_charging_order WHERE user_id=? AND order_type=1`, uid).Scan(&charging)
-	if charging > 0 {
+	if a.count("ev_charging_order", bson.M{"user_id": uid, "order_type": 1}) > 0 {
 		response.BizErr(w, "充电中不能切换校区")
 		return
 	}
-	_, _ = a.DB.Exec(`UPDATE sys_user SET campus_id=? WHERE user_id=?`, body.CampusID, uid)
-	response.OK(w, "", map[string]any{"campusId": body.CampusID, "campusName": name})
+	_, _ = a.DB.Set("sys_user", bson.M{"user_id": uid}, bson.M{"campus_id": body.CampusID})
+	response.OK(w, "", map[string]any{"campusId": body.CampusID, "campusName": store.Str(campus, "name")})
 }

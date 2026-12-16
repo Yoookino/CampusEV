@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"campus-ev/internal/biz"
-	"campus-ev/internal/timefmt"
+	"campus-ev/internal/store"
 	"html/template"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 type SelectOption struct {
@@ -122,136 +124,84 @@ func deleteConfirmForm(action, idField, id string) string {
 }
 
 func (a *Admin) selectSchools() []SelectOption {
-	var opts []SelectOption
-	opts = append(opts, SelectOption{"", "—"})
-	rows, _ := a.DB.Query(`SELECT id, name FROM ev_school ORDER BY id`)
-	for rows.Next() {
-		var id int
-		var name string
-		_ = rows.Scan(&id, &name)
-		opts = append(opts, SelectOption{strconv.Itoa(id), name})
+	opts := []SelectOption{{"", "—"}}
+	for _, doc := range a.docs("ev_school", bson.M{}, bson.D{{Key: "id", Value: 1}}, 0) {
+		opts = append(opts, SelectOption{strconv.FormatInt(di(doc, "id"), 10), ds(doc, "name")})
 	}
-	_ = rows.Close()
 	return opts
 }
 
 func (a *Admin) selectCampuses() []SelectOption {
-	var opts []SelectOption
-	opts = append(opts, SelectOption{"", "—"})
-	rows, _ := a.DB.Query(`SELECT id, name FROM ev_campus ORDER BY id`)
-	for rows.Next() {
-		var id int
-		var name string
-		_ = rows.Scan(&id, &name)
-		opts = append(opts, SelectOption{strconv.Itoa(id), name})
+	opts := []SelectOption{{"", "—"}}
+	for _, doc := range a.docs("ev_campus", bson.M{}, bson.D{{Key: "id", Value: 1}}, 0) {
+		opts = append(opts, SelectOption{strconv.FormatInt(di(doc, "id"), 10), ds(doc, "name")})
 	}
-	_ = rows.Close()
 	return opts
 }
 
 func (a *Admin) selectUsers() []SelectOption {
-	var opts []SelectOption
-	opts = append(opts, SelectOption{"", "—"})
-	rows, _ := a.DB.Query(`SELECT user_id, phonenumber, nick_name FROM sys_user ORDER BY user_id DESC LIMIT 500`)
-	for rows.Next() {
-		var id int
-		var phone, nick string
-		_ = rows.Scan(&id, &phone, &nick)
+	opts := []SelectOption{{"", "—"}}
+	for _, doc := range a.docs("sys_user", bson.M{}, bson.D{{Key: "user_id", Value: -1}}, 500) {
+		phone := ds(doc, "phonenumber")
+		nick := ds(doc, "nick_name")
 		label := phone
 		if nick != "" {
 			label = phone + " / " + nick
 		}
-		opts = append(opts, SelectOption{strconv.Itoa(id), label})
+		opts = append(opts, SelectOption{strconv.FormatInt(di(doc, "user_id"), 10), label})
 	}
-	_ = rows.Close()
 	return opts
 }
 
 func (a *Admin) selectVehicles() []SelectOption {
-	var opts []SelectOption
-	opts = append(opts, SelectOption{"", "—"})
-	rows, _ := a.DB.Query(`SELECT car_id, license_tag, car_name FROM ev_vehicle ORDER BY car_id DESC LIMIT 500`)
-	for rows.Next() {
-		var id int
-		var lic, name string
-		_ = rows.Scan(&id, &lic, &name)
-		opts = append(opts, SelectOption{strconv.Itoa(id), fmt.Sprintf("%s %s", lic, name)})
+	opts := []SelectOption{{"", "—"}}
+	for _, doc := range a.docs("ev_vehicle", bson.M{}, bson.D{{Key: "car_id", Value: -1}}, 500) {
+		opts = append(opts, SelectOption{strconv.FormatInt(di(doc, "car_id"), 10), fmt.Sprintf("%s %s", ds(doc, "license_tag"), ds(doc, "car_name"))})
 	}
-	_ = rows.Close()
 	return opts
 }
 
 func (a *Admin) selectStations() []SelectOption {
-	var opts []SelectOption
-	opts = append(opts, SelectOption{"", "—"})
-	rows, _ := a.DB.Query(`SELECT station_id, station_name FROM ev_station ORDER BY station_id`)
-	for rows.Next() {
-		var id int
-		var name string
-		_ = rows.Scan(&id, &name)
-		opts = append(opts, SelectOption{strconv.Itoa(id), name})
+	opts := []SelectOption{{"", "—"}}
+	for _, doc := range a.docs("ev_station", bson.M{}, bson.D{{Key: "station_id", Value: 1}}, 0) {
+		opts = append(opts, SelectOption{strconv.FormatInt(di(doc, "station_id"), 10), ds(doc, "station_name")})
 	}
-	_ = rows.Close()
 	return opts
 }
 
 func (a *Admin) selectPiles() []SelectOption {
-	var opts []SelectOption
-	opts = append(opts, SelectOption{"", "—"})
-	rows, _ := a.DB.Query(`SELECT p.pile_id, p.pile_no, s.station_name FROM ev_pile p JOIN ev_station s ON p.station_id=s.station_id ORDER BY p.pile_id DESC LIMIT 500`)
-	for rows.Next() {
-		var id int
-		var no, sn string
-		_ = rows.Scan(&id, &no, &sn)
-		opts = append(opts, SelectOption{strconv.Itoa(id), sn + " / " + no})
+	opts := []SelectOption{{"", "—"}}
+	for _, doc := range a.docs("ev_pile", bson.M{}, bson.D{{Key: "pile_id", Value: -1}}, 500) {
+		sn := a.nameOf("ev_station", "station_id", di(doc, "station_id"), "station_name")
+		opts = append(opts, SelectOption{strconv.FormatInt(di(doc, "pile_id"), 10), sn + " / " + ds(doc, "pile_no")})
 	}
-	_ = rows.Close()
 	return opts
 }
 
 func (a *Admin) selectBatteries() []SelectOption {
-	var opts []SelectOption
-	opts = append(opts, SelectOption{"", "—"})
-	rows, _ := a.DB.Query(`SELECT battery_id, battery_no FROM ev_battery ORDER BY battery_id DESC LIMIT 500`)
-	for rows.Next() {
-		var id int
-		var no string
-		_ = rows.Scan(&id, &no)
-		opts = append(opts, SelectOption{strconv.Itoa(id), no})
+	opts := []SelectOption{{"", "—"}}
+	for _, doc := range a.docs("ev_battery", bson.M{}, bson.D{{Key: "battery_id", Value: -1}}, 500) {
+		opts = append(opts, SelectOption{strconv.FormatInt(di(doc, "battery_id"), 10), ds(doc, "battery_no")})
 	}
-	_ = rows.Close()
 	return opts
 }
 
 func (a *Admin) selectMaintStations() []SelectOption {
-	var opts []SelectOption
-	opts = append(opts, SelectOption{"", "—"})
-	rows, _ := a.DB.Query(`SELECT id, service_station_name FROM ev_maintenance_station ORDER BY id`)
-	for rows.Next() {
-		var id int
-		var name string
-		_ = rows.Scan(&id, &name)
-		opts = append(opts, SelectOption{strconv.Itoa(id), name})
+	opts := []SelectOption{{"", "—"}}
+	for _, doc := range a.docs("ev_maintenance_station", bson.M{}, bson.D{{Key: "id", Value: 1}}, 0) {
+		opts = append(opts, SelectOption{strconv.FormatInt(di(doc, "id"), 10), ds(doc, "service_station_name")})
 	}
-	_ = rows.Close()
 	return opts
 }
 
 func (a *Admin) selectRFIDPasses(activeOnly bool) []SelectOption {
-	var opts []SelectOption
-	opts = append(opts, SelectOption{"", "—"})
-	q := `SELECT id, pass_no, status FROM ev_rfid_pass ORDER BY id DESC LIMIT 200`
-	rows, _ := a.DB.Query(q)
-	for rows.Next() {
-		var id, st int
-		var no string
-		_ = rows.Scan(&id, &no, &st)
-		if activeOnly && st != 1 {
+	opts := []SelectOption{{"", "—"}}
+	for _, doc := range a.docs("ev_rfid_pass", bson.M{}, bson.D{{Key: "id", Value: -1}}, 200) {
+		if activeOnly && di(doc, "status") != 1 {
 			continue
 		}
-		opts = append(opts, SelectOption{strconv.Itoa(id), no})
+		opts = append(opts, SelectOption{strconv.FormatInt(di(doc, "id"), 10), ds(doc, "pass_no")})
 	}
-	_ = rows.Close()
 	return opts
 }
 
@@ -298,16 +248,10 @@ func conditionLabelOpts() []SelectOption {
 }
 
 func (a *Admin) selectCreditRules() []SelectOption {
-	var opts []SelectOption
-	opts = append(opts, SelectOption{"", "—"})
-	rows, _ := a.DB.Query(`SELECT id, name, points FROM ev_credit_rule WHERE enabled=1 ORDER BY id`)
-	for rows.Next() {
-		var id, pts int
-		var name string
-		_ = rows.Scan(&id, &name, &pts)
-		opts = append(opts, SelectOption{strconv.Itoa(id), fmt.Sprintf("%s (-%d)", name, pts)})
+	opts := []SelectOption{{"", "—"}}
+	for _, doc := range a.docs("ev_credit_rule", bson.M{"enabled": 1}, bson.D{{Key: "id", Value: 1}}, 0) {
+		opts = append(opts, SelectOption{strconv.FormatInt(di(doc, "id"), 10), fmt.Sprintf("%s (-%d)", ds(doc, "name"), di(doc, "points"))})
 	}
-	_ = rows.Close()
 	return opts
 }
 
@@ -449,12 +393,10 @@ func academicYearNow() string {
 	return biz.CurrentAcademicYear(time.Now())
 }
 
-func ensureCreditWallet(tx *sql.Tx, uid int64) error {
-	now := timefmt.Now()
-	if _, err := tx.Exec(`INSERT INTO ev_wallet (user_id,balance,updated_at) VALUES (?,0,?) ON DUPLICATE KEY UPDATE user_id=user_id`, uid, now); err != nil {
+func ensureCreditWallet(db *store.DB, uid int64) error {
+	if err := biz.EnsureWallet(db, uid); err != nil {
 		return err
 	}
-	ay := academicYearNow()
-	_, err := tx.Exec(`INSERT INTO ev_credit_account (user_id,score,academic_year,updated_at) VALUES (?,100,?,?) ON DUPLICATE KEY UPDATE user_id=user_id`, uid, ay, now)
+	_, err := biz.EnsureCreditAccount(db, uid)
 	return err
 }

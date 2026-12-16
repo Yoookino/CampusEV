@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="${HOME}/tools/go/bin:${PATH}"
-export GOPROXY="https://goproxy.cn,direct"
+export PATH="/usr/lib/go-1.22/bin:${HOME}/tools/go/bin:${PATH}"
+export GOTOOLCHAIN=local
+export GOPROXY="${GOPROXY:-https://proxy.golang.org,direct}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 set -a
 # shellcheck disable=SC1091
 source "$ROOT/.env"
 set +a
+export AMAP_JS_KEY="${AMAP_JS_KEY:-local-demo-amap-js-key}"
+export AMAP_SECURITY_JS_CODE="${AMAP_SECURITY_JS_CODE:-local-demo-amap-security}"
 BASE="http://127.0.0.1:8088"
 COOKIE="$(mktemp)"
 LOG="/tmp/campus-ev-smoke.log"
@@ -21,30 +24,26 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "== 数据库安全脚本（root） =="
-if mysql --defaults-file="${HOME}/.my.cnf" -e "SELECT 1" >/dev/null 2>&1; then
-  mysql --defaults-file="${HOME}/.my.cnf" < "$ROOT/scripts/db_security.sql"
-else
-  echo "WARN: 未找到 ~/.my.cnf，跳过 db_security.sql（请手动用 root 执行）"
-fi
+mq() {
+  mongosh --quiet campus_ev --eval "$1"
+}
 
-echo "== 重置数据库 campus_ev（root） =="
-if mysql --defaults-file="${HOME}/.my.cnf" -e "SELECT 1" >/dev/null 2>&1; then
-  mysql --defaults-file="${HOME}/.my.cnf" -e "DROP DATABASE IF EXISTS campus_ev; CREATE DATABASE campus_ev CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-  mysql --defaults-file="${HOME}/.my.cnf" < "$ROOT/scripts/db_security.sql"
-else
-  MYSQL_OPTS=(-h127.0.0.1 -P3306 -uev_migrator -pEvMigrate@2026)
-  mysql "${MYSQL_OPTS[@]}" -e "DROP DATABASE IF EXISTS campus_ev; CREATE DATABASE campus_ev CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-fi
+echo "== MongoDB / Redis 课程账号 =="
+bash "$ROOT/scripts/mongo_users.sh"
+bash "$ROOT/scripts/redis_acl.sh"
+
+echo "== 重置数据库 campus_ev =="
+mongosh --quiet --eval 'db.getSiblingDB("campus_ev").dropDatabase()'
+redis-cli -n "${EV_REDIS_DB:-0}" FLUSHDB
 
 echo "== 启动服务 =="
 go build -o /tmp/campus-ev-server ./cmd/server
 : >"$LOG"
 nohup /tmp/campus-ev-server >>"$LOG" 2>&1 &
 SERVER_PID=$!
-for i in {1..40}; do
+for i in {1..80}; do
   if curl -sf "$BASE/healthz" >/dev/null; then break; fi
-  sleep 0.3
+  sleep 0.5
 done
 curl -sf "$BASE/healthz" | grep -q '"code":200'
 
@@ -149,7 +148,7 @@ echo "== F3 故障申报（月租前） =="
 curl -sf -X POST "${AUTH[@]}" "$BASE/dev-api/fault/report" -H 'Content-Type: application/json' \
   -d "{\"carId\":$RENT_CAR,\"faultType\":2,\"description\":\"车灯不亮\"}" | grep -q '申报成功'
 curl -sf "${AUTH[@]}" "$BASE/dev-api/fault/reports" | grep -q 'faultTypeLabel'
-FAULT_ID=$(mysql -h127.0.0.1 -P3306 -uev_app -pEvApp@2026 campus_ev -N -e "SELECT id FROM ev_fault_report WHERE car_id=${RENT_CAR} ORDER BY id DESC LIMIT 1")
+FAULT_ID=$(mq "const d=db.ev_fault_report.find({car_id:Number('${RENT_CAR}')}).sort({id:-1}).limit(1).toArray(); print(d.length?String(d[0].id):'')")
 [[ -n "$FAULT_ID" ]] || { echo "FAIL 未找到故障单"; exit 1; }
 curl -sf -c "$COOKIE" -b "$COOKIE" -X POST "$BASE/admin/login" \
   -d 'username=admin&password=password' -o /dev/null -w '%{http_code}' | grep -qE '302|303'
@@ -177,10 +176,7 @@ curl -sf "$BASE/dev-api/bs-smart-charger/station/alllist" | grep -q 'chargingSta
 curl -sf "$BASE/dev-api/bs-smart-charger/pile/alllist" | grep -q 'chargingPileId'
 
 echo "== 充电订单（钱包扣款） =="
-mysql -h127.0.0.1 -P3306 -uev_app -pEvApp@2026 campus_ev -e \
-  "UPDATE ev_charging_order SET order_type=4,cancel_reason='smoke' WHERE user_id=1 AND order_type IN (1,2);
-   UPDATE ev_ride_order SET status=4,cancel_reason='smoke' WHERE user_id=1 AND status IN (1,2);
-   UPDATE ev_order_lock SET status=0,release_reason='smoke' WHERE user_id=1 AND status=1;" 2>/dev/null || true
+mq "db.ev_charging_order.updateMany({user_id:1, order_type:{\$in:[1,2]}}, {\$set:{order_type:4, cancel_reason:'smoke'}}); db.ev_ride_order.updateMany({user_id:1, status:{\$in:[1,2]}}, {\$set:{status:4, cancel_reason:'smoke'}}); db.ev_order_lock.updateMany({user_id:1, status:1}, {\$set:{status:0, release_reason:'smoke'}})" >/dev/null || true
 for _ in 1 2 3; do
   curl -s -X PUT "${AUTH[@]}" "$BASE/dev-api/bs-smart-charger/orders" \
     -H 'Content-Type: application/json' -d '{}' | grep -q '"code":200' || break
@@ -261,15 +257,13 @@ curl -sf -X POST "${AUTH[@]}" "$BASE/dev-api/ride/brake-rating" -H 'Content-Type
 curl -sf "${AUTH[@]}" "$BASE/dev-api/ride/orders" | grep -q 'feeModeLabel'
 
 echo "== F1 待支付锁定 =="
-mysql -h127.0.0.1 -P3306 -uev_app -pEvApp@2026 campus_ev -e \
-  "UPDATE ev_user_pass SET remaining_count=0,status=2 WHERE user_id=1 AND kind=1;" 2>/dev/null || true
+mq "db.ev_user_pass.updateMany({user_id:1, kind:1}, {\$set:{remaining_count:0, status:2}})" >/dev/null || true
 LOCK_CAR=$(curl -s "${AUTH[@]}" "$BASE/dev-api/ride/nearby" | python3 -c "import sys,json,os; rid=int(os.environ['RENT_CAR']); sid=int('$STATION_ID'); cars=json.load(sys.stdin)['data']; print(next(x['carId'] for x in cars if x['carId']!=rid and x.get('currentStationId')==sid))")
 export LOCK_CAR
 R2=$(curl -s -X POST "${AUTH[@]}" "$BASE/dev-api/ride/start" -H 'Content-Type: application/json' \
   -d "{\"carId\":$LOCK_CAR,\"stationId\":$STATION_ID}")
 RID2=$(echo "$R2" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['rideId'])")
-mysql -h127.0.0.1 -P3306 -uev_app -pEvApp@2026 campus_ev -e "UPDATE ev_wallet SET balance=0.01 WHERE user_id=1"
-mysql -h127.0.0.1 -P3306 -uev_app -pEvApp@2026 campus_ev -e "UPDATE ev_ride_order SET start_time=DATE_SUB(NOW(), INTERVAL 30 MINUTE) WHERE ride_id=$RID2"
+mq "db.ev_wallet.updateOne({user_id:1}, {\$set:{balance:0.01}}); db.ev_ride_order.updateOne({ride_id:Number('${RID2}')}, {\$set:{start_time:new Date(Date.now()-30*60*1000)}})" >/dev/null
 END2=$(curl -s -X POST "${AUTH[@]}" "$BASE/dev-api/ride/end" -H 'Content-Type: application/json' \
   -d "{\"rideId\":$RID2,\"stationId\":$STATION_ID}")
 echo "$END2" | grep -q '"paid":false'
@@ -282,16 +276,20 @@ echo "$BLOCK" | grep -q '待支付订单'
 curl -sf -X POST "${AUTH[@]}" "$BASE/dev-api/ride/orders/$RID2/cancel" | grep -q '订单已取消'
 curl -sf "${AUTH[@]}" "$BASE/dev-api/ride/nearby" | python3 -c "import sys,json,os; ids=[x['carId'] for x in json.load(sys.stdin)['data']]; assert int(os.environ['LOCK_CAR']) in ids"
 
-mysql -h127.0.0.1 -P3306 -uev_app -pEvApp@2026 campus_ev -e "UPDATE ev_wallet SET balance=50 WHERE user_id=1" 2>/dev/null || true
+mq "db.ev_wallet.updateOne({user_id:1}, {\$set:{balance:50}})" >/dev/null || true
 R3=$(curl -s -X POST "${AUTH[@]}" "$BASE/dev-api/ride/start" -H 'Content-Type: application/json' \
   -d "{\"carId\":$LOCK_CAR,\"stationId\":$STATION_ID}")
 RID3=$(echo "$R3" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['rideId'])")
-mysql -h127.0.0.1 -P3306 -uev_app -pEvApp@2026 campus_ev -e "UPDATE ev_ride_order SET start_time=DATE_SUB(NOW(), INTERVAL 30 MINUTE) WHERE ride_id=$RID3"
-curl -sf -X POST "${AUTH[@]}" "$BASE/dev-api/ride/end" -H 'Content-Type: application/json' \
-  -d "{\"rideId\":$RID3,\"stationId\":$STATION_ID}" >/dev/null
-mysql -h127.0.0.1 -P3306 -uev_app -pEvApp@2026 campus_ev -e "UPDATE ev_order_lock SET expire_at=DATE_SUB(NOW(), INTERVAL 1 MINUTE) WHERE order_id=$RID3 AND status=1"
-curl -sf "${AUTH[@]}" "$BASE/dev-api/ride/orders" | grep -q '已取消'
-mysql -h127.0.0.1 -P3306 -uev_app -pEvApp@2026 campus_ev -e "UPDATE ev_wallet SET balance=200 WHERE user_id=1"
+mq "db.ev_wallet.updateOne({user_id:1}, {\$set:{balance:0.01}}); db.ev_ride_order.updateOne({ride_id:Number('${RID3}')}, {\$set:{start_time:new Date(Date.now()-30*60*1000)}})" >/dev/null
+END3=$(curl -s -X POST "${AUTH[@]}" "$BASE/dev-api/ride/end" -H 'Content-Type: application/json' \
+  -d "{\"rideId\":$RID3,\"stationId\":$STATION_ID}")
+echo "$END3" | grep -q '"paid":false'
+LOCK_N=$(mq "const r=db.ev_order_lock.updateMany({order_id:Number('${RID3}'), status:1}, {\$set:{expire_at:new Date(Date.now()-60*1000)}}); print(String(r.matchedCount))")
+[[ "$LOCK_N" == "1" ]] || { echo "FAIL 待支付锁未写入"; exit 1; }
+curl -sf "${AUTH[@]}" "$BASE/dev-api/ride/orders" >/dev/null
+TIMEOUT_REASON=$(mq "const d=db.ev_ride_order.findOne({ride_id:Number('${RID3}')}); print(d?String(d.cancel_reason||''):'')")
+[[ "$TIMEOUT_REASON" == "timeout" ]] || { echo "FAIL 超时未取消订单"; exit 1; }
+mq "db.ev_wallet.updateOne({user_id:1}, {\$set:{balance:200}})" >/dev/null
 
 echo "== 信用分过低拦截 =="
 BAN_LOGIN=$(curl -s -X POST "$BASE/dev-api/login" -H 'Content-Type: application/json' \
@@ -349,7 +347,6 @@ echo "== 管理后台 =="
 curl -sf -c "$COOKIE" -b "$COOKIE" -X POST "$BASE/admin/login" \
   -d 'username=admin&password=password' -o /dev/null -w '%{http_code}' | grep -qE '302|303'
 
-MYSQL_APP=(mysql -h127.0.0.1 -P3306 -uev_app -pEvApp@2026 campus_ev)
 admin_get() {
   code=$(curl -s -o /dev/null -w '%{http_code}' -b "$COOKIE" "$BASE$1")
   [[ "$code" == "200" ]] || { echo "FAIL GET $1 HTTP $code"; exit 1; }
@@ -380,46 +377,46 @@ echo "== 管理后台 CRUD =="
 # 车辆
 VLIC="ADM${TS}"
 admin_post "/admin/vehicles/save" "car_name=冒烟品牌&car_models=M1&license_tag=${VLIC}&plate_city=福州&plate_nature=1&campus_id=1&monthly_rent_price=600&status=1&image_paths=%5B%5D"
-VID=$("${MYSQL_APP[@]}" -N -e "SELECT car_id FROM ev_vehicle WHERE license_tag='${VLIC}' LIMIT 1")
+VID=$(mq "const d=db.ev_vehicle.findOne({license_tag:'${VLIC}'}); print(d?String(d.car_id):'')")
 [[ -n "$VID" ]] || { echo "FAIL 车辆新增"; exit 1; }
 admin_get "/admin/vehicles/edit?id=${VID}"
 admin_post "/admin/vehicles/save" "id=${VID}&car_name=冒烟品牌2&car_models=M2&license_tag=${VLIC}&plate_city=福州&plate_nature=1&campus_id=1&monthly_rent_price=650&status=1&image_paths=%5B%5D"
-NAME=$("${MYSQL_APP[@]}" -N -e "SELECT car_name FROM ev_vehicle WHERE car_id=${VID}")
+NAME=$(mq "const d=db.ev_vehicle.findOne({car_id:Number('${VID}')}); print(d?String(d.car_name):'')")
 [[ "$NAME" == "冒烟品牌2" ]] || { echo "FAIL 车辆编辑"; exit 1; }
 admin_post "/admin/vehicles/delete" "id=${VID}"
-VCNT=$("${MYSQL_APP[@]}" -N -e "SELECT COUNT(*) FROM ev_vehicle WHERE car_id=${VID}")
+VCNT=$(mq "print(String(db.ev_vehicle.countDocuments({car_id:Number('${VID}')})))")
 [[ "$VCNT" == "0" ]] || { echo "FAIL 车辆删除"; exit 1; }
 
 # 充电站
 SN="站${TS}"
 admin_post "/admin/stations/save" "station_name=${SN}&address=测试路&campus_id=1&longitude=119.45&latitude=26.01&electricity_price=1.25&status=0"
-SID=$("${MYSQL_APP[@]}" -N -e "SELECT station_id FROM ev_station WHERE station_name='${SN}' LIMIT 1")
+SID=$(mq "const d=db.ev_station.findOne({station_name:'${SN}'}); print(d?String(d.station_id):'')")
 admin_post "/admin/stations/save" "id=${SID}&station_name=${SN}&address=测试路2&campus_id=1&longitude=119.46&latitude=26.02&electricity_price=1.30&status=0"
-SADDR=$("${MYSQL_APP[@]}" -N -e "SELECT address FROM ev_station WHERE station_id=${SID}")
+SADDR=$(mq "const d=db.ev_station.findOne({station_id:Number('${SID}')}); print(d?String(d.address):'')")
 [[ "$SADDR" == "测试路2" ]] || { echo "FAIL 充电站编辑"; exit 1; }
 admin_post "/admin/stations/delete" "id=${SID}"
 
 # 充电桩
 admin_post "/admin/stations/save" "station_name=${SN}2&address=桩站&campus_id=1&longitude=119.45&latitude=26.01&electricity_price=1.2&status=0"
-SID2=$("${MYSQL_APP[@]}" -N -e "SELECT station_id FROM ev_station WHERE station_name='${SN}2' LIMIT 1")
+SID2=$(mq "const d=db.ev_station.findOne({station_name:'${SN}2'}); print(d?String(d.station_id):'')")
 admin_post "/admin/piles/save" "station_id=${SID2}&pile_name=桩A&pile_no=P${TS}&pile_type=2&pile_state=3&voltage=1&rate=2&capacity=0.24"
-PID=$("${MYSQL_APP[@]}" -N -e "SELECT pile_id FROM ev_pile WHERE pile_no='P${TS}' LIMIT 1")
+PID=$(mq "const d=db.ev_pile.findOne({pile_no:'P${TS}'}); print(d?String(d.pile_id):'')")
 admin_post "/admin/piles/save" "id=${PID}&station_id=${SID2}&pile_name=桩B&pile_no=P${TS}&pile_type=2&pile_state=3&voltage=1&rate=1&capacity=0.48"
-PNAME=$("${MYSQL_APP[@]}" -N -e "SELECT pile_name FROM ev_pile WHERE pile_id=${PID}")
+PNAME=$(mq "const d=db.ev_pile.findOne({pile_id:Number('${PID}')}); print(d?String(d.pile_name):'')")
 [[ "$PNAME" == "桩B" ]] || { echo "FAIL 充电桩编辑"; exit 1; }
 admin_post "/admin/piles/delete" "id=${PID}"
 admin_post "/admin/stations/delete" "id=${SID2}"
 
 # 充电订单
 admin_post "/admin/charging-orders/save" "user_id=1&car_id=${CAR_ID}&station_id=${STATION_ID}&pile_id=${PILE_ID}&order_type=3&total_amount=9.9&payment_amount=9.9"
-COID=$("${MYSQL_APP[@]}" -N -e "SELECT order_id FROM ev_charging_order ORDER BY order_id DESC LIMIT 1")
+COID=$(mq "const d=db.ev_charging_order.find({}).sort({order_id:-1}).limit(1).toArray(); print(d.length?String(d[0].order_id):'')")
 admin_get "/admin/charging-orders/detail?id=${COID}"
 admin_post "/admin/charging-orders/save" "id=${COID}&user_id=1&car_id=${CAR_ID}&station_id=${STATION_ID}&pile_id=${PILE_ID}&order_type=3&total_amount=10.1&payment_amount=10.1"
 admin_post "/admin/charging-orders/delete" "id=${COID}"
 
 # 骑行订单
 admin_post "/admin/ride-orders/save" "user_id=1&car_id=${CAR_ID}&campus_id=1&status=3&amount=3.5&fee_mode=BALANCE&payment_method=BALANCE"
-ROID=$("${MYSQL_APP[@]}" -N -e "SELECT ride_id FROM ev_ride_order ORDER BY ride_id DESC LIMIT 1")
+ROID=$(mq "const d=db.ev_ride_order.find({}).sort({ride_id:-1}).limit(1).toArray(); print(d.length?String(d[0].ride_id):'')")
 admin_get "/admin/ride-orders/detail?id=${ROID}"
 admin_post "/admin/ride-orders/save" "id=${ROID}&user_id=1&car_id=${CAR_ID}&campus_id=1&status=3&amount=4.0&fee_mode=BALANCE&payment_method=BALANCE"
 admin_post "/admin/ride-orders/delete" "id=${ROID}"
@@ -427,7 +424,7 @@ admin_post "/admin/ride-orders/delete" "id=${ROID}"
 # 用户
 UPHONE="159$(printf '%08d' $((TS % 100000000)))"
 admin_post "/admin/users/save" "phone=${UPHONE}&password=abc123&nick_name=冒烟用户&campus_id=1&status=0"
-SMOKE_UID=$("${MYSQL_APP[@]}" -N -e "SELECT user_id FROM sys_user WHERE phonenumber='${UPHONE}' LIMIT 1")
+SMOKE_UID=$(mq "const d=db.sys_user.findOne({phonenumber:'${UPHONE}'}); print(d?String(d.user_id):'')")
 ULOGIN=$(curl -s -X POST "$BASE/dev-api/login" -H 'Content-Type: application/json' -d "{\"username\":\"${UPHONE}\",\"password\":\"abc123\"}")
 echo "$ULOGIN" | grep -q '"token"'
 admin_post "/admin/users/save" "id=${SMOKE_UID}&phone=${UPHONE}&nick_name=冒烟用户2&campus_id=1&status=0"
@@ -438,12 +435,12 @@ admin_post "/admin/users/delete" "id=${SMOKE_UID}"
 
 # 维保
 admin_post "/admin/maintenance-stations/save" "service_station_name=维保${TS}&city=福州&address=A&phone=10086"
-MSID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_maintenance_station WHERE service_station_name='维保${TS}' LIMIT 1")
+MSID=$(mq "const d=db.ev_maintenance_station.findOne({service_station_name:'维保${TS}'}); print(d?String(d.id):'')")
 admin_post "/admin/maintenance-stations/save" "id=${MSID}&service_station_name=维保${TS}&city=福州&address=B&phone=10010"
 admin_post "/admin/maintenance-plans/save" "station_id=${MSID}&plan_name=方案1&maintenance_type=0&price=99&duration=1"
-MPID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_maintenance_plan WHERE station_id=${MSID} ORDER BY id DESC LIMIT 1")
+MPID=$(mq "const d=db.ev_maintenance_plan.find({station_id:Number('${MSID}')}).sort({id:-1}).limit(1).toArray(); print(d.length?String(d[0].id):'')")
 admin_post "/admin/maintenance/save" "user_id=1&car_id=${CAR_ID}&station_id=${MSID}&station_name=维保${TS}&customer_name=客&customer_phone=13800000000&status=0&total_price=99"
-MAID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_maintenance_appointment ORDER BY id DESC LIMIT 1")
+MAID=$(mq "const d=db.ev_maintenance_appointment.find({}).sort({id:-1}).limit(1).toArray(); print(d.length?String(d[0].id):'')")
 admin_post "/admin/maintenance/status" "id=${MAID}&status=1"
 admin_post "/admin/maintenance/delete" "id=${MAID}"
 admin_post "/admin/maintenance-plans/delete" "id=${MPID}"
@@ -451,85 +448,85 @@ admin_post "/admin/maintenance-stations/delete" "id=${MSID}"
 
 # 电池 / 换电 / 胎压
 admin_post "/admin/batteries/save" "battery_no=B${TS}&capacity=1.5&soc=80&status=1"
-BID=$("${MYSQL_APP[@]}" -N -e "SELECT battery_id FROM ev_battery WHERE battery_no='B${TS}' LIMIT 1")
+BID=$(mq "const d=db.ev_battery.findOne({battery_no:'B${TS}'}); print(d?String(d.battery_id):'')")
 admin_post "/admin/batteries/save" "id=${BID}&battery_no=B${TS}&capacity=1.6&soc=85&status=1"
 admin_post "/admin/battery-swaps/save" "user_id=1&vehicle_id=${CAR_ID}&old_battery_id=${BID}&new_battery_id=${BID}&station_id=${STATION_ID}&swap_time=2026-12-16T10:00"
-SWID=$("${MYSQL_APP[@]}" -N -e "SELECT swap_id FROM ev_battery_swap ORDER BY swap_id DESC LIMIT 1")
+SWID=$(mq "const d=db.ev_battery_swap.find({}).sort({swap_id:-1}).limit(1).toArray(); print(d.length?String(d[0].swap_id):'')")
 admin_post "/admin/battery-swaps/delete" "id=${SWID}"
 admin_post "/admin/batteries/delete" "id=${BID}"
 admin_post "/admin/tire-pressure/save" "car_id=${CAR_ID}&tire_position=左前&pressure=2.4&temperature=25&warning_level=0"
-TPID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_tire_pressure ORDER BY id DESC LIMIT 1")
+TPID=$(mq "const d=db.ev_tire_pressure.find({}).sort({id:-1}).limit(1).toArray(); print(d.length?String(d[0].id):'')")
 admin_post "/admin/tire-pressure/delete" "id=${TPID}"
 
 # 故障申报
 admin_post "/admin/fault-reports/save" "car_id=${CAR_ID}&user_id=1&fault_type=2&description=后台冒烟&status=0&images=%5B%5D"
-FRID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_fault_report ORDER BY id DESC LIMIT 1")
+FRID=$(mq "const d=db.ev_fault_report.find({}).sort({id:-1}).limit(1).toArray(); print(d.length?String(d[0].id):'')")
 admin_post "/admin/fault-reports/save" "id=${FRID}&car_id=${CAR_ID}&user_id=1&fault_type=2&description=后台冒烟2&status=1&images=%5B%5D"
 admin_post "/admin/fault-reports/delete" "id=${FRID}"
 
 # 卡券
 admin_post "/admin/pass-products/save" "name=冒烟卡${TS}&count=5&valid_days=30&price=19.9&active=1&sort=99"
-PASS_PID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_pass_product WHERE name='冒烟卡${TS}' LIMIT 1")
+PASS_PID=$(mq "const d=db.ev_pass_product.findOne({name:'冒烟卡${TS}'}); print(d?String(d.id):'')")
 admin_post "/admin/pass-products/save" "id=${PASS_PID}&name=冒烟卡${TS}&count=6&valid_days=30&price=20.9&active=1&sort=99"
 admin_post "/admin/pass-products/delete" "id=${PASS_PID}"
 
 # 信用规则 / 视频
 admin_post "/admin/credit/rules/save" "code=smk${TS}&name=冒烟规则&category=2&points=5&description=d&enabled=1"
-CRID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_credit_rule WHERE code='smk${TS}' LIMIT 1")
+CRID=$(mq "const d=db.ev_credit_rule.findOne({code:'smk${TS}'}); print(d?String(d.id):'')")
 admin_post "/admin/credit/rules/save" "id=${CRID}&code=smk${TS}&name=冒烟规则2&category=2&points=6&description=d&enabled=1"
 admin_post "/admin/credit/rules/delete" "id=${CRID}"
 admin_post "/admin/credit/videos/save" "title=视频${TS}&duration_sec=60&points=1&enabled=1&sort=1"
-CVID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_learning_video WHERE title='视频${TS}' LIMIT 1")
+CVID=$(mq "const d=db.ev_learning_video.findOne({title:'视频${TS}'}); print(d?String(d.id):'')")
 admin_post "/admin/credit/videos/save" "id=${CVID}&title=视频${TS}&duration_sec=90&points=2&enabled=1&sort=1"
 admin_post "/admin/credit/video/delete" "id=${CVID}"
 
 # RFID / 私人车
 admin_post "/admin/rfid/save" "pass_no=RF${TS}&user_id=1&status=1&remark=smoke"
-RPID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_rfid_pass WHERE pass_no='RF${TS}' LIMIT 1")
+RPID=$(mq "const d=db.ev_rfid_pass.findOne({pass_no:'RF${TS}'}); print(d?String(d.id):'')")
 admin_post "/admin/rfid/save" "id=${RPID}&pass_no=RF${TS}&user_id=1&status=1&remark=smoke2"
 admin_post "/admin/private-vehicles/save" "user_id=1&plate_no=PV${TS}&brand=B&model=M&color=白&rfid_pass_id=${RPID}"
-PVID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_private_vehicle WHERE plate_no='PV${TS}' LIMIT 1")
+PVID=$(mq "const d=db.ev_private_vehicle.findOne({plate_no:'PV${TS}'}); print(d?String(d.id):'')")
 admin_post "/admin/private-vehicles/delete" "id=${PVID}"
 admin_post "/admin/rfid/delete" "id=${RPID}"
 
 # 校区 / 限速
 admin_post "/admin/campuses/save" "school_id=1&name=校区${TS}&address=新校区&longitude=119.1&latitude=26.1"
-CID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_campus WHERE name='校区${TS}' LIMIT 1")
+CID=$(mq "const d=db.ev_campus.findOne({name:'校区${TS}'}); print(d?String(d.id):'')")
 admin_post "/admin/campuses/save" "id=${CID}&school_id=1&name=校区${TS}&address=新校区2&longitude=119.2&latitude=26.2"
 admin_post "/admin/campuses/delete" "id=1"
-C1=$("${MYSQL_APP[@]}" -N -e "SELECT COUNT(*) FROM ev_campus WHERE id=1")
+C1=$(mq "print(String(db.ev_campus.countDocuments({id:1})))")
 [[ "$C1" == "1" ]] || { echo "FAIL 被引用校区不应被删"; exit 1; }
 admin_post "/admin/campuses/delete" "id=${CID}"
 admin_post "/admin/speed-periods/save" "name=限速${TS}&days_of_week=1,2,3&start_time=08:00&end_time=18:00&max_speed=15&enabled=1"
-SPID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_speed_period WHERE name='限速${TS}' LIMIT 1")
+SPID=$(mq "const d=db.ev_speed_period.findOne({name:'限速${TS}'}); print(d?String(d.id):'')")
 admin_post "/admin/speed-periods/save" "id=${SPID}&name=限速${TS}&days_of_week=1,2,3&start_time=09:00&end_time=17:00&max_speed=18&enabled=1"
 admin_post "/admin/speed-periods/delete" "id=${SPID}"
 
 # 钱包调整
-BAL_BEFORE=$("${MYSQL_APP[@]}" -N -e "SELECT balance FROM ev_wallet WHERE user_id=2")
+BAL_BEFORE=$(mq "const d=db.ev_wallet.findOne({user_id:2}); print(d?String(d.balance):'')")
 admin_post "/admin/wallet/adjust" "user_id=2&amount=12.34&remark=冒烟充值"
-BAL_AFTER=$("${MYSQL_APP[@]}" -N -e "SELECT balance FROM ev_wallet WHERE user_id=2")
+BAL_AFTER=$(mq "const d=db.ev_wallet.findOne({user_id:2}); print(d?String(d.balance):'')")
 python3 -c "b=float('${BAL_BEFORE}'); a=float('${BAL_AFTER}'); assert abs(a-(b+12.34))<0.02" \
   || { echo "FAIL 钱包充值调整"; exit 1; }
 admin_post "/admin/wallet/adjust" "user_id=2&amount=-99999&remark=应失败"
-BAL_SAME=$("${MYSQL_APP[@]}" -N -e "SELECT balance FROM ev_wallet WHERE user_id=2")
+BAL_SAME=$(mq "const d=db.ev_wallet.findOne({user_id:2}); print(d?String(d.balance):'')")
 [[ "$BAL_SAME" == "$BAL_AFTER" ]] || { echo "FAIL 余额不足扣减应失败"; exit 1; }
 admin_get "/admin/wallet/transactions?user_id=2"
 
 # 城市 / 天气 / 家用桩
 admin_post "/admin/cities/save" "code=C${TS}&name=城${TS}&province=闽"
-CTID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_city WHERE code='C${TS}' LIMIT 1")
+CTID=$(mq "const d=db.ev_city.findOne({code:'C${TS}'}); print(d?String(d.id):'')")
 admin_post "/admin/cities/delete" "id=${CTID}"
 admin_post "/admin/weather/save" "city=福州&weather_date=2026-12-16&weather=晴&temperature=20&wind=东&humidity=60"
-WID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_weather WHERE city='福州' AND weather_date='2026-12-16' ORDER BY id DESC LIMIT 1")
+WID=$(mq "const d=db.ev_weather.find({city:'福州', weather_date:'2026-12-16'}).sort({id:-1}).limit(1).toArray(); print(d.length?String(d[0].id):'')")
 admin_post "/admin/weather/delete" "id=${WID}"
 admin_post "/admin/home-piles/save" "user_id=1&pile_no=H${TS}&name=家桩&power=0.24&status=1"
-HPID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_home_pile WHERE pile_no='H${TS}' LIMIT 1")
+HPID=$(mq "const d=db.ev_home_pile.findOne({pile_no:'H${TS}'}); print(d?String(d.id):'')")
 admin_post "/admin/home-piles/delete" "id=${HPID}"
 
 # 换电柜
 admin_post "/admin/swap-cabinets/save" "cabinet_no=CAB${TS}&name=冒烟柜&campus_id=1&station_id=${STATION_ID}&address=测试点&longitude=119.45&latitude=26.01&status=1"
-CABBID=$("${MYSQL_APP[@]}" -N -e "SELECT id FROM ev_swap_cabinet WHERE cabinet_no='CAB${TS}' LIMIT 1")
+CABBID=$(mq "const d=db.ev_swap_cabinet.findOne({cabinet_no:'CAB${TS}'}); print(d?String(d.id):'')")
 [[ -n "$CABBID" ]] || { echo "FAIL 换电柜新增"; exit 1; }
 admin_get "/admin/swap-cabinets/edit?id=${CABBID}"
 admin_post "/admin/swap-cabinets/save" "id=${CABBID}&cabinet_no=CAB${TS}&name=冒烟柜2&campus_id=1&station_id=${STATION_ID}&address=测试点2&longitude=119.46&latitude=26.02&status=1"

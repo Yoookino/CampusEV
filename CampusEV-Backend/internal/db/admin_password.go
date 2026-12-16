@@ -1,12 +1,13 @@
 package db
 
 import (
-	"database/sql"
+	"campus-ev/internal/store"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
+	"go.mongodb.org/mongo-driver/bson"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -21,9 +22,7 @@ func seedAdminPassword() string {
 	return "password"
 }
 
-// EnsureAdminPassword writes EV_ADMIN_PASSWORD into ev_admin when the variable is set.
-// An empty variable leaves the stored hash unchanged, so local demo installs keep working.
-func EnsureAdminPassword(database *sql.DB) error {
+func EnsureAdminPassword(database *store.DB) error {
 	pwd := adminPasswordFromEnv()
 	if pwd == "" {
 		return nil
@@ -35,25 +34,15 @@ func EnsureAdminPassword(database *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	res, err := database.Exec(`UPDATE ev_admin SET password=? WHERE username=?`, string(hash), "admin")
+	n, err := database.Set("ev_admin", bson.M{"username": "admin"}, bson.M{"password": string(hash)})
 	if err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n > 0 {
+	if n > 0 || database.Exists("ev_admin", bson.M{"username": "admin"}) {
 		return nil
 	}
-	var exists int
-	if err := database.QueryRow(`SELECT COUNT(*) FROM ev_admin WHERE username=?`, "admin").Scan(&exists); err != nil {
-		return err
-	}
-	if exists > 0 {
-		return nil
-	}
-	_, err = database.Exec(`INSERT INTO ev_admin (username,password,nickname,create_time) VALUES (?,?,?,?)`,
-		"admin", string(hash), "系统管理员", time.Now())
+	_, err = database.InsertAuto("ev_admin", "id", bson.M{
+		"username": "admin", "password": string(hash), "nickname": "系统管理员", "create_time": time.Now(),
+	})
 	return err
 }

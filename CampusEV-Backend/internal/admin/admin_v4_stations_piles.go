@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *Admin) StationsList(w http.ResponseWriter, r *http.Request) {
@@ -22,31 +24,25 @@ func (a *Admin) StationsList(w http.ResponseWriter, r *http.Request) {
 	d.ListURL = "/admin/stations"
 	d.NewURL = "/admin/stations/new"
 	d.Headers = []string{"ID", "名称", "地址", "校区", "经度", "纬度", "电价", "状态", "桩数"}
-	q := `SELECT s.station_id,s.station_name,s.address,c.name,s.longitude,s.latitude,s.electricity_price,s.status,
-		(SELECT COUNT(*) FROM ev_pile p WHERE p.station_id=s.station_id)
-		FROM ev_station s LEFT JOIN ev_campus c ON s.campus_id=c.id ORDER BY s.station_id DESC LIMIT 200`
-	rows, _ := a.DB.Query(q)
-	for rows.Next() {
-		var id, st, piles int
-		var name, addr, campus string
-		var lon, lat, price float64
-		_ = rows.Scan(&id, &name, &addr, &campus, &lon, &lat, &price, &st, &piles)
+	for _, doc := range a.docs("ev_station", bson.M{}, bson.D{{Key: "station_id", Value: -1}}, 200) {
+		id := di(doc, "station_id")
 		stLabel := "营业"
-		if st == 1 {
+		if ds(doc, "status") == "1" || di(doc, "status") == 1 {
 			stLabel = "停用"
 		}
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/stations/edit?id=%d">编辑</a>`, id)
-		acts += deleteConfirmForm("/admin/stations/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/stations/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				h(strconv.Itoa(id)), h(name), h(addr), h(campus),
-				h(fmt.Sprintf("%.6f", lon)), h(fmt.Sprintf("%.6f", lat)),
-				h(fmt.Sprintf("%.2f", price)), h(stLabel), h(strconv.Itoa(piles)),
+				h(strconv.FormatInt(id, 10)), h(ds(doc, "station_name")), h(ds(doc, "address")),
+				h(a.nameOf("ev_campus", "id", di(doc, "campus_id"), "name")),
+				h(fmt.Sprintf("%.6f", df(doc, "longitude"))), h(fmt.Sprintf("%.6f", df(doc, "latitude"))),
+				h(fmt.Sprintf("%.2f", df(doc, "electricity_price"))), h(stLabel),
+				h(strconv.FormatInt(a.count("ev_pile", bson.M{"station_id": id}), 10)),
 			},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	if len(d.Rows) == 0 {
 		d.EmptyText = "暂无数据"
 	}
@@ -56,24 +52,22 @@ func (a *Admin) StationsList(w http.ResponseWriter, r *http.Request) {
 
 func (a *Admin) StationForm(w http.ResponseWriter, r *http.Request) {
 	id := formInt(r.URL.Query().Get("id"), 0)
-	vals := map[string]string{
-		"longitude": "119.447887", "latitude": "26.005046", "electricity_price": "1.20", "status": "0", "campus_id": "1",
-	}
+	vals := map[string]string{"longitude": "119.447887", "latitude": "26.005046", "electricity_price": "1.20", "status": "0", "campus_id": "1"}
 	if id > 0 {
-		var name, addr, pic, st string
-		var campus int
-		var lon, lat, price float64
-		_ = a.DB.QueryRow(`SELECT station_name,address,campus_id,longitude,latitude,electricity_price,pic_path,status FROM ev_station WHERE station_id=?`, id).
-			Scan(&name, &addr, &campus, &lon, &lat, &price, &pic, &st)
-		vals["station_name"] = name
-		vals["address"] = addr
-		vals["campus_id"] = strconv.Itoa(campus)
-		vals["longitude"] = fmt.Sprintf("%f", lon)
-		vals["latitude"] = fmt.Sprintf("%f", lat)
-		vals["electricity_price"] = fmt.Sprintf("%.2f", price)
-		vals["pic_path"] = pic
-		vals["status"] = st
-		vals["id"] = strconv.Itoa(id)
+		if doc := a.one("ev_station", bson.M{"station_id": int64(id)}); doc != nil {
+			vals["station_name"] = ds(doc, "station_name")
+			vals["address"] = ds(doc, "address")
+			vals["campus_id"] = strconv.FormatInt(di(doc, "campus_id"), 10)
+			vals["longitude"] = fmt.Sprintf("%f", df(doc, "longitude"))
+			vals["latitude"] = fmt.Sprintf("%f", df(doc, "latitude"))
+			vals["electricity_price"] = fmt.Sprintf("%.2f", df(doc, "electricity_price"))
+			vals["pic_path"] = ds(doc, "pic_path")
+			vals["status"] = ds(doc, "status")
+			if vals["status"] == "" {
+				vals["status"] = strconv.FormatInt(di(doc, "status"), 10)
+			}
+			vals["id"] = strconv.Itoa(id)
+		}
 	}
 	title := "新增充电站"
 	if id > 0 {
@@ -102,20 +96,21 @@ func (a *Admin) StationSave(w http.ResponseWriter, r *http.Request) {
 		redirectList(w, r, "/admin/stations", "保存失败：名称必填", false)
 		return
 	}
-	id := r.FormValue("id")
-	now := timefmt.Now()
-	args := []any{
-		name, r.FormValue("address"), formInt(r.FormValue("campus_id"), 1),
-		formFloat(r.FormValue("longitude"), 119.447887), formFloat(r.FormValue("latitude"), 26.005046),
-		formFloat(r.FormValue("electricity_price"), 1.2), r.FormValue("pic_path"), r.FormValue("status"),
+	status := r.FormValue("status")
+	if status == "" {
+		status = "0"
+	}
+	doc := bson.M{
+		"station_name": name, "address": r.FormValue("address"), "campus_id": formInt(r.FormValue("campus_id"), 1),
+		"longitude": formFloat(r.FormValue("longitude"), 119.447887), "latitude": formFloat(r.FormValue("latitude"), 26.005046),
+		"electricity_price": formFloat(r.FormValue("electricity_price"), 1.2), "pic_path": r.FormValue("pic_path"), "status": status,
 	}
 	var err error
-	if id == "" {
-		_, err = a.DB.Exec(`INSERT INTO ev_station (station_name,address,campus_id,longitude,latitude,electricity_price,pic_path,status,create_time) VALUES (?,?,?,?,?,?,?,?,?)`,
-			append(args, now)...)
+	if r.FormValue("id") == "" {
+		doc["create_time"] = timefmt.Now()
+		_, err = a.DB.InsertAuto("ev_station", "station_id", doc)
 	} else {
-		_, err = a.DB.Exec(`UPDATE ev_station SET station_name=?,address=?,campus_id=?,longitude=?,latitude=?,electricity_price=?,pic_path=?,status=? WHERE station_id=?`,
-			append(args, id)...)
+		_, err = a.DB.Set("ev_station", bson.M{"station_id": id64(r.FormValue("id"))}, doc)
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/stations", "保存失败："+err.Error(), false)
@@ -129,12 +124,12 @@ func (a *Admin) StationDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	res, err := a.DB.Exec(`DELETE FROM ev_station WHERE station_id=?`, r.FormValue("id"))
+	n, err := a.DB.DeleteOne("ev_station", bson.M{"station_id": id64(r.FormValue("id"))})
 	if err != nil {
 		redirectList(w, r, "/admin/stations", "删除失败："+err.Error(), false)
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n == 0 {
 		redirectList(w, r, "/admin/stations", "记录不存在", false)
 		return
 	}
@@ -157,47 +152,37 @@ func (a *Admin) PilesList(w http.ResponseWriter, r *http.Request) {
 		{Name: "station_id", Label: "站点", Value: r.URL.Query().Get("station_id"), Type: "select", Options: a.selectStations()},
 	}
 	d.Headers = []string{"ID", "名称", "编号", "站点", "类型", "状态", "电压", "快慢", "功率kW", "加盟商"}
-	q := `SELECT p.pile_id,p.pile_name,p.pile_no,s.station_name,p.pile_type,p.pile_state,p.voltage,p.rate,p.capacity,p.franchisees
-		FROM ev_pile p JOIN ev_station s ON p.station_id=s.station_id WHERE 1=1`
-	var args []any
-	if d.Q != "" {
-		like := "%" + d.Q + "%"
-		q += ` AND (p.pile_name LIKE ? OR p.pile_no LIKE ? OR s.station_name LIKE ?)`
-		args = append(args, like, like, like)
-	}
+	filter := bson.M{}
 	if st := r.URL.Query().Get("state"); st != "" {
-		q += ` AND p.pile_state=?`
-		args = append(args, st)
+		filter["pile_state"] = formInt(st, 0)
 	}
 	if sid := r.URL.Query().Get("station_id"); sid != "" {
-		q += ` AND p.station_id=?`
-		args = append(args, sid)
+		filter["station_id"] = id64(sid)
 	}
-	q += ` ORDER BY p.pile_id DESC LIMIT 200`
-	rows, _ := a.DB.Query(q, args...)
-	for rows.Next() {
-		var id, pstate, volt, rate int
-		var name, no, sn, ptype, fr string
-		var cap float64
-		_ = rows.Scan(&id, &name, &no, &sn, &ptype, &pstate, &volt, &rate, &cap, &fr)
+	for _, doc := range a.docs("ev_pile", filter, bson.D{{Key: "pile_id", Value: -1}}, 200) {
+		sn := a.nameOf("ev_station", "station_id", di(doc, "station_id"), "station_name")
+		if !matchQ(d.Q, ds(doc, "pile_name"), ds(doc, "pile_no"), sn) {
+			continue
+		}
+		id := di(doc, "pile_id")
 		pt := "交流"
-		if ptype == "1" {
+		if ds(doc, "pile_type") == "1" || di(doc, "pile_type") == 1 {
 			pt = "直流"
 		}
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/piles/edit?id=%d">编辑</a>`, id)
-		acts += deleteConfirmForm("/admin/piles/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/piles/delete", "id", strconv.FormatInt(id, 10))
 		acts += fmt.Sprintf(`<form class="inline" method="POST" action="/admin/piles/state"><input type="hidden" name="id" value="%d">
 			<select name="state"><option value="3">空闲</option><option value="2">运行</option><option value="5">连接中</option></select>
 			<button class="btn btn-sm" type="submit">改状态</button></form>`, id)
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				h(strconv.Itoa(id)), h(name), h(no), h(sn), h(pt), h(labels.PileState(pstate)),
-				h(labels.PileVoltage(volt)), h(labels.PileRate(rate)), h(fmt.Sprintf("%.2f", cap)), h(fr),
+				h(strconv.FormatInt(id, 10)), h(ds(doc, "pile_name")), h(ds(doc, "pile_no")), h(sn), h(pt),
+				h(labels.PileState(int(di(doc, "pile_state")))), h(labels.PileVoltage(int(di(doc, "voltage")))),
+				h(labels.PileRate(int(di(doc, "rate")))), h(fmt.Sprintf("%.2f", df(doc, "capacity"))), h(ds(doc, "franchisees")),
 			},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	if len(d.Rows) == 0 {
 		d.EmptyText = "暂无数据"
 	}
@@ -215,27 +200,25 @@ func pileRateOpts() []SelectOption {
 
 func (a *Admin) PileForm(w http.ResponseWriter, r *http.Request) {
 	id := formInt(r.URL.Query().Get("id"), 0)
-	vals := map[string]string{
-		"pile_type": "2", "pile_state": "3", "voltage": "1", "rate": "2", "capacity": "0.24",
-	}
+	vals := map[string]string{"pile_type": "2", "pile_state": "3", "voltage": "1", "rate": "2", "capacity": "0.24"}
 	if id > 0 {
-		var pname, pno, ptype, addr, fr, lic string
-		var sid, pstate, volt, rate int
-		var cap float64
-		_ = a.DB.QueryRow(`SELECT station_id,pile_name,pile_no,pile_type,pile_state,voltage,rate,capacity,addr,franchisees,license_tag FROM ev_pile WHERE pile_id=?`, id).
-			Scan(&sid, &pname, &pno, &ptype, &pstate, &volt, &rate, &cap, &addr, &fr, &lic)
-		vals["station_id"] = strconv.Itoa(sid)
-		vals["pile_name"] = pname
-		vals["pile_no"] = pno
-		vals["pile_type"] = ptype
-		vals["pile_state"] = strconv.Itoa(pstate)
-		vals["voltage"] = strconv.Itoa(volt)
-		vals["rate"] = strconv.Itoa(rate)
-		vals["capacity"] = fmt.Sprintf("%.2f", cap)
-		vals["addr"] = addr
-		vals["franchisees"] = fr
-		vals["license_tag"] = lic
-		vals["id"] = strconv.Itoa(id)
+		if doc := a.one("ev_pile", bson.M{"pile_id": int64(id)}); doc != nil {
+			vals["station_id"] = strconv.FormatInt(di(doc, "station_id"), 10)
+			vals["pile_name"] = ds(doc, "pile_name")
+			vals["pile_no"] = ds(doc, "pile_no")
+			vals["pile_type"] = ds(doc, "pile_type")
+			if vals["pile_type"] == "" {
+				vals["pile_type"] = strconv.FormatInt(di(doc, "pile_type"), 10)
+			}
+			vals["pile_state"] = strconv.FormatInt(di(doc, "pile_state"), 10)
+			vals["voltage"] = strconv.FormatInt(di(doc, "voltage"), 10)
+			vals["rate"] = strconv.FormatInt(di(doc, "rate"), 10)
+			vals["capacity"] = fmt.Sprintf("%.2f", df(doc, "capacity"))
+			vals["addr"] = ds(doc, "addr")
+			vals["franchisees"] = ds(doc, "franchisees")
+			vals["license_tag"] = ds(doc, "license_tag")
+			vals["id"] = strconv.Itoa(id)
+		}
 	}
 	title := "新增充电桩"
 	if id > 0 {
@@ -266,21 +249,19 @@ func (a *Admin) PileSave(w http.ResponseWriter, r *http.Request) {
 		redirectList(w, r, "/admin/piles", "保存失败：名称与编号必填", false)
 		return
 	}
-	id := r.FormValue("id")
-	now := timefmt.Now()
-	args := []any{
-		formInt(r.FormValue("station_id"), 1), r.FormValue("pile_name"), r.FormValue("pile_no"),
-		r.FormValue("pile_type"), formInt(r.FormValue("pile_state"), 3), formInt(r.FormValue("voltage"), 1),
-		formInt(r.FormValue("rate"), 2), biz.PilePowerKW(formInt(r.FormValue("rate"), 2), formFloat(r.FormValue("capacity"), 0.24)),
-		r.FormValue("addr"), r.FormValue("franchisees"), r.FormValue("license_tag"),
+	doc := bson.M{
+		"station_id": formInt(r.FormValue("station_id"), 1), "pile_name": r.FormValue("pile_name"), "pile_no": r.FormValue("pile_no"),
+		"pile_type": r.FormValue("pile_type"), "pile_state": formInt(r.FormValue("pile_state"), 3),
+		"voltage": formInt(r.FormValue("voltage"), 1), "rate": formInt(r.FormValue("rate"), 2),
+		"capacity": biz.PilePowerKW(formInt(r.FormValue("rate"), 2), formFloat(r.FormValue("capacity"), 0.24)),
+		"addr": r.FormValue("addr"), "franchisees": r.FormValue("franchisees"), "license_tag": r.FormValue("license_tag"),
 	}
 	var err error
-	if id == "" {
-		_, err = a.DB.Exec(`INSERT INTO ev_pile (station_id,pile_name,pile_no,pile_type,pile_state,voltage,rate,capacity,addr,franchisees,license_tag,create_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			append(args, now)...)
+	if r.FormValue("id") == "" {
+		doc["create_time"] = timefmt.Now()
+		_, err = a.DB.InsertAuto("ev_pile", "pile_id", doc)
 	} else {
-		_, err = a.DB.Exec(`UPDATE ev_pile SET station_id=?,pile_name=?,pile_no=?,pile_type=?,pile_state=?,voltage=?,rate=?,capacity=?,addr=?,franchisees=?,license_tag=? WHERE pile_id=?`,
-			append(args, id)...)
+		_, err = a.DB.Set("ev_pile", bson.M{"pile_id": id64(r.FormValue("id"))}, doc)
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/piles", "保存失败："+err.Error(), false)
@@ -294,12 +275,12 @@ func (a *Admin) PileDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	res, err := a.DB.Exec(`DELETE FROM ev_pile WHERE pile_id=?`, r.FormValue("id"))
+	n, err := a.DB.DeleteOne("ev_pile", bson.M{"pile_id": id64(r.FormValue("id"))})
 	if err != nil {
 		redirectList(w, r, "/admin/piles", "删除失败："+err.Error(), false)
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n == 0 {
 		redirectList(w, r, "/admin/piles", "记录不存在", false)
 		return
 	}
@@ -311,8 +292,7 @@ func (a *Admin) PileState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	st := formInt(r.FormValue("state"), 3)
-	_, err := a.DB.Exec(`UPDATE ev_pile SET pile_state=? WHERE pile_id=?`, st, r.FormValue("id"))
+	_, err := a.DB.Set("ev_pile", bson.M{"pile_id": id64(r.FormValue("id"))}, bson.M{"pile_state": formInt(r.FormValue("state"), 3)})
 	if err != nil {
 		redirectList(w, r, "/admin/piles", "更新失败："+err.Error(), false)
 		return

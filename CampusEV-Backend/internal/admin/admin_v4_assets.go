@@ -3,13 +3,14 @@ package admin
 import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/timefmt"
-	"database/sql"
 	"fmt"
 	"html/template"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"go.mongodb.org/mongo-driver/bson"
 )
 
 func (a *Admin) Batteries(w http.ResponseWriter, r *http.Request) {
@@ -23,25 +24,19 @@ func (a *Admin) Batteries(w http.ResponseWriter, r *http.Request) {
 	d.ListURL = "/admin/batteries"
 	d.NewURL = "/admin/batteries/new"
 	d.Headers = []string{"ID", "编号", "容量", "SOC", "状态", "车辆", "站点"}
-	q := `SELECT b.battery_id,b.battery_no,b.capacity,b.soc,b.status,v.license_tag,s.station_name
-		FROM ev_battery b
-		LEFT JOIN ev_vehicle v ON b.vehicle_id=v.car_id
-		LEFT JOIN ev_station s ON b.station_id=s.station_id ORDER BY b.battery_id DESC LIMIT 200`
-	rows, _ := a.DB.Query(q)
-	for rows.Next() {
-		var id, soc, st int
-		var no, veh, sn string
-		var cap float64
-		_ = rows.Scan(&id, &no, &cap, &soc, &st, &veh, &sn)
-		stL := batteryStatusLabel(st)
+	for _, doc := range a.docs("ev_battery", bson.M{}, bson.D{{Key: "battery_id", Value: -1}}, 200) {
+		id := di(doc, "battery_id")
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/batteries/edit?id=%d">编辑</a>`, id)
-		acts += deleteConfirmForm("/admin/batteries/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/batteries/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells:   []template.HTML{h(strconv.Itoa(id)), h(no), h(fmt.Sprintf("%.2f", cap)), h(strconv.Itoa(soc)), h(stL), h(veh), h(sn)},
+			Cells: []template.HTML{
+				h(strconv.FormatInt(id, 10)), h(ds(doc, "battery_no")), h(fmt.Sprintf("%.2f", df(doc, "capacity"))),
+				h(strconv.FormatInt(di(doc, "soc"), 10)), h(batteryStatusLabel(int(di(doc, "status")))),
+				h(a.plateOf(di(doc, "vehicle_id"))), h(a.nameOf("ev_station", "station_id", di(doc, "station_id"), "station_name")),
+			},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	d.Body = template.HTML(`<p><a href="/admin/battery-swaps">换电记录</a></p>`)
 	a.applyFlash(&d, r)
 	a.renderPage(w, "crud_list", d)
@@ -60,23 +55,15 @@ func (a *Admin) BatteryForm(w http.ResponseWriter, r *http.Request) {
 	id := formInt(r.URL.Query().Get("id"), 0)
 	vals := map[string]string{"soc": "100", "status": "1", "capacity": "1.5"}
 	if id > 0 {
-		var vid, sid sql.NullInt64
-		var no string
-		var cap float64
-		var soc, st int
-		_ = a.DB.QueryRow(`SELECT battery_no,capacity,soc,status,vehicle_id,station_id FROM ev_battery WHERE battery_id=?`, id).
-			Scan(&no, &cap, &soc, &st, &vid, &sid)
-		vals["battery_no"] = no
-		vals["capacity"] = fmt.Sprintf("%.2f", cap)
-		vals["soc"] = strconv.Itoa(soc)
-		vals["status"] = strconv.Itoa(st)
-		if vid.Valid {
-			vals["vehicle_id"] = strconv.FormatInt(vid.Int64, 10)
+		if doc := a.one("ev_battery", bson.M{"battery_id": int64(id)}); doc != nil {
+			vals["battery_no"] = ds(doc, "battery_no")
+			vals["capacity"] = fmt.Sprintf("%.2f", df(doc, "capacity"))
+			vals["soc"] = strconv.FormatInt(di(doc, "soc"), 10)
+			vals["status"] = strconv.FormatInt(di(doc, "status"), 10)
+			vals["vehicle_id"] = idStr(doc, "vehicle_id")
+			vals["station_id"] = idStr(doc, "station_id")
+			vals["id"] = strconv.Itoa(id)
 		}
-		if sid.Valid {
-			vals["station_id"] = strconv.FormatInt(sid.Int64, 10)
-		}
-		vals["id"] = strconv.Itoa(id)
 	}
 	title := "新增电池"
 	if id > 0 {
@@ -102,16 +89,16 @@ func (a *Admin) BatterySave(w http.ResponseWriter, r *http.Request) {
 		redirectList(w, r, "/admin/batteries", "编号必填", false)
 		return
 	}
-	id := r.FormValue("id")
-	args := []any{
-		r.FormValue("battery_no"), biz.BatteryKWh(formFloat(r.FormValue("capacity"), biz.DefaultBatteryKWh)), formInt(r.FormValue("soc"), 100),
-		formInt(r.FormValue("status"), 1), formInt64(r.FormValue("vehicle_id")), formInt64(r.FormValue("station_id")),
+	doc := bson.M{
+		"battery_no": r.FormValue("battery_no"), "capacity": biz.BatteryKWh(formFloat(r.FormValue("capacity"), biz.DefaultBatteryKWh)),
+		"soc": formInt(r.FormValue("soc"), 100), "status": formInt(r.FormValue("status"), 1),
+		"vehicle_id": formNull(r.FormValue("vehicle_id")), "station_id": formNull(r.FormValue("station_id")),
 	}
 	var err error
-	if id == "" {
-		_, err = a.DB.Exec(`INSERT INTO ev_battery (battery_no,capacity,soc,status,vehicle_id,station_id) VALUES (?,?,?,?,?,?)`, args...)
+	if r.FormValue("id") == "" {
+		_, err = a.DB.InsertAuto("ev_battery", "battery_id", doc)
 	} else {
-		_, err = a.DB.Exec(`UPDATE ev_battery SET battery_no=?,capacity=?,soc=?,status=?,vehicle_id=?,station_id=? WHERE battery_id=?`, append(args, id)...)
+		_, err = a.DB.Set("ev_battery", bson.M{"battery_id": id64(r.FormValue("id"))}, doc)
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/batteries", "保存失败："+err.Error(), false)
@@ -125,7 +112,7 @@ func (a *Admin) BatteryDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.Exec(`DELETE FROM ev_battery WHERE battery_id=?`, r.FormValue("id"))
+	_, _ = a.DB.DeleteOne("ev_battery", bson.M{"battery_id": id64(r.FormValue("id"))})
 	redirectList(w, r, "/admin/batteries", "已删除", true)
 }
 
@@ -140,27 +127,20 @@ func (a *Admin) BatterySwapList(w http.ResponseWriter, r *http.Request) {
 	d.ListURL = "/admin/battery-swaps"
 	d.NewURL = "/admin/battery-swaps/new"
 	d.Headers = []string{"ID", "编号", "用户", "车辆", "旧电池", "新电池", "站点", "时间"}
-	q := `SELECT s.swap_id,s.swap_no,u.phonenumber,v.license_tag,ob.battery_no,nb.battery_no,st.station_name,s.swap_time
-		FROM ev_battery_swap s
-		JOIN sys_user u ON s.user_id=u.user_id
-		JOIN ev_vehicle v ON s.vehicle_id=v.car_id
-		JOIN ev_battery ob ON s.old_battery_id=ob.battery_id
-		JOIN ev_battery nb ON s.new_battery_id=nb.battery_id
-		JOIN ev_station st ON s.station_id=st.station_id ORDER BY s.swap_id DESC LIMIT 200`
-	rows, _ := a.DB.Query(q)
-	for rows.Next() {
-		var id int
-		var no, phone, lic, ob, nb, sn string
-		var tm time.Time
-		_ = rows.Scan(&id, &no, &phone, &lic, &ob, &nb, &sn, &tm)
+	for _, doc := range a.docs("ev_battery_swap", bson.M{}, bson.D{{Key: "swap_id", Value: -1}}, 200) {
+		id := di(doc, "swap_id")
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/battery-swaps/edit?id=%d">编辑</a>`, id)
-		acts += deleteConfirmForm("/admin/battery-swaps/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/battery-swaps/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells:   []template.HTML{h(strconv.Itoa(id)), h(no), h(phone), h(lic), h(ob), h(nb), h(sn), h(timefmt.Format(tm))},
+			Cells: []template.HTML{
+				h(strconv.FormatInt(id, 10)), h(ds(doc, "swap_no")), h(a.phoneOf(di(doc, "user_id"))), h(a.plateOf(di(doc, "vehicle_id"))),
+				h(a.nameOf("ev_battery", "battery_id", di(doc, "old_battery_id"), "battery_no")),
+				h(a.nameOf("ev_battery", "battery_id", di(doc, "new_battery_id"), "battery_no")),
+				h(a.nameOf("ev_station", "station_id", di(doc, "station_id"), "station_name")), h(docTime(doc, "swap_time")),
+			},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	a.applyFlash(&d, r)
 	a.renderPage(w, "crud_list", d)
 }
@@ -169,19 +149,16 @@ func (a *Admin) BatterySwapForm(w http.ResponseWriter, r *http.Request) {
 	id := formInt(r.URL.Query().Get("id"), 0)
 	vals := map[string]string{}
 	if id > 0 {
-		var tm time.Time
-		var no string
-		var uid, vid, ob, nb, sid int64
-		_ = a.DB.QueryRow(`SELECT swap_no,user_id,vehicle_id,old_battery_id,new_battery_id,station_id,swap_time FROM ev_battery_swap WHERE swap_id=?`, id).
-			Scan(&no, &uid, &vid, &ob, &nb, &sid, &tm)
-		vals["swap_no"] = no
-		vals["user_id"] = strconv.FormatInt(uid, 10)
-		vals["vehicle_id"] = strconv.FormatInt(vid, 10)
-		vals["old_battery_id"] = strconv.FormatInt(ob, 10)
-		vals["new_battery_id"] = strconv.FormatInt(nb, 10)
-		vals["station_id"] = strconv.FormatInt(sid, 10)
-		vals["swap_time"] = dtLocal(tm)
-		vals["id"] = strconv.Itoa(id)
+		if doc := a.one("ev_battery_swap", bson.M{"swap_id": int64(id)}); doc != nil {
+			vals["swap_no"] = ds(doc, "swap_no")
+			vals["user_id"] = strconv.FormatInt(di(doc, "user_id"), 10)
+			vals["vehicle_id"] = strconv.FormatInt(di(doc, "vehicle_id"), 10)
+			vals["old_battery_id"] = strconv.FormatInt(di(doc, "old_battery_id"), 10)
+			vals["new_battery_id"] = strconv.FormatInt(di(doc, "new_battery_id"), 10)
+			vals["station_id"] = strconv.FormatInt(di(doc, "station_id"), 10)
+			vals["swap_time"] = dtDoc(doc, "swap_time")
+			vals["id"] = strconv.Itoa(id)
+		}
 	}
 	title := "新增换电"
 	if id > 0 {
@@ -213,17 +190,16 @@ func (a *Admin) BatterySwapSave(w http.ResponseWriter, r *http.Request) {
 	if st.Valid {
 		swapT = st.Time
 	}
-	id := r.FormValue("id")
-	args := []any{
-		no, formInt64(r.FormValue("user_id")).Int64, formInt64(r.FormValue("vehicle_id")).Int64,
-		formInt64(r.FormValue("old_battery_id")).Int64, formInt64(r.FormValue("new_battery_id")).Int64,
-		formInt64(r.FormValue("station_id")).Int64, swapT,
+	doc := bson.M{
+		"swap_no": no, "user_id": formInt64(r.FormValue("user_id")).Int64, "vehicle_id": formInt64(r.FormValue("vehicle_id")).Int64,
+		"old_battery_id": formInt64(r.FormValue("old_battery_id")).Int64, "new_battery_id": formInt64(r.FormValue("new_battery_id")).Int64,
+		"station_id": formInt64(r.FormValue("station_id")).Int64, "swap_time": swapT,
 	}
 	var err error
-	if id == "" {
-		_, err = a.DB.Exec(`INSERT INTO ev_battery_swap (swap_no,user_id,vehicle_id,old_battery_id,new_battery_id,station_id,swap_time) VALUES (?,?,?,?,?,?,?)`, args...)
+	if r.FormValue("id") == "" {
+		_, err = a.DB.InsertAuto("ev_battery_swap", "swap_id", doc)
 	} else {
-		_, err = a.DB.Exec(`UPDATE ev_battery_swap SET swap_no=?,user_id=?,vehicle_id=?,old_battery_id=?,new_battery_id=?,station_id=?,swap_time=? WHERE swap_id=?`, append(args, id)...)
+		_, err = a.DB.Set("ev_battery_swap", bson.M{"swap_id": id64(r.FormValue("id"))}, doc)
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/battery-swaps", "保存失败："+err.Error(), false)
@@ -237,7 +213,7 @@ func (a *Admin) BatterySwapDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.Exec(`DELETE FROM ev_battery_swap WHERE swap_id=?`, r.FormValue("id"))
+	_, _ = a.DB.DeleteOne("ev_battery_swap", bson.M{"swap_id": id64(r.FormValue("id"))})
 	redirectList(w, r, "/admin/battery-swaps", "已删除", true)
 }
 
@@ -254,21 +230,13 @@ func (a *Admin) TirePressure(w http.ResponseWriter, r *http.Request) {
 	carF := r.URL.Query().Get("car_id")
 	d.Filters = []FilterField{{Name: "car_id", Label: "车辆", Value: carF, Type: "select", Options: a.selectVehicles()}}
 	d.Headers = []string{"ID", "车辆", "位置", "胎压", "胎温", "警告", "时间"}
-	q := `SELECT t.id,v.license_tag,t.tire_position,t.pressure,t.temperature,t.warning_level,t.create_time
-		FROM ev_tire_pressure t JOIN ev_vehicle v ON t.car_id=v.car_id WHERE 1=1`
-	var args []any
+	filter := bson.M{}
 	if carF != "" {
-		q += ` AND t.car_id=?`
-		args = append(args, carF)
+		filter["car_id"] = id64(carF)
 	}
-	q += ` ORDER BY t.id DESC LIMIT 200`
-	rows, _ := a.DB.Query(q, args...)
-	for rows.Next() {
-		var id, wl int
-		var lic, pos string
-		var pres, temp float64
-		var ct time.Time
-		_ = rows.Scan(&id, &lic, &pos, &pres, &temp, &wl, &ct)
+	for _, doc := range a.docs("ev_tire_pressure", filter, bson.D{{Key: "id", Value: -1}}, 200) {
+		id := di(doc, "id")
+		wl := int(di(doc, "warning_level"))
 		wlS := "正常"
 		if wl == 1 {
 			wlS = "注意"
@@ -276,13 +244,15 @@ func (a *Admin) TirePressure(w http.ResponseWriter, r *http.Request) {
 			wlS = "警告"
 		}
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/tire-pressure/edit?id=%d">编辑</a>`, id)
-		acts += deleteConfirmForm("/admin/tire-pressure/delete", "id", strconv.Itoa(id))
+		acts += deleteConfirmForm("/admin/tire-pressure/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells:   []template.HTML{h(strconv.Itoa(id)), h(lic), h(pos), h(fmt.Sprintf("%.2f", pres)), h(fmt.Sprintf("%.1f", temp)), h(wlS), h(timefmt.Format(ct))},
+			Cells: []template.HTML{
+				h(strconv.FormatInt(id, 10)), h(a.plateOf(di(doc, "car_id"))), h(ds(doc, "tire_position")),
+				h(fmt.Sprintf("%.2f", df(doc, "pressure"))), h(fmt.Sprintf("%.1f", df(doc, "temperature"))), h(wlS), h(docTime(doc, "create_time")),
+			},
 			Actions: template.HTML(acts),
 		})
 	}
-	_ = rows.Close()
 	a.applyFlash(&d, r)
 	a.renderPage(w, "crud_list", d)
 }
@@ -291,19 +261,15 @@ func (a *Admin) TirePressureForm(w http.ResponseWriter, r *http.Request) {
 	id := formInt(r.URL.Query().Get("id"), 0)
 	vals := map[string]string{"warning_level": "0", "temperature": "25"}
 	if id > 0 {
-		var ct time.Time
-		var carID, wl int
-		var pos string
-		var pres, temp float64
-		_ = a.DB.QueryRow(`SELECT car_id,tire_position,pressure,temperature,warning_level,create_time FROM ev_tire_pressure WHERE id=?`, id).
-			Scan(&carID, &pos, &pres, &temp, &wl, &ct)
-		vals["car_id"] = strconv.Itoa(carID)
-		vals["tire_position"] = pos
-		vals["pressure"] = fmt.Sprintf("%.2f", pres)
-		vals["temperature"] = fmt.Sprintf("%.1f", temp)
-		vals["warning_level"] = strconv.Itoa(wl)
-		vals["create_time"] = dtLocal(ct)
-		vals["id"] = strconv.Itoa(id)
+		if doc := a.one("ev_tire_pressure", bson.M{"id": int64(id)}); doc != nil {
+			vals["car_id"] = strconv.FormatInt(di(doc, "car_id"), 10)
+			vals["tire_position"] = ds(doc, "tire_position")
+			vals["pressure"] = fmt.Sprintf("%.2f", df(doc, "pressure"))
+			vals["temperature"] = fmt.Sprintf("%.1f", df(doc, "temperature"))
+			vals["warning_level"] = strconv.FormatInt(di(doc, "warning_level"), 10)
+			vals["create_time"] = dtDoc(doc, "create_time")
+			vals["id"] = strconv.Itoa(id)
+		}
 	}
 	title := "新增胎压"
 	if id > 0 {
@@ -330,17 +296,16 @@ func (a *Admin) TirePressureSave(w http.ResponseWriter, r *http.Request) {
 	if ct.Valid {
 		createT = ct.Time
 	}
-	id := r.FormValue("id")
-	args := []any{
-		formInt64(r.FormValue("car_id")).Int64, r.FormValue("tire_position"),
-		formFloat(r.FormValue("pressure"), 0), formFloat(r.FormValue("temperature"), 25),
-		formInt(r.FormValue("warning_level"), 0), createT,
+	doc := bson.M{
+		"car_id": formInt64(r.FormValue("car_id")).Int64, "tire_position": r.FormValue("tire_position"),
+		"pressure": formFloat(r.FormValue("pressure"), 0), "temperature": formFloat(r.FormValue("temperature"), 25),
+		"warning_level": formInt(r.FormValue("warning_level"), 0), "create_time": createT,
 	}
 	var err error
-	if id == "" {
-		_, err = a.DB.Exec(`INSERT INTO ev_tire_pressure (car_id,tire_position,pressure,temperature,warning_level,create_time) VALUES (?,?,?,?,?,?)`, args...)
+	if r.FormValue("id") == "" {
+		_, err = a.DB.InsertAuto("ev_tire_pressure", "id", doc)
 	} else {
-		_, err = a.DB.Exec(`UPDATE ev_tire_pressure SET car_id=?,tire_position=?,pressure=?,temperature=?,warning_level=?,create_time=? WHERE id=?`, append(args, id)...)
+		_, err = a.DB.Set("ev_tire_pressure", bson.M{"id": id64(r.FormValue("id"))}, doc)
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/tire-pressure", "保存失败："+err.Error(), false)
@@ -355,6 +320,6 @@ func (a *Admin) TirePressureDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.Exec(`DELETE FROM ev_tire_pressure WHERE id=?`, r.FormValue("id"))
+	_, _ = a.DB.DeleteOne("ev_tire_pressure", bson.M{"id": id64(r.FormValue("id"))})
 	redirectList(w, r, "/admin/tire-pressure", "已删除", true)
 }
