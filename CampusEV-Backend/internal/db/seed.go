@@ -194,7 +194,7 @@ func seedAll(db *sql.DB) error {
 	academicYear := biz.CurrentAcademicYear(now)
 
 	hash, _ := bcrypt.GenerateFromPassword([]byte("123456"), bcrypt.DefaultCost)
-	adminHash, _ := bcrypt.GenerateFromPassword([]byte("admin123"), bcrypt.DefaultCost)
+	adminHash, _ := bcrypt.GenerateFromPassword([]byte(seedAdminPassword()), bcrypt.DefaultCost)
 
 	_, err := db.Exec(`INSERT INTO ev_school (name, code, create_time) VALUES (?,?,?)`,
 		"阳光学院", "YGU", now)
@@ -518,13 +518,31 @@ func seedAll(db *sql.DB) error {
 				}
 			}
 		}
+		lon, lat := stations[0].lon, stations[0].lat
+		for idx, cid := range stationCampus {
+			if cid == campusID {
+				lon, lat = stations[idx].lon, stations[idx].lat
+				break
+			}
+		}
+		if curStation.Valid {
+			for idx, sid := range stationIDs {
+				if sid == curStation.Int64 {
+					lon, lat = stations[idx].lon, stations[idx].lat
+					break
+				}
+			}
+		} else {
+			lon += float64(i%5-2) * 0.00042
+			lat += float64(i%7-3) * 0.00031
+		}
 		mile := 60 + rng.Intn(60)
 		power := 400 + rng.Intn(800)
-		res, err := db.Exec(`INSERT INTO ev_vehicle (car_name,car_models,license_tag,frame_number,total_power,total_torque,battery_capacity,battery_brand,consume_electricity,standard_total_mileage,drive_type,conductor,wheelbase,curb_weight,trunk_volume,the_brand_of_the_vehicle,unique_identification_of_the_vehicle,image_paths,status,current_station_id,campus_id,plate_city,plate_nature,monthly_rent_price,condition_label,owner_user_id,remark,create_time,update_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		res, err := db.Exec(`INSERT INTO ev_vehicle (car_name,car_models,license_tag,frame_number,total_power,total_torque,battery_capacity,battery_brand,consume_electricity,standard_total_mileage,drive_type,conductor,wheelbase,curb_weight,trunk_volume,the_brand_of_the_vehicle,unique_identification_of_the_vehicle,image_paths,status,current_station_id,longitude,latitude,campus_id,plate_city,plate_nature,monthly_rent_price,condition_label,owner_user_id,remark,create_time,update_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			b.brand, b.model, licenseTag, fmt.Sprintf("FN%08d", i),
 			power, 80+rng.Intn(40), 1.0+float64(rng.Intn(10))/10, "宁德",
 			1.2, mile, "后轮驱动", 1700+rng.Intn(200), 1200+rng.Intn(100), 55+rng.Intn(15), 20,
-			b.brand, fmt.Sprintf("UID-%d", i), fmt.Sprintf(`["%s"]`, media.BrandImage(b.brand)), status, curStation, campusID, "福州", plateNature, rentPrice, condLabel, ownerID, "", now, now)
+			b.brand, fmt.Sprintf("UID-%d", i), fmt.Sprintf(`["%s"]`, media.BrandImage(b.brand)), status, curStation, lon, lat, campusID, "福州", plateNature, rentPrice, condLabel, ownerID, "", now, now)
 		if err != nil {
 			return err
 		}

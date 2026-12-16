@@ -114,6 +114,8 @@ struct BsCar: Decodable, Identifiable {
     let rentedByMe: Bool?
     let rentExpireTime: String?
     let status: Int?
+    let longitude: Double?
+    let latitude: Double?
     let healthScore: Int?
     let healthLabel: String?
     let brakeScore: Int?
@@ -189,6 +191,8 @@ struct MineVehicle: Decodable, Identifiable {
     let rentedByMe: Bool?
     let rentExpireTime: String?
     let status: Int?
+    let longitude: Double?
+    let latitude: Double?
     let healthScore: Int?
     let healthLabel: String?
     let brakeScore: Int?
@@ -242,6 +246,8 @@ struct MineVehicle: Decodable, Identifiable {
             rentedByMe: rentedByMe,
             rentExpireTime: rentExpireTime,
             status: status,
+            longitude: longitude,
+            latitude: latitude,
             healthScore: healthScore,
             healthLabel: healthLabel,
             brakeScore: brakeScore,
@@ -427,6 +433,8 @@ struct NearbyVehicle: Decodable, Identifiable {
     let licenseTag: String?
     let status: Int?
     let currentStationId: Int?
+    let longitude: Double?
+    let latitude: Double?
     let plateCity: String?
     let plateNature: Int?
     let plateNatureLabel: String?

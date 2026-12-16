@@ -58,7 +58,7 @@
 ## 四、技术栈
 
 - **SwiftUI**（iOS 17+，`NavigationStack`、`Charts`、`AsyncImage`、`PhotosPicker`）
-- **高德地图**：WKWebView + 高德 JS API 2.0（Key `9077bd6d274e4bf929761efd217b8811` + securityJsCode）
+- **高德地图**：WKWebView + 高德 JS API 2.0。Key 与 securityJsCode 由后端环境变量保存，登录后通过 `GET /map/amap` 以 AES-256-GCM 密文下发，客户端用当前 Token 解密
 - **async/await + URLSession**，`Codable` 模型，MVVM（`AppState` 统一状态）
 - **Keychain** 持久化 Token（`TokenStore`）
 - HTTP 明文后端：`Info.plist` 中开启 ATS 例外（仅课程演示用）

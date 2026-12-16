@@ -83,16 +83,18 @@ func (a *Admin) vehicleFormFields(id int) []FormField {
 		var img sql.NullString
 		var carName, carModels, lic, plateCity, frame, uid, brand, drive, battBrand, cond, remark string
 		var plateNat, totalPow, totalTor, stdMil, conductor, wheelbase, curb, trunk, st, campus int
-		var battCap, consume, rent float64
+		var battCap, consume, rent, lon, lat float64
 		_ = a.DB.QueryRow(`SELECT car_name,car_models,license_tag,plate_city,plate_nature,campus_id,frame_number,
 			unique_identification_of_the_vehicle,the_brand_of_the_vehicle,total_power,total_torque,battery_capacity,
 			battery_brand,consume_electricity,standard_total_mileage,drive_type,conductor,wheelbase,curb_weight,trunk_volume,
-			condition_label,monthly_rent_price,status,owner_user_id,current_station_id,image_paths,remark
+			condition_label,monthly_rent_price,status,owner_user_id,current_station_id,longitude,latitude,image_paths,remark
 			FROM ev_vehicle WHERE car_id=?`, id).Scan(
 			&carName, &carModels, &lic, &plateCity, &plateNat, &campus, &frame,
 			&uid, &brand, &totalPow, &totalTor, &battCap,
 			&battBrand, &consume, &stdMil, &drive, &conductor, &wheelbase, &curb, &trunk,
-			&cond, &rent, &st, &owner, &station, &img, &remark)
+			&cond, &rent, &st, &owner, &station, &lon, &lat, &img, &remark)
+		v["longitude"] = fmt.Sprintf("%g", lon)
+		v["latitude"] = fmt.Sprintf("%g", lat)
 		v["car_name"] = carName
 		v["car_models"] = carModels
 		v["license_tag"] = lic
@@ -154,7 +156,9 @@ func (a *Admin) vehicleFormFields(id int) []FormField {
 		ff("monthly_rent_price", "月租价(450-900)", v["monthly_rent_price"], "number", nil),
 		ffSelect("status", "状态", v["status"], vehicleStatusOpts()),
 		ffSelect("owner_user_id", "车主", v["owner_user_id"], a.selectUsers()),
-		ffSelect("current_station_id", "当前站点", v["current_station_id"], a.selectStations()),
+		ffSelect("current_station_id", "当前站点（空表示站点外）", v["current_station_id"], a.selectStations()),
+		ff("longitude", "经度", v["longitude"], "number", nil),
+		ff("latitude", "纬度", v["latitude"], "number", nil),
 		ff("image_paths", "图片路径JSON", v["image_paths"], "textarea", nil),
 		ff("remark", "备注", v["remark"], "textarea", nil),
 	)
@@ -189,6 +193,11 @@ func (a *Admin) VehicleSave(w http.ResponseWriter, r *http.Request) {
 	}
 	owner := formInt64(r.FormValue("owner_user_id"))
 	station := formInt64(r.FormValue("current_station_id"))
+	lon := formFloat(r.FormValue("longitude"), 0)
+	lat := formFloat(r.FormValue("latitude"), 0)
+	if station.Valid && lon == 0 && lat == 0 {
+		_ = a.DB.QueryRow(`SELECT longitude, latitude FROM ev_station WHERE station_id=?`, station.Int64).Scan(&lon, &lat)
+	}
 	now := timefmt.Now()
 	core := []any{
 		carName, r.FormValue("car_models"), lic, r.FormValue("plate_city"), formInt(r.FormValue("plate_nature"), 1),
@@ -197,7 +206,7 @@ func (a *Admin) VehicleSave(w http.ResponseWriter, r *http.Request) {
 		formFloat(r.FormValue("battery_capacity"), 1), r.FormValue("battery_brand"), formFloat(r.FormValue("consume_electricity"), 0),
 		formInt(r.FormValue("standard_total_mileage"), 80), r.FormValue("drive_type"), formInt(r.FormValue("conductor"), 0),
 		formInt(r.FormValue("wheelbase"), 0), formInt(r.FormValue("curb_weight"), 0), formInt(r.FormValue("trunk_volume"), 0),
-		r.FormValue("condition_label"), rent, formInt(r.FormValue("status"), 1), owner, station,
+		r.FormValue("condition_label"), rent, formInt(r.FormValue("status"), 1), owner, station, lon, lat,
 		r.FormValue("image_paths"), r.FormValue("remark"),
 	}
 	var err error
@@ -206,15 +215,15 @@ func (a *Admin) VehicleSave(w http.ResponseWriter, r *http.Request) {
 		_, err = a.DB.Exec(`INSERT INTO ev_vehicle (car_name,car_models,license_tag,plate_city,plate_nature,campus_id,frame_number,
 			unique_identification_of_the_vehicle,the_brand_of_the_vehicle,total_power,total_torque,battery_capacity,battery_brand,
 			consume_electricity,standard_total_mileage,drive_type,conductor,wheelbase,curb_weight,trunk_volume,condition_label,
-			monthly_rent_price,status,owner_user_id,current_station_id,image_paths,remark,create_time,update_time) VALUES (
-			?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, args...)
+			monthly_rent_price,status,owner_user_id,current_station_id,longitude,latitude,image_paths,remark,create_time,update_time) VALUES (
+			?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, args...)
 	} else {
 		args := append(append([]any{}, core...), now, id)
 		_, err = a.DB.Exec(`UPDATE ev_vehicle SET car_name=?,car_models=?,license_tag=?,plate_city=?,plate_nature=?,campus_id=?,
 			frame_number=?,unique_identification_of_the_vehicle=?,the_brand_of_the_vehicle=?,total_power=?,total_torque=?,
 			battery_capacity=?,battery_brand=?,consume_electricity=?,standard_total_mileage=?,drive_type=?,conductor=?,
 			wheelbase=?,curb_weight=?,trunk_volume=?,condition_label=?,monthly_rent_price=?,status=?,owner_user_id=?,
-			current_station_id=?,image_paths=?,remark=?,update_time=? WHERE car_id=?`, args...)
+			current_station_id=?,longitude=?,latitude=?,image_paths=?,remark=?,update_time=? WHERE car_id=?`, args...)
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/vehicles", "保存失败："+err.Error(), false)

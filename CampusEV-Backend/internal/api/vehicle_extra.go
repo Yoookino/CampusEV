@@ -25,9 +25,12 @@ func (a *API) vehicleV2Map(carID int, uid int64, plateCity string, plateNature i
 		rented = true
 		retExp = timefmt.Format(rentExp.Time)
 	}
+	var lon, lat float64
+	_ = a.DB.QueryRow(`SELECT longitude, latitude FROM ev_vehicle WHERE car_id=?`, carID).Scan(&lon, &lat)
 	return map[string]any{
 		"plateCity": plateCity, "plateNature": plateNature, "plateNatureLabel": labels.PlateNature(plateNature),
 		"monthlyRentPrice": rentPrice, "conditionLabel": cond, "campusId": campusID,
 		"rentedByMe": rented, "rentExpireTime": retExp,
+		"longitude": lon, "latitude": lat,
 	}
 }

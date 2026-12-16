@@ -29,7 +29,8 @@ struct AMapView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         context.coordinator.webView = webView
         context.coordinator.isPageLoaded = false
-        webView.loadHTMLString(Self.baseHTML, baseURL: nil)
+        webView.loadHTMLString(Self.statusHTML("地图加载中"), baseURL: nil)
+        context.coordinator.loadMapConfig()
         return webView
     }
 
@@ -53,12 +54,37 @@ struct AMapView: UIViewRepresentable {
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
-    private static let baseHTML = """
+    private static func escapeJS(_ s: String) -> String {
+        escape(s)
+            .replacingOccurrences(of: "'", with: "\\'")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+    }
+
+    private static func escapeHTML(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    fileprivate static func statusHTML(_ message: String) -> String {
+        """
+        <!DOCTYPE html><html><head>
+        <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+        <style>html,body{margin:0;padding:0;width:100%;height:100%;background:#E7F8EF;color:#0B3B2E;font:14px -apple-system,sans-serif;display:flex;align-items:center;justify-content:center;}</style>
+        </head><body>\(escapeHTML(message))</body></html>
+        """
+    }
+
+    fileprivate static func baseHTML(jsKey: String, securityJsCode: String) -> String {
+        let key = escapeJS(jsKey)
+        let security = escapeJS(securityJsCode)
+        return """
     <!DOCTYPE html><html><head>
     <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
     <style>html,body{margin:0;padding:0;width:100%;height:100%;}#map{margin:0;padding:0;width:100%;height:100%;min-height:200px;background:#E7F8EF;}</style>
-    <script>window._AMapSecurityConfig={securityJsCode:'2bbe776e6c8087ab57bef9bfdbc3845f'};</script>
-    <script src="https://webapi.amap.com/maps?v=2.0&key=9077bd6d274e4bf929761efd217b8811"></script>
+    <script>window._AMapSecurityConfig={securityJsCode:'\(security)'};</script>
+    <script src="https://webapi.amap.com/maps?v=2.0&key=\(key)"></script>
     </head><body>
     <div id="map"></div>
     <script>
@@ -108,6 +134,7 @@ struct AMapView: UIViewRepresentable {
     </script>
     </body></html>
     """
+    }
 }
 
 extension AMapView {
@@ -121,6 +148,23 @@ extension AMapView {
 
         init(onSelectStation: @escaping (Int) -> Void) {
             self.onSelectStation = onSelectStation
+        }
+
+        func loadMapConfig() {
+            Task { @MainActor in
+                guard let webView else { return }
+                do {
+                    let secrets = try await APIClient.shared.amapConfig()
+                    isPageLoaded = false
+                    webView.loadHTMLString(
+                        AMapView.baseHTML(jsKey: secrets.jsKey, securityJsCode: secrets.securityJsCode),
+                        baseURL: nil
+                    )
+                } catch {
+                    isPageLoaded = false
+                    webView.loadHTMLString(AMapView.statusHTML("地图暂不可用"), baseURL: nil)
+                }
+            }
         }
 
         func applyMapUpdateIfReady() {

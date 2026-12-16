@@ -99,6 +99,8 @@ CREATE TABLE IF NOT EXISTS ev_vehicle (
     image_paths JSON,
     status INT NOT NULL DEFAULT 1,
     current_station_id BIGINT NULL,
+    longitude DECIMAL(10,6) NOT NULL DEFAULT 0,
+    latitude DECIMAL(10,6) NOT NULL DEFAULT 0,
     campus_id BIGINT NOT NULL DEFAULT 1,
     plate_city VARCHAR(32) NOT NULL DEFAULT '福州',
     plate_nature TINYINT NOT NULL DEFAULT 1,

@@ -58,7 +58,7 @@ func (a *API) RideNearby(w http.ResponseWriter, r *http.Request) {
 		AND NOT EXISTS (SELECT 1 FROM ev_order_lock l WHERE l.vehicle_id=ev_vehicle.car_id AND l.status=1)`
 	args := []any{campusID}
 	if stationID != "" {
-		q += " AND current_station_id=?"
+		q += " AND (current_station_id=? OR current_station_id IS NULL)"
 		args = append(args, stationID)
 	}
 	rows, err := a.DB.Query(q, args...)
@@ -165,7 +165,7 @@ func (a *API) RideStart(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "站点无效")
 		return
 	}
-	if !curStation.Valid || curStation.Int64 != body.StationID {
+	if curStation.Valid && curStation.Int64 != body.StationID {
 		response.BizErr(w, "车辆不在该站点")
 		return
 	}
@@ -370,7 +370,10 @@ func (a *API) RideEnd(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = a.DB.Exec(`UPDATE ev_ride_order SET status=?,end_station_id=?,end_time=?,duration_min=?,distance_km=?,amount=?,payment_method=?,payment_time=?,fee_mode=? WHERE ride_id=?`,
 		finalStatus, body.StationID, now, mins, dist, amount, payMethod, payTime, actualFeeMode, body.RideID)
-	_, _ = a.DB.Exec(`UPDATE ev_vehicle SET status=1, current_station_id=? WHERE car_id=?`, body.StationID, carID)
+	_, _ = a.DB.Exec(`UPDATE ev_vehicle v
+		JOIN ev_station s ON s.station_id=?
+		SET v.status=1, v.current_station_id=s.station_id, v.longitude=s.longitude, v.latitude=s.latitude, v.update_time=?
+		WHERE v.car_id=?`, body.StationID, now, carID)
 	biz.SyncVehicleOpsStatus(a.DB, carID)
 	if finalStatus == 2 {
 		_ = biz.LockVehicleForOrder(a.DB, uid, carID, "ride", body.RideID)

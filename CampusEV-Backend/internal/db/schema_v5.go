@@ -48,6 +48,8 @@ func EnsureV5(db *sql.DB) error {
 		{"ev_vehicle", "health_label", "VARCHAR(16) NOT NULL DEFAULT '良好'"},
 		{"ev_vehicle", "brake_score", "INT NOT NULL DEFAULT 80"},
 		{"ev_vehicle", "battery_soc", "INT NOT NULL DEFAULT 80"},
+		{"ev_vehicle", "longitude", "DECIMAL(10,6) NOT NULL DEFAULT 0"},
+		{"ev_vehicle", "latitude", "DECIMAL(10,6) NOT NULL DEFAULT 0"},
 		{"ev_battery", "health", "INT NOT NULL DEFAULT 100"},
 		{"ev_battery", "cabinet_id", "BIGINT NULL"},
 		{"ev_battery_swap", "cabinet_id", "BIGINT NULL"},
@@ -64,7 +66,49 @@ func EnsureV5(db *sql.DB) error {
 			return err
 		}
 	}
-	return migrateMaintStatusV5(db)
+	if err := migrateMaintStatusV5(db); err != nil {
+		return err
+	}
+	return backfillVehicleLocations(db)
+}
+
+func backfillVehicleLocations(db *sql.DB) error {
+	if _, err := db.Exec(`UPDATE ev_vehicle v
+		JOIN ev_station s ON s.station_id=v.current_station_id
+		SET v.longitude=s.longitude, v.latitude=s.latitude
+		WHERE v.current_station_id IS NOT NULL AND v.longitude=0 AND v.latitude=0`); err != nil {
+		return err
+	}
+	rows, err := db.Query(`SELECT v.car_id, v.campus_id FROM ev_vehicle v
+		WHERE v.current_station_id IS NULL AND v.longitude=0 AND v.latitude=0`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type pending struct {
+		carID, campusID int64
+	}
+	var list []pending
+	for rows.Next() {
+		var item pending
+		if err := rows.Scan(&item.carID, &item.campusID); err != nil {
+			return err
+		}
+		list = append(list, item)
+	}
+	for _, item := range list {
+		var lon, lat float64
+		err := db.QueryRow(`SELECT longitude, latitude FROM ev_campus WHERE id=?`, item.campusID).Scan(&lon, &lat)
+		if err != nil {
+			lon, lat = 119.447887, 26.005046
+		}
+		lon += float64(int(item.carID%5)-2) * 0.00042
+		lat += float64(int(item.carID%7)-3) * 0.00031
+		if _, err := db.Exec(`UPDATE ev_vehicle SET longitude=?, latitude=? WHERE car_id=?`, lon, lat, item.carID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func addColumnIfMissing(db *sql.DB, table, column, def string) error {
