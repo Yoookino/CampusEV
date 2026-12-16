@@ -1,139 +1,226 @@
-# 校园电驴 · CampusEV（V2）
+# 校园电驴 CampusEV
 
-阳光学院校园共享电动车系统 **单体仓库**：iOS 客户端（Swift + SwiftUI）+ Go + MySQL 后端。
+校园共享电动车系统。本仓库同时包含 iOS 客户端、Go + MySQL 后端和 Web 管理后台。
 
-| 目录 | 说明 |
+客户端默认访问已部署的 HTTPS 接口。本地开发可以把地址改回 `http://127.0.0.1:8088/dev-api`。
+
+| 目录 | 内容 |
 |---|---|
-| `CampusEV/` + `CampusEV.xcodeproj` | iOS App |
-| `CampusEV-Backend/` | Go 后端（`/dev-api` + `/admin`） |
+| `CampusEV/`、`CampusEV.xcodeproj` | SwiftUI iOS 客户端 |
+| `CampusEV-Backend/` | Go 后端：`/dev-api` 接口与 `/admin` 管理后台 |
+| `CampusEV-Backend/docs/API.md` | 接口说明 |
 | `Docs/` | 系统设计说明与截图 |
 
-数据来自已部署的云端后端：`https://bike-api.yokino.top/dev-api`（Azure VPS · Nginx + Cloudflare；本地开发仍可跑 `http://127.0.0.1:8088/dev-api`）
+## 1. 运行环境
 
----
+- macOS、Xcode，iOS 17 及以上
+- 模拟器：iPhone 17
+- Go 1.22 及以上
+- MySQL 8 及以上
 
-## 一、开发方向
+后端首次启动会建表，并在用户表为空时写入种子数据。
 
-面向阳光学院（校本部 / 滨海校区）的校园共享电动车系统：
+## 2. 启动后端
 
-- **主流程骑行**：找车 → 扫码开锁 → 骑行中实时计费/限速 → 还车结算 → 余额支付
-- **充电服务**：高德地图充电站 → 选桩 → 开始充电 → 实时充电数据 → 结束/支付
-- **用户体系**：余额钱包（模拟收银台充值）、月卡/次卡、指定车辆月租、信用安全分与学习、实名认证、驾驶证限速、校园 RFID 通行证与私人车
-- **车辆与维保**：福州/各地号牌（营运黄白渐变 / 私人蓝白渐变）、车辆参数、里程、维保预约
+在仓库根目录执行：
 
-## 二、基本功能
-
-| 模块 | 功能 | 对接接口 |
-|---|---|---|
-| 登录 | 手机号 + 短信验证码登录，Token 存 Keychain | `GET /sms/captcha`、`POST /sms/login` |
-| 首页 | 校区切换、余额/信用分、雨天调度卡、换电入口、统计、附近站点、推荐车辆、进行中充电 | `GET /getInfo`、`/ops/dispatch`、`/common/campus/list`、`/user/campus/switch` |
-| 扫码用车 | 当前限速（含雨天）、雨棚站点推荐、健康分/电量、开锁、还车、刹车评分、支付、骑行订单 | `/ride/limit`、`/ride/nearby`、`/ride/start`、`/ride/active`、`/ride/end`、`/ride/brake-rating`、`/ride/pay`、`/ride/orders` |
-| 我的钱包 | 余额、累计充值/消费、充值（微信/支付宝/校园卡模拟收银台）、交易记录 | `GET /wallet`、`/wallet/transactions`、`POST /wallet/recharge` |
-| 我的卡包 | 我的卡券、购买次卡（月卡 10/30/60 次、7 日卡 10 次），不绑定车辆 | `/pass/products`、`/pass/buy`、`/pass/mine` |
-| 月租 | 车辆详情按月租用指定车辆（450–900 元/月，按车况浮动，租期不限时长） | `POST /rent/monthly` |
-| 信用分 | 分数/状态（正常/限速/禁用）、学习视频加分（日 5 分/月 20 分）、扣分规则、信用记录 | `/credit/me`、`/credit/logs`、`/credit/rules`、`/credit/learning/*` |
-| 实名认证 | 身份证/护照 + 学生证学号 + 校区，提交约 10 秒自动通过（测试），可轮询状态 | `GET /realname/me`、`POST /realname/submit`、`POST /common/upload` |
-| 驾驶证 | 准驾车型 D/E/F + 有效期，通过后限速 40 km/h，否则 25 km/h | `GET /license/me`、`POST /license/submit` |
-| 校园通行证 | RFID 通行证申请（约 10 秒自动通过）、挂失/解挂/注销、进出记录 | `/rfid/passes*` |
-| 私人车 | 凭生效通行证添加私人车（私人蓝牌样式）、删除 | `/private-vehicles*` |
-| 车辆 | 当前校区车队、健康分/下架原因、PlateView 车牌、参数详情、月租价/车况、里程折线图 | `/bs-car/car/list`、`/vehicle/health`、`/bs-vehicle-owner/vehicle-mileage/list` |
-| 充电 | 高德 JS API 真实地图（WKWebView）、站点雨棚/空闲车、选桩选车、开始充电、实时卡片（含断电提示）、换电入口 | `/bs-smart-charger/station/alllist?campusId=`、`/pile/alllist?campusId=`、`POST /orders` |
-| 换电 | 选车、选柜、即时换电、换电记录 | `/swap/cabinets`、`/swap/vehicles`、`/swap/execute`、`/swap/records` |
-| 订单 | 全部/进行中/待支付/已完成筛选、详情、结束充电、余额支付 | `/bs-smart-charger/orders/*` |
-| 维保 | 方案选择、预约、开始维修、完成、余额支付 | `/bs-vehicle-owner/maintenance-*` |
-| 我的 | 资料/信用/余额、我的钱包/卡包/信用分/实名/驾照/通行证/维保入口、退出 | `GET /getInfo` |
-
-## 三、关键业务规则
-
-- **学校/校区**：阳光学院（校本部、滨海校区）；用户注册/切换校区；同校校区可切换，车辆/站点随校区过滤；**不允许跨校区还车**（可以骑出校园，但还车站点必须与订单校区一致）。
-- **计费**：按余额扣款；扫码按次 3 元含 20 分钟，超出每 10 分钟 1 元（不足 10 分钟按 10 分钟），骑行中余额不足会断电（`powerCut`）；余额不足新解锁会被拦截。
-- **卡券**：次卡（月卡）不绑定车辆；月租绑定指定车辆、租期内不限时长；骑行优先顺序：月租该车 → 次卡 → 余额。
-- **充值**：微信支付 / 支付宝 / 校园卡，弹出**模拟收银台**（不接真实支付）。
-- **信用分**：100 分制；危险/违约行为扣分；学习视频按时长 +1/+2 分，每日上限 5 分、每月上限 20 分；<60 限速 15 km/h；<40 骑行功能禁用（充电、维保、通行证私人车不受影响）；每学年 9 月 1 日重置为 100。
-- **限速**：无有效驾照 25 km/h；有效 D/E/F 驾照 40 km/h；信用 <60 → 15 km/h；下课时段（默认工作日 11:40–12:10、17:20–17:50，后台可改）全员 ≤20 km/h；小雨/雨/雪 15 km/h、暴雨/大雨 12 km/h；多项取最小值。
-- **车辆健康**：健康分 = 胎压 35% + 电池健康 35% + 刹车 30%；刹车由用户评分。故障、维保、电池故障、胎压警告或健康分过低时车辆下架。
-- **实名/驾照/RFID 审核**：提交后 10 秒自动通过（测试 relay），后台仍可人工审核。
-- **车牌**：`福州·XXXXX`（其他城市同理），营运（黄→白渐变）7 成 / 私人（蓝→白渐变）3 成；私人车通过 RFID 通行证加入。
-
-## 四、技术栈
-
-- **SwiftUI**（iOS 17+，`NavigationStack`、`Charts`、`AsyncImage`、`PhotosPicker`）
-- **高德地图**：WKWebView + 高德 JS API 2.0。Key 与 securityJsCode 由后端环境变量保存，登录后通过 `GET /map/amap` 以 AES-256-GCM 密文下发，客户端用当前 Token 解密
-- **async/await + URLSession**，`Codable` 模型，MVVM（`AppState` 统一状态）
-- **Keychain** 持久化 Token（`TokenStore`）
-- HTTP 明文后端：`Info.plist` 中开启 ATS 例外（仅课程演示用）
-
-## 五、运行
-
-1. 先启动后端（详见 [`CampusEV-Backend/README.md`](CampusEV-Backend/README.md)）：
-   ```bash
-   cd CampusEV-Backend
-   export PATH="$HOME/tools/go/bin:$PATH" GOPROXY=https://goproxy.cn,direct
-   go run ./cmd/server      # 监听 :8088
-   ```
-2. 用 Xcode 打开根目录 `CampusEV.xcodeproj`
-3. Scheme 选 `CampusEV`，目标选 `iPhone 17`（iOS 27.3 模拟器）
-4. `Cmd + R`
-
-**测试账号**：手机号 `13812340721`，密码 `123456`（种子数据：校本部、余额 200、信用 100、已有一条生效 RFID 通行证 `E2A1B3C4D5`、未实名未驾照）
-登录页点击「获取验证码」后，服务端返回的验证码会自动填入，再点登录即可。
-
-截图见 `Docs/Screenshots/`（01–14）。
-
-### 调试参数（仅 DEBUG 构建）
-
-| 环境变量 | 作用 |
-|---|---|
-| `CAMPUS_TOKEN` | 启动时注入 Bearer Token，跳过登录 |
-| `CAMPUS_BASE_URL` | 覆盖接口地址，例如本地 `http://127.0.0.1:8088/dev-api` |
-| `CAMPUS_TAB` | 初始 Tab：0 首页 / 1 充电 / 2 车辆 / 3 订单 / 4 我的 |
-| `CAMPUS_OPEN` | 启动后自动打开页面：`wallet` / `pass` / `credit` / `realname` / `license` / `rfid` / `ride` / `swap` / `maintenance` / `fault` / `mine` |
-| `CAMPUS_SHOW_RIDE=1` | 等价打开「扫码用车」 |
-| `CAMPUS_DEMO=1` | 预置一个本地演示充电会话 |
-
-## 六、目录结构
-
+```bash
+cd CampusEV-Backend
 ```
-CampusEV/                         # 仓库根目录
+
+用 root 创建库和最小权限账号：
+
+```bash
+mysql -uroot -p < scripts/db_security.sql
+```
+
+新建本机 `.env`，不要提交这个文件。DSN 中如果含有 `&`，整行值用单引号包起来。
+
+```bash
+EV_DSN='ev_app:EvApp@2026@tcp(127.0.0.1:3306)/campus_ev?parseTime=true&charset=utf8mb4&loc=Local&multiStatements=true'
+EV_MIGRATE_DSN='ev_migrator:EvMigrate@2026@tcp(127.0.0.1:3306)/campus_ev?parseTime=true&charset=utf8mb4&loc=Local&multiStatements=true'
+EV_JWT_SECRET='please-change-to-a-long-random-secret-string'
+EV_PAY_LOCK_MINUTES=30
+EV_PORT=8088
+# 地图 Key 只放在环境变量里。未配置时充电页地图不可用，其余功能仍可运行。
+# AMAP_JS_KEY=
+# AMAP_SECURITY_JS_CODE=
+```
+
+启动：
+
+```bash
+go run ./cmd/server
+```
+
+服务监听 `http://127.0.0.1:8088`。健康检查：`GET /healthz`，返回 `code` 为 200、`data` 为 `up`。
+
+管理后台：`http://127.0.0.1:8088/admin`。
+
+更完整的环境变量、表结构和后台路由见 [`CampusEV-Backend/README.md`](CampusEV-Backend/README.md)。
+
+## 3. 运行 iOS 客户端
+
+1. 用 Xcode 打开仓库根目录的 `CampusEV.xcodeproj`
+2. Scheme 选择 `CampusEV`
+3. 目标选择 iPhone 17 模拟器
+4. 运行
+
+客户端默认访问云端接口。联调本机后端时，在 Scheme 的环境变量中加入：
+
+```text
+CAMPUS_BASE_URL=http://127.0.0.1:8088/dev-api
+```
+
+命令行编译：
+
+```bash
+xcodebuild -project CampusEV.xcodeproj -scheme CampusEV \
+  -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17' \
+  -configuration Debug build CODE_SIGNING_ALLOWED=NO
+```
+
+## 4. 账号
+
+| 用途 | 账号 | 密码 |
+|---|---|---|
+| App 登录，余额 200，信用 100 | `13812340721` | `123456` |
+| 其他测试用户 | `13800000001` 至 `13800000008` | `123456` |
+| 本地管理后台 | `admin` | `password` |
+
+登录页先获取验证码。演示环境会把验证码直接返回并自动填入，再登录即可。
+
+种子用户已有一张生效通行证，默认未完成实名和驾照。
+
+充值使用模拟收银台，渠道为微信、支付宝、校园卡，不会发起真实支付。
+
+## 5. 功能
+
+| 模块 | 说明 |
+|---|---|
+| 登录与注册 | 手机号、验证码、密码登录；注册时选择校区 |
+| 首页 | 校区切换、余额、信用分、天气调度、换电入口、附近站点、推荐车辆 |
+| 扫码用车 | 限速、附近车辆、开锁、骑行计费、还车、刹车评分、支付 |
+| 充电 | 高德地图显示充电站，选桩选车，开始充电，查看实时数据，结束并支付 |
+| 换电 | 选择可换车辆和换电柜，即时换电，查看记录 |
+| 车辆 | 当前校区车队、健康分、下架原因、车牌、参数、月租、里程 |
+| 钱包与卡包 | 余额、流水、模拟充值、次卡、指定车辆月租 |
+| 信用分 | 分数、规则、学习加分、信用记录 |
+| 实名、驾照、通行证 | 提交资料，约 10 秒自动审核，后台仍可人工处理 |
+| 私人车 | 通行证生效后添加或删除本人私人车 |
+| 故障申报 | 非月租用户提交故障并查看处理结果 |
+| 维保 | 月租用户预约、开始维修、完成维修、余额支付 |
+| 订单 | 充电订单和骑行订单的查询、结束、支付、取消 |
+| 管理后台 | 车辆、站点、订单、用户、审核、信用、换电、健康、天气等数据维护 |
+
+## 6. 业务规则
+
+- 系统包含两个校区。车辆、站点、骑行按当前校区过滤。可以骑出校园，还车站点必须与订单校区一致。
+- 空闲车辆有自己的经度和纬度。车可以停在站点内，也可以停在站点外。查询某站点附近车辆时，同时返回该站点车辆和站点外空闲车。还车后车辆坐标更新为还车站点坐标。
+- 扫码骑行按余额扣款：3 元含 20 分钟，超出后每 10 分钟 1 元，不足 10 分钟按 10 分钟计。骑行中应付金额超过余额时断电。余额不足不能新开锁。
+- 次卡不绑定车辆。月租绑定指定车辆，租期内不限时长。计费优先顺序为该车月租、次卡、余额。
+- 信用分满分 100。学习视频每日最多加 5 分、每月最多加 20 分。低于 60 分限速 15 km/h，低于 40 分不能骑行。每个学年 9 月 1 日重置为 100。
+- 当前限速取驾照、信用、下课时段和天气中的最小值。无有效驾照 25 km/h，有效 D/E/F 驾照 40 km/h。下课时段默认工作日 11:40–12:10、17:20–17:50，全员不超过 20 km/h。
+- 校园所在城市的天气由后端定时采集。小雨、雨、雪限速 15 km/h，暴雨、大雨限速 12 km/h。雨天优先推荐有雨棚的站点。
+- 车辆健康分 = 胎压 35% + 电池健康 35% + 刹车 30%。刹车由还车后的 1 至 5 星评分折算，没有评分时按 80 分。存在未处理故障、维保进行中、电池故障、胎压警告，或健康分低于 50 时，车辆下架。
+- 换电对象为本人私人车、月租车或当前骑行车辆。月租该车换电免费，其余从余额扣 2 元。
+- 维保仅对有效月租用户开放。状态依次为已预约、维修中、待支付、已完成，也可以取消。支付后复位胎压警告并提升电池健康。
+- 骑行或充电产生待支付订单后，车辆和该用户的新开单会被锁定。支付、手动取消或 30 分钟超时后释放。
+- 未登录和其他用户只能看到营运车。车主可以看到自己的私人车。
+- 实名、驾照和通行证在演示环境中提交约 10 秒后自动通过。
+- 车牌格式为城市加号码。营运车使用黄白渐变，私人车使用蓝白渐变。
+
+## 7. 地图
+
+充电页使用高德 JS API 显示站点。地图 Key 保存在后端环境变量中，登录后通过 `GET /dev-api/map/amap` 以 AES-256-GCM 密文返回，客户端用当前 Token 解密后再加载地图。接口响应中不包含明文 Key。
+
+## 8. 目录结构
+
+```text
+CampusEV/
 ├── CampusEV.xcodeproj
 ├── Info.plist
+├── README.md
 ├── Docs/
-├── CampusEV/                     # iOS 源码
+│   ├── 系统设计说明.md
+│   └── Screenshots/
+├── CampusEV/
 │   ├── CampusEVApp.swift
 │   ├── RootView.swift
-│   ├── Core/                     # APIClient / AppState / TokenStore / Theme
+│   ├── Core/            API 请求、登录态、Token、地图解密
 │   ├── Models/
 │   ├── Components/
-│   └── Features/                 # Auth / Home / Ride / Charging / …
-└── CampusEV-Backend/             # Go + MySQL 后端
-    ├── cmd/server/
-    ├── internal/
-    ├── migrations/
-    ├── web/                      # /admin 管理后台
+│   └── Features/        登录、首页、骑行、充电、换电、车辆、订单、维保、我的
+└── CampusEV-Backend/
+    ├── cmd/server/      服务入口
+    ├── internal/api/    /dev-api
+    ├── internal/biz/    计费、限速、健康、换电、天气
+    ├── internal/admin/  /admin
+    ├── internal/db/     迁移与种子数据
+    ├── migrations/      schema.sql
+    ├── web/             后台模板与样式
+    ├── scripts/smoke.sh
+    ├── docs/API.md
     └── README.md
 ```
 
-## 七、注意事项
+## 9. 测试
 
-- 后端是 HTTP 明文，正式上线需换 HTTPS 并关闭 ATS 例外
-- 验证码由接口直接返回、10 秒自动审核、模拟支付均为课程演示设计
-- 高德地图依赖网络（Web JS API 2.0），首次加载需联网；模拟器无法访问网络时地图卡片只显示占位背景
-- 开始充电 / 结束充电 / 支付 / 骑行开锁与还车 / 购卡 / 月租都是真实写操作，演示时会产生数据
+后端冒烟测试会读取 `CampusEV-Backend/.env`，并删除后重建本地 `campus_ev` 库。请只在本地库执行。
 
-## 八、V3 迭代（F1–F5）
+```bash
+cd CampusEV-Backend
+go test ./internal/biz ./internal/db
+chmod +x scripts/smoke.sh
+./scripts/smoke.sh
+```
 
-- **F1 待支付订单锁定**：骑行/充电待支付订单会锁定车辆并阻止该用户新开单；订单页/骑行页显示锁定时间与「取消订单」（支付成功、手动取消、30 分钟超时自动释放）。
-- **F2 维保仅限月租用户**：`getInfo.hasMonthlyRent` 控制入口；非月租用户「我的/首页/车辆详情」显示「故障申报」而非维保；维保页对非月租显示锁定引导。
-- **F3 故障申报**：普通扫码/月卡用户新页面 `Features/Fault/FaultReportView.swift`（列表 + 新建表单）；月租用户后端拒绝并提示走维保。
-- **F4 私人车可见性**：后端按 token 过滤，只返回营运车 + 本人私人车；匿名/其他用户不可见。
-- **F5 注册模块**：登录页「立即注册」→ `RegisterView`（手机号、注册验证码、密码、校区 Picker，注册后自动登录）。
-- 调试入口新增 `CAMPUS_OPEN=fault` / `CAMPUS_OPEN=register`。
-- 截图新增：`15-故障申报.png`、`16-注册账号.png`、`17-待支付锁定.png`。
+脚本覆盖登录、注册、校区、钱包、卡券、信用、实名、驾照、通行证、充电、骑行、换电、维保、地图密文和管理后台页面。通过时最后一行是 `全部冒烟测试通过 ✓`。
 
-## 九、V5 迭代（换电 / 雨天调度 / 健康维保）
+## 10. 调试参数
 
-- **换电柜**：校园换电柜即时换电。本人私人车、月租车或当前骑行车辆可换；月租该车免费，其余从余额扣 2 元。入口：首页调度卡、充电页、车辆详情、我的。
-- **下雨天调度**：福州天气由后端实时采集。小雨/雨/雪时全员限速 15 km/h，暴雨/大雨 12 km/h，并与驾照、信用、下课时段取最小值。雨天优先推荐有雨棚站点取还车。
-- **车辆健康分**：胎压 35% + 电池健康 35% + 刹车 30%。刹车由用户还车后 1–5 星评分折算；无评分默认 80。未处理故障、维保进行中、电池故障、胎压警告或健康分低于 50 的车辆自动下架。
-- **维保闭环**：月租用户预约 → 开始维修 → 维修完成 → 余额支付。支付后复位胎压警告、提升电池健康并写入刹车复检。
-- 调试入口新增 `CAMPUS_OPEN=swap` / `CAMPUS_OPEN=maintenance`。
+以下环境变量只在 Debug 构建中生效。
+
+| 环境变量 | 作用 |
+|---|---|
+| `CAMPUS_TOKEN` | 启动时写入 Bearer Token，跳过登录页 |
+| `CAMPUS_BASE_URL` | 覆盖接口地址 |
+| `CAMPUS_TAB` | 初始 Tab：0 首页，1 充电，2 车辆，3 订单，4 我的 |
+| `CAMPUS_OPEN` | 启动后打开指定页面：`wallet`、`pass`、`credit`、`realname`、`license`、`rfid`、`ride`、`swap`、`maintenance`、`fault`、`register`、`mine` |
+| `CAMPUS_SHOW_RIDE` | 设为 `1` 时打开扫码用车 |
+| `CAMPUS_DEMO` | 设为 `1` 时预置一个本地演示充电会话 |
+
+## 11. 截图
+
+截图位于 `Docs/Screenshots/`。
+
+| 文件 | 页面 |
+|---|---|
+| `01-登录页.png` | 登录 |
+| `02-首页.png` | 首页 |
+| `03-充电服务.png` | 充电 |
+| `04-校园车辆.png` | 车辆 |
+| `05-我的订单.png` | 订单 |
+| `06-我的.png` | 我的 |
+| `07-扫码用车.png` | 扫码用车 |
+| `08-管理后台.png` | 管理后台 |
+| `09-我的钱包.png` | 钱包 |
+| `10-我的卡包.png` | 卡包 |
+| `11-信用分.png` | 信用分 |
+| `12-实名认证.png` | 实名 |
+| `13-驾驶证.png` | 驾照 |
+| `14-校园通行证.png` | 通行证 |
+| `15-故障申报.png` | 故障申报 |
+| `16-注册账号.png` | 注册 |
+| `17-待支付锁定.png` | 待支付锁定 |
+| `18-后台车辆管理.png` | 后台车辆列表 |
+| `19-后台车辆编辑.png` | 后台车辆编辑 |
+| `20-后台订单管理.png` | 后台订单 |
+
+## 12. 说明
+
+- 云端接口使用 HTTPS。本机联调使用 HTTP，工程里保留了 ATS 例外，便于模拟器访问本地后端。
+- 验证码直接返回、审核自动通过、模拟支付，都是课程演示用的设计。
+- 高德地图需要联网。地图 Key 未配置或解密失败时，充电页显示地图暂不可用。
+- 开始充电、结束充电、支付、开锁、还车、购卡和月租都会写入真实数据。
+- 本地管理后台账号写在文档中的是演示占位。部署环境的后台密码由服务器环境变量单独配置。
