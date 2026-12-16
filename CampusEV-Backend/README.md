@@ -108,6 +108,8 @@ go run ./cmd/server
 
 业务集合与原来的 41 张表一一对应，另有 `counters` 和 `ev_schema_flag`。金额、信用分、订单状态等约束写在集合的 JSON Schema 校验器里，例如余额 `>= 0`、信用分 `0～100`、刹车评分 `1～5`。唯一约束和联合索引在启动迁移里创建。
 
+MongoDB 没有 `FOREIGN KEY`。关联编号按逻辑外键维护：写入时检查父记录存在，删除父记录时若仍被子记录引用则拒绝。启动种子结束后会扫描全部逻辑外键，发现连不上的编号就停止启动。`scripts/mongo_tests.sh` 会做孤儿检查、`$lookup` 连接查询，并确认写入路径拒绝不存在的用户。
+
 种子数据包括学校、校区、充电站、60 辆车、换电柜、卡券、信用规则、学习视频和一张演示通行证。演示学校 id 仍是 1，名称仍是 `阳光学院`；校区 id 1、2 保留，其中 id 1 的名称包含 `校本部`。其余课程补数使用“合作院校”“扩展校区”这类名称。
 
 课程脚本：
@@ -125,7 +127,7 @@ bash scripts/restore.sh
 | 脚本 | 作用 |
 |---|---|
 | `scripts/mongo_users.js` | 创建 `ev_app`（读写）、`ev_migrator`（库管理）、`ev_reader`（只读） |
-| `scripts/mongo_tests.sh` | 检查每集合至少 20 条、校验器拒绝、唯一索引、`explain` |
+| `scripts/mongo_tests.sh` | 检查每集合至少 20 条、校验器拒绝、唯一索引、`explain`、逻辑外键和连接查询 |
 | `scripts/mongo_perm_demo.sh` | 在临时 `--auth` 实例上演示只读账号写入被拒绝 |
 | `scripts/redis_acl.sh` | 创建 Redis 只读用户，并确认 `SET` 被拒绝 |
 | `scripts/backup.sh` | `mongodump` 后打包到 `backups/` |

@@ -54,11 +54,12 @@ func WalletRecharge(db *store.DB, uid int64, amount float64, channel string) (ba
 		if e != nil {
 			return e
 		}
-		if _, e = db.C("ev_wallet_txn").InsertOne(ctx, bson.M{
+		txn := bson.M{
 			"_id": id, "id": id, "txn_no": txnNo, "user_id": uid, "txn_type": 1,
 			"amount": amount, "balance_before": before, "balance_after": after,
 			"channel": channel, "ref_type": "", "remark": "余额充值", "create_time": now,
-		}); e != nil {
+		}
+		if e = db.InsertCtx(ctx, "ev_wallet_txn", txn); e != nil {
 			return e
 		}
 		_, e = db.C("ev_wallet").UpdateOne(ctx, bson.M{"user_id": uid}, bson.M{"$set": bson.M{"balance": after, "updated_at": now}})
@@ -96,11 +97,12 @@ func WalletDeduct(db *store.DB, uid int64, amount float64, refType string, refID
 		if err != nil {
 			return err
 		}
-		if _, err = db.C("ev_wallet_txn").InsertOne(ctx, bson.M{
+		txn := bson.M{
 			"_id": id, "id": id, "txn_no": txnNo, "user_id": uid, "txn_type": 2,
 			"amount": -amount, "balance_before": before, "balance_after": after,
 			"channel": "SYSTEM", "ref_type": refType, "ref_id": refID, "remark": remark, "create_time": now,
-		}); err != nil {
+		}
+		if err = db.InsertCtx(ctx, "ev_wallet_txn", txn); err != nil {
 			return err
 		}
 		_, err = db.C("ev_wallet").UpdateOne(ctx, bson.M{"user_id": uid, "balance": bson.M{"$gte": amount}}, bson.M{"$set": bson.M{"balance": after, "updated_at": now}})

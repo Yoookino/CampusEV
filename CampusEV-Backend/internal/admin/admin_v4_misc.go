@@ -90,7 +90,10 @@ func (a *Admin) FaultReportDelete(w http.ResponseWriter, r *http.Request) {
 	if doc := a.one("ev_fault_report", bson.M{"id": id64(r.FormValue("id"))}); doc != nil {
 		carID = di(doc, "car_id")
 	}
-	_, _ = a.DB.DeleteOne("ev_fault_report", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_fault_report", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/fault-reports", "删除失败："+err.Error(), false)
+		return
+	}
 	if carID > 0 {
 		biz.SyncVehicleOpsStatus(a.DB, carID)
 	}
@@ -144,7 +147,7 @@ func (a *Admin) CreditRulesList(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/credit/rules/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/credit/rules/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "code")), h(ds(doc, "name")), h(labels.CreditCategory(int(di(doc, "category")))), h(strconv.FormatInt(di(doc, "points"), 10)), h(strconv.FormatInt(di(doc, "enabled"), 10))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "code")), h(ds(doc, "name")), h(labels.CreditCategory(int(di(doc, "category")))), h(strconv.FormatInt(di(doc, "points"), 10)), h(strconv.FormatInt(di(doc, "enabled"), 10))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -209,7 +212,10 @@ func (a *Admin) CreditRuleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_credit_rule", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_credit_rule", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/credit/rules", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/credit/rules", "已删除", true)
 }
 
@@ -229,7 +235,7 @@ func (a *Admin) CreditVideosList(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/credit/videos/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/credit/video/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "title")), h(strconv.FormatInt(di(doc, "duration_sec"), 10)), h(strconv.FormatInt(di(doc, "points"), 10)), h(strconv.FormatInt(di(doc, "enabled"), 10)), h(strconv.FormatInt(di(doc, "sort"), 10))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "title")), h(strconv.FormatInt(di(doc, "duration_sec"), 10)), h(strconv.FormatInt(di(doc, "points"), 10)), h(strconv.FormatInt(di(doc, "enabled"), 10)), h(strconv.FormatInt(di(doc, "sort"), 10))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -352,7 +358,10 @@ func (a *Admin) RFIDPassDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_rfid_pass", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_rfid_pass", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/rfid", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/rfid", "已删除", true)
 }
 
@@ -451,7 +460,10 @@ func (a *Admin) PrivateVehicleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_private_vehicle", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_private_vehicle", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/private-vehicles", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/private-vehicles", "已删除", true)
 }
 
@@ -492,7 +504,10 @@ func (a *Admin) CampusDelete(w http.ResponseWriter, r *http.Request) {
 		redirectList(w, r, "/admin/campuses", "该校区仍有车辆/站点/用户，无法删除", false)
 		return
 	}
-	_, _ = a.DB.DeleteOne("ev_campus", bson.M{"id": id})
+	if _, err := a.DB.DeleteOne("ev_campus", bson.M{"id": id}); err != nil {
+		redirectList(w, r, "/admin/campuses", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/campuses", "已删除", true)
 }
 
@@ -598,11 +613,12 @@ func (a *Admin) WalletAdjust(w http.ResponseWriter, r *http.Request) {
 		if e != nil {
 			return e
 		}
-		if _, e = a.DB.C("ev_wallet_txn").InsertOne(ctx, bson.M{
+		txn := bson.M{
 			"_id": id, "id": id, "txn_no": fmt.Sprintf("WA%d", now.UnixNano()), "user_id": uid.Int64, "txn_type": 4,
 			"amount": amount, "balance_before": before, "balance_after": after, "channel": "ADMIN",
 			"remark": r.FormValue("remark"), "create_time": now,
-		}); e != nil {
+		}
+		if e = a.DB.InsertCtx(ctx, "ev_wallet_txn", txn); e != nil {
 			return e
 		}
 		_, e = a.DB.C("ev_wallet").UpdateOne(ctx, bson.M{"user_id": uid.Int64}, bson.M{"$set": bson.M{"balance": after, "updated_at": now}})
@@ -620,7 +636,10 @@ func (a *Admin) RealnameDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_realname", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_realname", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/realname", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/realname", "已删除", true)
 }
 
@@ -629,7 +648,10 @@ func (a *Admin) LicenseDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_driver_license", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_driver_license", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/license", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/license", "已删除", true)
 }
 
@@ -649,7 +671,7 @@ func (a *Admin) CityList(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/cities/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/cities/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "code")), h(ds(doc, "name")), h(ds(doc, "province"))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "code")), h(ds(doc, "name")), h(ds(doc, "province"))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -704,7 +726,10 @@ func (a *Admin) CityDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_city", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_city", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/cities", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/cities", "已删除", true)
 }
 
@@ -795,7 +820,10 @@ func (a *Admin) WeatherDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_weather", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_weather", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/weather", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/weather", "已删除", true)
 }
 
@@ -885,6 +913,9 @@ func (a *Admin) HomePileDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_home_pile", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_home_pile", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/home-piles", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/home-piles", "已删除", true)
 }

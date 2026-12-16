@@ -128,8 +128,14 @@ func (a *Admin) SwapCabinetDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = r.ParseForm()
 	id := id64(r.FormValue("id"))
-	_, _ = a.DB.SetMany("ev_battery", bson.M{"cabinet_id": id}, bson.M{"cabinet_id": nil})
-	_, _ = a.DB.DeleteOne("ev_swap_cabinet", bson.M{"id": id})
+	if _, err := a.DB.SetMany("ev_battery", bson.M{"cabinet_id": id}, bson.M{"cabinet_id": nil}); err != nil {
+		redirectList(w, r, "/admin/swap-cabinets", "删除失败："+err.Error(), false)
+		return
+	}
+	if _, err := a.DB.DeleteOne("ev_swap_cabinet", bson.M{"id": id}); err != nil {
+		redirectList(w, r, "/admin/swap-cabinets", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/swap-cabinets", "已删除", true)
 }
 

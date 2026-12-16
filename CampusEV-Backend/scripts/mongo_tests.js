@@ -82,6 +82,111 @@ printjson(cdb.ev_vehicle.aggregate([
   { $sort: { _id: 1 } }
 ]).toArray());
 
+print("== 参照完整性：逻辑外键都能连上 ==");
+const refs = [
+  ["ev_campus", "school_id", "ev_school", "id", false],
+  ["sys_user", "school_id", "ev_school", "id", false],
+  ["sys_user", "campus_id", "ev_campus", "id", false],
+  ["ev_station", "campus_id", "ev_campus", "id", false],
+  ["ev_pile", "station_id", "ev_station", "station_id", false],
+  ["ev_vehicle", "campus_id", "ev_campus", "id", false],
+  ["ev_vehicle", "current_station_id", "ev_station", "station_id", true],
+  ["ev_vehicle", "rent_user_id", "sys_user", "user_id", true],
+  ["ev_vehicle", "owner_user_id", "sys_user", "user_id", true],
+  ["ev_swap_cabinet", "campus_id", "ev_campus", "id", false],
+  ["ev_swap_cabinet", "station_id", "ev_station", "station_id", true],
+  ["ev_battery", "vehicle_id", "ev_vehicle", "car_id", true],
+  ["ev_battery", "station_id", "ev_station", "station_id", true],
+  ["ev_battery", "cabinet_id", "ev_swap_cabinet", "id", true],
+  ["ev_battery_swap", "user_id", "sys_user", "user_id", false],
+  ["ev_battery_swap", "vehicle_id", "ev_vehicle", "car_id", false],
+  ["ev_battery_swap", "old_battery_id", "ev_battery", "battery_id", false],
+  ["ev_battery_swap", "new_battery_id", "ev_battery", "battery_id", false],
+  ["ev_battery_swap", "station_id", "ev_station", "station_id", false],
+  ["ev_battery_swap", "cabinet_id", "ev_swap_cabinet", "id", true],
+  ["ev_brake_rating", "user_id", "sys_user", "user_id", false],
+  ["ev_brake_rating", "car_id", "ev_vehicle", "car_id", false],
+  ["ev_brake_rating", "ride_id", "ev_ride_order", "ride_id", false],
+  ["ev_charging_order", "user_id", "sys_user", "user_id", false],
+  ["ev_charging_order", "car_id", "ev_vehicle", "car_id", false],
+  ["ev_charging_order", "station_id", "ev_station", "station_id", false],
+  ["ev_charging_order", "pile_id", "ev_pile", "pile_id", false],
+  ["ev_ride_order", "user_id", "sys_user", "user_id", false],
+  ["ev_ride_order", "car_id", "ev_vehicle", "car_id", false],
+  ["ev_ride_order", "campus_id", "ev_campus", "id", false],
+  ["ev_ride_order", "start_station_id", "ev_station", "station_id", true],
+  ["ev_ride_order", "end_station_id", "ev_station", "station_id", true],
+  ["ev_ride_order", "user_pass_id", "ev_user_pass", "id", true],
+  ["ev_wallet", "user_id", "sys_user", "user_id", false],
+  ["ev_wallet_txn", "user_id", "sys_user", "user_id", false],
+  ["ev_user_pass", "user_id", "sys_user", "user_id", false],
+  ["ev_user_pass", "product_id", "ev_pass_product", "id", true],
+  ["ev_user_pass", "vehicle_id", "ev_vehicle", "car_id", true],
+  ["ev_pass_usage", "user_id", "sys_user", "user_id", false],
+  ["ev_pass_usage", "user_pass_id", "ev_user_pass", "id", false],
+  ["ev_pass_usage", "ride_id", "ev_ride_order", "ride_id", false],
+  ["ev_credit_account", "user_id", "sys_user", "user_id", false],
+  ["ev_credit_log", "user_id", "sys_user", "user_id", false],
+  ["ev_learning_record", "user_id", "sys_user", "user_id", false],
+  ["ev_learning_record", "video_id", "ev_learning_video", "id", false],
+  ["ev_realname", "user_id", "sys_user", "user_id", false],
+  ["ev_realname", "school_id", "ev_school", "id", false],
+  ["ev_realname", "campus_id", "ev_campus", "id", false],
+  ["ev_driver_license", "user_id", "sys_user", "user_id", false],
+  ["ev_rfid_pass", "user_id", "sys_user", "user_id", false],
+  ["ev_private_vehicle", "user_id", "sys_user", "user_id", false],
+  ["ev_private_vehicle", "rfid_pass_id", "ev_rfid_pass", "id", false],
+  ["ev_rfid_access_log", "pass_id", "ev_rfid_pass", "id", false],
+  ["ev_rfid_access_log", "campus_id", "ev_campus", "id", false],
+  ["ev_speed_period", "campus_id", "ev_campus", "id", true],
+  ["ev_car_mileage", "car_id", "ev_vehicle", "car_id", false],
+  ["ev_maintenance_plan", "station_id", "ev_maintenance_station", "id", false],
+  ["ev_maintenance_appointment", "user_id", "sys_user", "user_id", false],
+  ["ev_maintenance_appointment", "car_id", "ev_vehicle", "car_id", false],
+  ["ev_maintenance_appointment", "station_id", "ev_maintenance_station", "id", false],
+  ["ev_maintenance_appointment", "plan_id", "ev_maintenance_plan", "id", true],
+  ["ev_tire_pressure", "car_id", "ev_vehicle", "car_id", false],
+  ["ev_home_pile", "user_id", "sys_user", "user_id", false],
+  ["ev_home_pile_share", "home_pile_id", "ev_home_pile", "id", false],
+  ["ev_home_pile_share", "owner_user_id", "sys_user", "user_id", false],
+  ["ev_order_lock", "user_id", "sys_user", "user_id", false],
+  ["ev_order_lock", "vehicle_id", "ev_vehicle", "car_id", false],
+  ["ev_fault_report", "user_id", "sys_user", "user_id", false],
+  ["ev_fault_report", "car_id", "ev_vehicle", "car_id", false]
+];
+let orphans = 0;
+refs.forEach(function (rule) {
+  const parentIds = {};
+  cdb.getCollection(rule[2]).distinct(rule[3]).forEach(function (id) { parentIds[String(id)] = true; });
+  cdb.getCollection(rule[0]).find({}, {[rule[1]]: 1}).forEach(function (doc) {
+    const value = doc[rule[1]];
+    if (rule[4] && (value === null || value === undefined || value === 0 || value === Long(0))) return;
+    if (!parentIds[String(value)]) orphans += 1;
+  });
+});
+check("logical references resolve", orphans === 0, "orphans=" + orphans);
+
+print("== 连接查询 ==");
+const joined = cdb.ev_ride_order.aggregate([
+  { $match: { user_id: 1 } },
+  { $lookup: { from: "sys_user", localField: "user_id", foreignField: "user_id", as: "user" } },
+  { $lookup: { from: "ev_vehicle", localField: "car_id", foreignField: "car_id", as: "car" } },
+  { $lookup: { from: "ev_campus", localField: "campus_id", foreignField: "id", as: "campus" } },
+  { $limit: 3 }
+]).toArray();
+const joinOK = joined.length > 0 && joined.every(function (row) {
+  return row.user.length === 1 && row.car.length === 1 && row.campus.length === 1;
+});
+check("ride joins user vehicle campus", joinOK, "rows=" + joined.length);
+printjson(joined.map(function (row) {
+  return {
+    ride_id: row.ride_id,
+    user: row.user[0] && row.user[0].phonenumber,
+    car: row.car[0] && row.car[0].license_tag,
+    campus: row.campus[0] && row.campus[0].name
+  };
+}));
+
 print("== Redis 付款锁键约定 ==");
 print("pay:wallet:{uid}  pay:{kind}:{orderId}  lock:vehicle:{id}  sms:{phone}");
 
