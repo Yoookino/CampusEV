@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"time"
@@ -53,7 +54,14 @@ func (d *DB) Count(coll string, filter bson.M) (int64, error) {
 }
 
 func (d *DB) Insert(coll string, doc bson.M) error {
-	_, err := d.C(coll).InsertOne(d.Ctx(), doc)
+	return d.InsertCtx(d.Ctx(), coll, doc)
+}
+
+func (d *DB) InsertCtx(ctx context.Context, coll string, doc bson.M) error {
+	if err := d.CheckRefs(ctx, coll, doc); err != nil {
+		return err
+	}
+	_, err := d.C(coll).InsertOne(ctx, doc)
 	return err
 }
 
@@ -73,6 +81,9 @@ func (d *DB) InsertAuto(coll, idKey string, doc bson.M) (int64, error) {
 }
 
 func (d *DB) Set(coll string, filter, fields bson.M) (int64, error) {
+	if err := d.checkUpdatedRefs(d.Ctx(), coll, filter, fields); err != nil {
+		return 0, err
+	}
 	res, err := d.C(coll).UpdateOne(d.Ctx(), filter, bson.M{"$set": fields})
 	if err != nil {
 		return 0, err
@@ -81,6 +92,9 @@ func (d *DB) Set(coll string, filter, fields bson.M) (int64, error) {
 }
 
 func (d *DB) SetMany(coll string, filter, fields bson.M) (int64, error) {
+	if err := d.checkUpdatedRefs(d.Ctx(), coll, filter, fields); err != nil {
+		return 0, err
+	}
 	res, err := d.C(coll).UpdateMany(d.Ctx(), filter, bson.M{"$set": fields})
 	if err != nil {
 		return 0, err
@@ -89,6 +103,9 @@ func (d *DB) SetMany(coll string, filter, fields bson.M) (int64, error) {
 }
 
 func (d *DB) DeleteOne(coll string, filter bson.M) (int64, error) {
+	if err := d.checkDeleteRefs(d.Ctx(), coll, filter); err != nil {
+		return 0, err
+	}
 	res, err := d.C(coll).DeleteOne(d.Ctx(), filter)
 	if err != nil {
 		return 0, err
@@ -97,6 +114,9 @@ func (d *DB) DeleteOne(coll string, filter bson.M) (int64, error) {
 }
 
 func (d *DB) DeleteMany(coll string, filter bson.M) (int64, error) {
+	if err := d.checkDeleteRefs(d.Ctx(), coll, filter); err != nil {
+		return 0, err
+	}
 	res, err := d.C(coll).DeleteMany(d.Ctx(), filter)
 	if err != nil {
 		return 0, err
@@ -110,6 +130,9 @@ func (d *DB) Inc(coll string, filter bson.M, field string, delta float64) error 
 }
 
 func (d *DB) SetIf(coll string, filter, fields bson.M) (int64, error) {
+	if err := d.checkUpdatedRefs(d.Ctx(), coll, filter, fields); err != nil {
+		return 0, err
+	}
 	res, err := d.C(coll).UpdateOne(d.Ctx(), filter, bson.M{"$set": fields})
 	if err != nil {
 		return 0, err

@@ -305,9 +305,19 @@ func padRelated(db *store.DB, users []bson.M, now time.Time) error {
 	}); err != nil {
 		return err
 	}
+	rides, _ := db.Find("ev_ride_order", bson.M{}, bson.D{{Key: "ride_id", Value: 1}}, 0, 0)
 	if err := padUntil(db, "ev_order_lock", "id", func(id int64) bson.M {
+		rideID := id
+		carID := int64(1 + id%60)
+		userID := uid(int(id))
+		if len(rides) > 0 {
+			ride := rides[int(id-1)%len(rides)]
+			rideID = store.Int64(ride, "ride_id")
+			carID = store.Int64(ride, "car_id")
+			userID = store.Int64(ride, "user_id")
+		}
 		return bson.M{
-			"user_id": uid(int(id)), "vehicle_id": int64(1 + id%60), "order_type": "ride", "order_id": id,
+			"user_id": userID, "vehicle_id": carID, "order_type": "ride", "order_id": rideID,
 			"locked_at": now.Add(-time.Duration(id) * time.Minute), "expire_at": now.Add(-time.Duration(id) * time.Minute),
 			"status": 0, "release_reason": "seed", "release_time": now,
 		}
@@ -324,13 +334,47 @@ func padRelated(db *store.DB, users []bson.M, now time.Time) error {
 	}); err != nil {
 		return err
 	}
-	if err := padUntil(db, "ev_brake_rating", "id", func(id int64) bson.M {
-		return bson.M{
-			"user_id": uid(int(id)), "car_id": int64(1 + id%60), "ride_id": 1000 + id,
-			"score": 1 + int(id%5), "comment": "课程补齐刹车评分", "create_time": now,
-		}
-	}); err != nil {
+	if err := padBrakeRatings(db, now); err != nil {
 		return err
+	}
+	return nil
+}
+
+func padBrakeRatings(db *store.DB, now time.Time) error {
+	n, err := db.Count("ev_brake_rating", bson.M{})
+	if err != nil {
+		return err
+	}
+	rides, err := db.Find("ev_ride_order", bson.M{}, bson.D{{Key: "ride_id", Value: 1}}, 0, 0)
+	if err != nil {
+		return err
+	}
+	rated := map[int64]bool{}
+	existing, _ := db.Find("ev_brake_rating", bson.M{}, nil, 0, 0)
+	for _, row := range existing {
+		rated[store.Int64(row, "ride_id")] = true
+	}
+	for n < courseMinDocs {
+		var ride bson.M
+		for _, item := range rides {
+			if !rated[store.Int64(item, "ride_id")] {
+				ride = item
+				break
+			}
+		}
+		if ride == nil {
+			return fmt.Errorf("刹车评分无法补齐：没有可关联的骑行订单")
+		}
+		id := nextSeedID(db, "ev_brake_rating", "id")
+		rideID := store.Int64(ride, "ride_id")
+		if err := insertID(db, "ev_brake_rating", "id", id, bson.M{
+			"user_id": store.Int64(ride, "user_id"), "car_id": store.Int64(ride, "car_id"), "ride_id": rideID,
+			"score": 1 + int(id%5), "comment": "课程补齐刹车评分", "create_time": now,
+		}); err != nil {
+			return err
+		}
+		rated[rideID] = true
+		n++
 	}
 	return nil
 }

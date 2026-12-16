@@ -20,18 +20,27 @@ func Seed(db *store.DB) error {
 		return err
 	}
 	if n > 0 {
-		return seedSupplement(db)
+		if err := seedSupplement(db); err != nil {
+			return err
+		}
+	} else {
+		if err := seedAll(db); err != nil {
+			return err
+		}
+		if err := backfillMedia(db); err != nil {
+			return err
+		}
+		if err := seedV5(db); err != nil {
+			return err
+		}
+		if err := padCourseData(db); err != nil {
+			return err
+		}
 	}
-	if err := seedAll(db); err != nil {
+	if err := repairRefs(db); err != nil {
 		return err
 	}
-	if err := backfillMedia(db); err != nil {
-		return err
-	}
-	if err := seedV5(db); err != nil {
-		return err
-	}
-	return padCourseData(db)
+	return db.AuditRefs()
 }
 
 func seedSupplement(db *store.DB) error {
@@ -596,7 +605,7 @@ func seedAll(db *store.DB) error {
 			"drive_type": "后轮驱动", "conductor": 1700 + rng.Intn(200), "wheelbase": 1200 + rng.Intn(100),
 			"curb_weight": 55 + rng.Intn(15), "trunk_volume": 20, "the_brand_of_the_vehicle": b.brand,
 			"unique_identification_of_the_vehicle": fmt.Sprintf("UID-%d", i),
-			"image_paths": []string{media.BrandImage(b.brand)}, "status": status, "current_station_id": curStation,
+			"image_paths":                          []string{media.BrandImage(b.brand)}, "status": status, "current_station_id": curStation,
 			"longitude": lon, "latitude": lat, "campus_id": campusID, "plate_city": "福州", "plate_nature": plateNature,
 			"monthly_rent_price": rentPrice, "condition_label": condLabel, "owner_user_id": owner, "remark": "",
 			"rent_user_id": nil, "rent_expire_time": nil, "health_score": 80, "health_label": "良好",

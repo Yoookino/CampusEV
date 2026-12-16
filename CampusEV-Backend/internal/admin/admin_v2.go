@@ -54,7 +54,7 @@ func (a *Admin) AdminRealname(w http.ResponseWriter, r *http.Request) {
 <form class="inline" method="POST" action="/admin/realname/%d/review"><input type="hidden" name="action" value="reject"><input name="reason" placeholder="原因"><button class="btn btn-sm btn-danger">驳回</button></form>`, id, id)
 		acts += deleteConfirmForm("/admin/realname/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(a.phoneOf(di(doc, "user_id"))), h(ds(doc, "real_name")), h(ds(doc, "student_no")), template.HTML(imgs), h(labels.RealNameStatus(int(di(doc, "status")))), h(docTime(doc, "create_time"))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(a.phoneOf(di(doc, "user_id"))), h(ds(doc, "real_name")), h(ds(doc, "student_no")), template.HTML(imgs), h(labels.RealNameStatus(int(di(doc, "status")))), h(docTime(doc, "create_time"))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -94,7 +94,7 @@ func (a *Admin) AdminLicense(w http.ResponseWriter, r *http.Request) {
 <form class="inline" method="POST" action="/admin/license/%d/review"><input type="hidden" name="action" value="reject"><button class="btn btn-sm btn-danger">驳回</button></form>`, id, id)
 		acts += deleteConfirmForm("/admin/license/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(a.phoneOf(di(doc, "user_id"))), h(ds(doc, "license_class")), h(ds(doc, "license_no")), h(docDate(doc, "valid_until")), adminImgLink(ds(doc, "image_path")), h(labels.LicenseStatus(int(di(doc, "status"))))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(a.phoneOf(di(doc, "user_id"))), h(ds(doc, "license_class")), h(ds(doc, "license_no")), h(docDate(doc, "valid_until")), adminImgLink(ds(doc, "image_path")), h(labels.LicenseStatus(int(di(doc, "status"))))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -179,7 +179,7 @@ func (a *Admin) AdminPassProducts(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/pass-products/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/pass-products/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(strconv.FormatInt(di(doc, "count"), 10)), h(strconv.FormatInt(di(doc, "valid_days"), 10)), h(fmt.Sprintf("%.2f", df(doc, "price"))), h(ds(doc, "description")), h(en), h(strconv.FormatInt(di(doc, "sort"), 10))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(strconv.FormatInt(di(doc, "count"), 10)), h(strconv.FormatInt(di(doc, "valid_days"), 10)), h(fmt.Sprintf("%.2f", df(doc, "price"))), h(ds(doc, "description")), h(en), h(strconv.FormatInt(di(doc, "sort"), 10))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -224,7 +224,10 @@ func (a *Admin) AdminPassProductDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_pass_product", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_pass_product", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/pass-products", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/pass-products", "已删除", true)
 }
 
@@ -322,7 +325,10 @@ func (a *Admin) AdminCreditVideoDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_learning_video", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_learning_video", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/credit/videos", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/credit/videos", "已删除", true)
 }
 
@@ -346,7 +352,7 @@ func (a *Admin) AdminRFID(w http.ResponseWriter, r *http.Request) {
 		acts += fmt.Sprintf(`<form class="inline" method="POST" action="/admin/rfid/review"><input type="hidden" name="id" value="%d"><input type="hidden" name="action" value="reject"><button class="btn btn-sm btn-danger">驳回</button></form>`, id)
 		acts += fmt.Sprintf(`<form class="inline" method="POST" action="/admin/rfid/review"><input type="hidden" name="id" value="%d"><input type="hidden" name="action" value="lost"><button class="btn btn-sm btn-secondary">挂失</button></form>`, id)
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "pass_no")), h(a.phoneOf(di(doc, "user_id"))), h(labels.RFIDPassStatus(int(di(doc, "status")))), h(ds(doc, "remark")), h(docTime(doc, "issued_at"))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "pass_no")), h(a.phoneOf(di(doc, "user_id"))), h(labels.RFIDPassStatus(int(di(doc, "status")))), h(ds(doc, "remark")), h(docTime(doc, "issued_at"))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -388,7 +394,7 @@ func (a *Admin) AdminCampuses(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/campuses/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/campuses/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(ds(doc, "address")), h(fmt.Sprintf("%.6f", df(doc, "longitude"))), h(fmt.Sprintf("%.6f", df(doc, "latitude")))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(ds(doc, "address")), h(fmt.Sprintf("%.6f", df(doc, "longitude"))), h(fmt.Sprintf("%.6f", df(doc, "latitude")))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -452,7 +458,7 @@ func (a *Admin) AdminSpeedPeriods(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/speed-periods/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/speed-periods/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(campus), h(ds(doc, "days_of_week")), h(docClock(doc, "start_time")), h(docClock(doc, "end_time")), h(strconv.FormatInt(di(doc, "max_speed"), 10)), h(strconv.FormatInt(di(doc, "enabled"), 10))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(campus), h(ds(doc, "days_of_week")), h(docClock(doc, "start_time")), h(docClock(doc, "end_time")), h(strconv.FormatInt(di(doc, "max_speed"), 10)), h(strconv.FormatInt(di(doc, "enabled"), 10))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -507,6 +513,9 @@ func (a *Admin) AdminSpeedPeriodDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_speed_period", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_speed_period", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/speed-periods", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/speed-periods", "已删除", true)
 }

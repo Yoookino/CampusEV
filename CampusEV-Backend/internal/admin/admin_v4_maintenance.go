@@ -186,7 +186,7 @@ func (a *Admin) MaintStationList(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/maintenance-stations/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/maintenance-stations/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "service_station_name")), h(ds(doc, "city")), h(ds(doc, "address")), h(ds(doc, "phone"))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "service_station_name")), h(ds(doc, "city")), h(ds(doc, "address")), h(ds(doc, "phone"))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -249,7 +249,10 @@ func (a *Admin) MaintStationDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_maintenance_station", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_maintenance_station", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/maintenance-stations", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/maintenance-stations", "已删除", true)
 }
 
@@ -340,6 +343,9 @@ func (a *Admin) MaintPlanDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_maintenance_plan", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_maintenance_plan", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/maintenance-plans", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/maintenance-plans", "已删除", true)
 }

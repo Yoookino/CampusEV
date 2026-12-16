@@ -112,7 +112,10 @@ func (a *Admin) BatteryDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_battery", bson.M{"battery_id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_battery", bson.M{"battery_id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/batteries", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/batteries", "已删除", true)
 }
 
@@ -213,7 +216,10 @@ func (a *Admin) BatterySwapDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_battery_swap", bson.M{"swap_id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_battery_swap", bson.M{"swap_id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/battery-swaps", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/battery-swaps", "已删除", true)
 }
 
@@ -320,6 +326,9 @@ func (a *Admin) TirePressureDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_tire_pressure", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_tire_pressure", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/tire-pressure", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/tire-pressure", "已删除", true)
 }
