@@ -58,7 +58,7 @@
 | `sys_user` | 用户 | `user_id` PK AI, `user_name`, `nick_name`, `phonenumber` UNIQUE, `password`(bcrypt), `avatar`, `sex`, `status`, `create_time` |
 | `ev_admin` | 后台管理员 | `id`, `username` UNIQUE, `password`(bcrypt), `nickname`, `create_time` |
 | `ev_station` | 充电站 | `station_id` PK, `station_name`, `address`, `longitude`, `latitude`, `electricity_price`, `pic_path`, `status`, `create_time` |
-| `ev_pile` | 充电桩 | `pile_id` PK, `station_id`, `pile_name`, `pile_no`, `pile_type`('1'直流/'2'交流), `pile_state`(1报警/2运行中/3空闲/5连接中), `voltage`(1=220V/2=380V), `rate`(1快/2慢), `capacity`, `addr`, `franchisees`, `create_time` |
+| `ev_pile` | 充电桩 | `pile_id` PK, `station_id`, `pile_name`, `pile_no`, `pile_type`('1'直流/'2'交流), `pile_state`(1报警/2运行中/3空闲/5连接中), `voltage`(1=48V/2=60V), `rate`(1快/2慢), `capacity`, `addr`, `franchisees`, `create_time` |
 | `ev_vehicle` | 车辆 | `car_id` PK, `car_name`(品牌), `car_models`, `license_tag`, `frame_number`, `total_power`, `total_torque`, `battery_capacity`, `battery_brand`, `consume_electricity`, `standard_total_mileage`, `drive_type`, `conductor`(车长mm), `wheelbase`, `curb_weight`, `trunk_volume`, `the_brand_of_the_vehicle`, `unique_identification_of_the_vehicle`, `image_paths`(JSON 数组), `status`(1空闲/2骑行中/3充电中/4维修/5停用), `current_station_id`, `create_time`, `update_time` |
 | `ev_battery` | 电池 | `battery_id` PK, `battery_no` UNIQUE, `capacity`, `soc`(0-100), `status`(1在库/2装车/3充电/4故障), `vehicle_id`, `station_id` |
 | `ev_battery_swap` | 换电记录 | `swap_id` PK, `swap_no`, `user_id`, `vehicle_id`, `old_battery_id`, `new_battery_id`, `station_id`, `swap_time` |
@@ -107,22 +107,22 @@
 
 `GET /dev-api/bs-smart-charger/pile/alllist` → `data:[桩对象...]`
 桩对象：`chargingPileId, chargingStationId, chargingPileName, chargingPileNo, chargingPileState, chargingPileStateLable, chargingPileRateLable, chargingVoltageLable, chargingPileCapacity, chargingPileAddr, chargingPileType, chargingPileFranchisees, chargingStationName, chargingDuration(String), licenseTag`
-状态中文：1 报警 / 2 运行中 / 3 空闲 / 5 连接中；`chargingPileRateLable`：快/慢；`chargingVoltageLable`：220V/380V。
+状态中文：1 报警 / 2 运行中 / 3 空闲 / 5 连接中；`chargingPileRateLable`：快充/慢充；`chargingVoltageLable`：48V/60V；`chargingPileCapacity` 为电瓶车功率，快充 0.48 kW、慢充 0.24 kW。
 
 ### 5.4 充电订单（需登录）
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/dev-api/bs-smart-charger/orders/list` | 当前用户订单数组（`data:[...]`），按 `chargingOrdersId` 倒序。订单对象字段见下 |
-| POST | `/dev-api/bs-smart-charger/orders` | body `{chargingStationId, chargingPileId, carId}`。校验桩存在且非报警、车辆存在；校验该用户没有进行中订单。创建订单：`order_type=1`，`order_no` 唯一字符串，`begin_time=now`；更新桩状态为 2 运行中、车辆状态为 3 充电中。返回 `{code:200,msg:"接口调用成功",data:<orderId>}` |
-| PUT | `/dev-api/bs-smart-charger/orders` | body `{chargingStationId, chargingPileId, carId}`。结束当前用户进行中的订单：按 `begin_time` 到当前时间计算时长（分钟）与充电量（`kWh = 分钟 * 0.6`，保留 2 位），电费 = 充电量 × 站点电价，服务费 = 充电量 × 0.2，总额 = 电费 + 服务费；`order_type=2` 待支付；更新桩回 3 空闲、车辆回 1 空闲。返回 `{code:200,msg:"接口调用成功",data:1}` |
+| POST | `/dev-api/bs-smart-charger/orders` | body `{chargingStationId, chargingPileId, carId}`。校验桩存在且空闲、车辆存在；车辆必须是本人私人车辆或租期内月租车辆，扫码骑行车和月卡用户不能选共享车。校验该用户没有进行中订单。创建订单：`order_type=1`，`order_no` 唯一字符串，`begin_time=now`；更新桩状态为 2 运行中、车辆状态为 3 充电中。返回 `{code:200,msg:"接口调用成功",data:<orderId>}` |
+| PUT | `/dev-api/bs-smart-charger/orders` | body `{chargingStationId, chargingPileId, carId}`。结束当前用户进行中的订单：按 `begin_time` 到当前时间计算时长（分钟）与充电量（快充 0.48 kW、慢充 0.24 kW，单次不超过车辆电池容量，保留 2 位），电费 = 充电量 × 站点电价，服务费 = 充电量 × 0.2，总额 = 电费 + 服务费；`order_type=2` 待支付；更新桩回 3 空闲、车辆回 1 空闲。返回 `{code:200,msg:"接口调用成功",data:1}` |
 | PUT | `/dev-api/bs-smart-charger/orders/payment` | body `{chargingOrdersId}`。把该用户 `order_type=2` 的订单改为 3 已完成，写 `payment_method="WECHAT"`、`payment_time=now`、`payment_amount=total_amount` |
 | GET | `/dev-api/bs-home-charging-station/homeChargingOrders/queryRealTimeChargingData/{carId}` | 返回该车当前进行中订单的实时数据对象：`homeChargingOrdersId, carId, homeChargingPileId, beginTime, endTime, chargedQuantity, chargingDuration, estimatedRemainingDuration`；无进行中订单时 `data:null`（HTTP 200） |
 
 订单对象（列表与详情通用）字段：
 `chargingOrdersId, chargingOrdersNo, chargingOrdersType, chargingOrdersTypeLable, chargingStationId, chargingStationName, chargingPileId, chargingPileName, chargingPileNo, carId, licenseTag, carModels, chargedQuantity, chargingDuration, estimatedRemainingDuration, totalOrderAmount, electricityCost, serviceFee, paymentAmount, pendingPaymentAmount, paidAmount, actualPaymentAmount, beginTime, endTime, paymentMethod, paymentTime, createTime`
 - `chargingOrdersTypeLable`：进行中 / 待支付 / 已完成 / 已取消
-- 进行中订单：`chargedQuantity`、`chargingDuration` 用实时计算值返回；`estimatedRemainingDuration` 按 60 分钟估算剩余
+- 进行中订单：`chargedQuantity`、`chargingDuration` 用实时计算值返回；`estimatedRemainingDuration` 按电池剩余电量和桩功率估算
 - 待支付：`pendingPaymentAmount = totalOrderAmount`
 
 ### 5.5 里程

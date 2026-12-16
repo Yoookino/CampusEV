@@ -38,7 +38,8 @@ struct LicenseView: View {
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self) {
                     do {
-                        imagePath = try await APIClient.shared.uploadImage(data: data, filename: "license.jpg")
+                        let jpeg = UIImage(data: data)?.jpegData(compressionQuality: 0.82) ?? data
+                        imagePath = try await APIClient.shared.uploadImage(data: jpeg, filename: "license.jpg")
                     } catch {
                         app.showToast(error.localizedDescription)
                     }

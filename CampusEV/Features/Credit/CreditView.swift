@@ -102,15 +102,21 @@ struct CreditView: View {
                             learningVideo = video
                         } label: {
                             HStack(spacing: 12) {
+                                CarImageView(path: video.cover, height: 64, corner: 12)
+                                    .frame(width: 86)
+
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(video.title ?? "视频")
                                         .font(.system(size: 14, weight: .semibold))
                                         .foregroundStyle(Theme.ink)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
                                     Text(durationText(video.durationSec))
                                         .font(.system(size: 11))
                                         .foregroundStyle(Theme.sub)
                                 }
-                                Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                Spacer(minLength: 8)
                                 if video.learnedToday == true {
                                     Text("今日已学")
                                         .font(.system(size: 10, weight: .semibold))
@@ -133,6 +139,7 @@ struct CreditView: View {
     private func learningSheet(_ video: LearningVideo) -> some View {
         NavigationStack {
             VStack(spacing: 20) {
+                CarImageView(path: video.cover, height: 160, corner: 18)
                 Text(video.title ?? "学习")
                     .font(.system(size: 18, weight: .bold))
                 ProgressView(value: learnProgress)

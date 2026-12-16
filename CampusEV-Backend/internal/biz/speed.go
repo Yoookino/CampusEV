@@ -8,12 +8,14 @@ import (
 )
 
 type SpeedLimitResult struct {
-	SpeedLimit  int
-	BaseLimit   int
-	LicenseLim  int
-	CreditLimit int
-	PeriodLimit int
-	PeriodName  string
+	SpeedLimit   int
+	BaseLimit    int
+	LicenseLim   int
+	CreditLimit  int
+	PeriodLimit  int
+	PeriodName   string
+	WeatherLimit int
+	WeatherName  string
 }
 
 func EffectiveSpeedLimit(db *sql.DB, uid int64, campusID int64) (SpeedLimitResult, error) {
@@ -63,6 +65,15 @@ func EffectiveSpeedLimit(db *sql.DB, uid int64, campusID int64) (SpeedLimitResul
 			}
 		}
 	}
+
+	weather := CurrentWeather(db, "福州")
+	if weather.SpeedLimit > 0 {
+		res.WeatherLimit = weather.SpeedLimit
+		res.WeatherName = weather.Weather
+		if weather.SpeedLimit < res.SpeedLimit {
+			res.SpeedLimit = weather.SpeedLimit
+		}
+	}
 	return res, nil
 }
 
@@ -88,8 +99,18 @@ func hasValidLicense(db *sql.DB, uid int64) bool {
 	if err != nil || status != 1 {
 		return false
 	}
-	if until.Valid && until.Time.Before(time.Now().Truncate(24*time.Hour)) {
+	if until.Valid && LicenseDateExpired(until.Time, time.Now()) {
 		return false
 	}
 	return true
+}
+
+func LocalDay(t time.Time) time.Time {
+	t = t.In(time.Local)
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.Local)
+}
+
+// LicenseDateExpired 驾照在有效期当天仍有效，按本地日期比较。
+func LicenseDateExpired(until, now time.Time) bool {
+	return LocalDay(until).Before(LocalDay(now))
 }

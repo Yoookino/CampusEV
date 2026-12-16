@@ -190,7 +190,7 @@ func (a *API) LicenseSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vu, err := time.ParseInLocation("2006-01-02", body.ValidUntil, time.Local)
-	if err != nil || vu.Before(time.Now().Truncate(24*time.Hour)) {
+	if err != nil || biz.LicenseDateExpired(vu, time.Now()) {
 		response.BizErr(w, "有效期无效")
 		return
 	}

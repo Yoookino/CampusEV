@@ -16,6 +16,11 @@ struct MaintenanceView: View {
     @State private var isSubmitting = false
     @State private var errorText: String?
     @State private var showSuccess = false
+    @State private var showFault = false
+    @State private var plans: [MaintenancePlan] = []
+    @State private var appointments: [MaintenanceAppointment] = []
+    @State private var selectedPlanId: Int?
+    @State private var actingId: Int?
 
     private var carOptions: [BsCar] {
         var list = app.myCars
@@ -28,38 +33,12 @@ struct MaintenanceView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 16) {
-                    introCard
-                    stationSection
-                    carSection
-                    contactSection
-                    timeSection
-
-                    if let errorText {
-                        Text(errorText)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Theme.red)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    Button {
-                        submit()
-                    } label: {
-                        HStack(spacing: 8) {
-                            if isSubmitting {
-                                ProgressView().tint(.white)
-                            } else {
-                                Image(systemName: "checkmark.circle.fill")
-                                Text("提交维保预约")
-                            }
-                        }
-                    }
-                    .buttonStyle(PrimaryButtonStyle(enabled: canSubmit && !isSubmitting))
-                    .disabled(!canSubmit || isSubmitting)
+            Group {
+                if app.hasMonthlyRent {
+                    bookingForm
+                } else {
+                    lockedView
                 }
-                .padding(.horizontal, 18)
-                .padding(.bottom, 28)
             }
             .background(Theme.bg.ignoresSafeArea())
             .navigationTitle("维保预约")
@@ -70,12 +49,235 @@ struct MaintenanceView: View {
                         .foregroundStyle(Theme.green)
                 }
             }
-            .task { await load() }
-            .alert("预约已提交", isPresented: $showSuccess) {
-                Button("好的") { dismiss() }
-            } message: {
-                Text("工作人员会尽快与您联系，请保持电话畅通。")
+            .sheet(isPresented: $showFault) {
+                FaultReportView(presetCar: presetCar)
+                    .environmentObject(app)
             }
+            .task(id: app.hasMonthlyRent) {
+                if app.hasMonthlyRent {
+                    await load()
+                }
+            }
+            .alert("预约已提交", isPresented: $showSuccess) {
+                Button("查看进度") {
+                    Task { await loadAppointments() }
+                }
+            } message: {
+                Text("请按预约到店。可在下方完成「开始维修 → 维修完成 → 支付」全流程。")
+            }
+        }
+    }
+
+    private var lockedView: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("维保预约 · 月租专享", systemImage: "lock.fill")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(Theme.ink)
+                    Text("普通扫码 / 月卡用户暂不可预约维保，请使用故障申报；月租用户可预约维保。")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.sub)
+                        .lineSpacing(4)
+                }
+                .card(padding: 18)
+
+                Button {
+                    showFault = true
+                } label: {
+                    HStack {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text("故障申报")
+                    }
+                }
+                .buttonStyle(PrimaryButtonStyle())
+
+                Button {
+                    dismiss()
+                    app.showToast("请在车辆详情页选择月租后使用维保预约")
+                } label: {
+                    HStack {
+                        Image(systemName: "calendar.badge.clock")
+                        Text("去月租")
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Theme.deep)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .background(Theme.mint)
+                    .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 24)
+        }
+    }
+
+    private var bookingForm: some View {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 16) {
+                introCard
+                stationSection
+                planSection
+                carSection
+                contactSection
+                timeSection
+
+                if let errorText {
+                    Text(errorText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Button {
+                    submit()
+                } label: {
+                    HStack(spacing: 8) {
+                        if isSubmitting {
+                            ProgressView().tint(.white)
+                        } else {
+                            Image(systemName: "checkmark.circle.fill")
+                            Text("提交维保预约")
+                        }
+                    }
+                }
+                .buttonStyle(PrimaryButtonStyle(enabled: canSubmit && !isSubmitting))
+                .disabled(!canSubmit || isSubmitting)
+
+                appointmentSection
+            }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 28)
+        }
+    }
+
+    private var selectedPlan: MaintenancePlan? {
+        plans.first { $0.id == selectedPlanId } ?? plans.first
+    }
+
+    private var planSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionTitle(title: "维保方案")
+            if plans.isEmpty {
+                Text("将按服务站默认方案计价")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.sub)
+                    .card()
+            } else {
+                Menu {
+                    ForEach(plans) { plan in
+                        Button("\(plan.planName ?? "方案") · ¥\(Int(plan.price ?? 0))") {
+                            selectedPlanId = plan.id
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Image(systemName: "list.clipboard.fill")
+                            .foregroundStyle(Theme.green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(selectedPlan?.planName ?? "选择方案")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(Theme.ink)
+                            Text(String(format: "%@ · ¥%.0f", selectedPlan?.maintenanceTypeLabel ?? "维保", selectedPlan?.price ?? 0))
+                                .font(.system(size: 11))
+                                .foregroundStyle(Theme.sub)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Theme.sub)
+                    }
+                    .card(padding: 14)
+                }
+            }
+        }
+    }
+
+    private var appointmentSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionTitle(title: "我的维保进度")
+            if appointments.isEmpty {
+                Text("暂无预约。提交后可在此开始维修、完成并支付。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.sub)
+                    .card()
+            } else {
+                ForEach(appointments) { item in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(item.appointNo ?? "维保单")
+                                .font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            StatusChip(text: item.statusText, color: maintColor(item.status))
+                        }
+                        Text("\(item.stationName ?? "") · \(DateText.short(item.maintenanceTime))")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.sub)
+                        Text(String(format: "费用 ¥%.2f", item.totalPrice ?? 0))
+                            .font(.system(size: 12, weight: .medium))
+                        HStack(spacing: 8) {
+                            if item.status == 0 {
+                                actionButton("开始维修", busy: actingId == item.id) {
+                                    runMaint(item.id) { try await APIClient.shared.startMaintenance(id: item.id) }
+                                }
+                                actionButton("取消", busy: actingId == item.id) {
+                                    runMaint(item.id) { try await APIClient.shared.cancelMaintenance(id: item.id) }
+                                }
+                            } else if item.status == 1 {
+                                actionButton("维修完成", busy: actingId == item.id) {
+                                    runMaint(item.id) { try await APIClient.shared.finishMaintenance(id: item.id) }
+                                }
+                            } else if item.status == 2 {
+                                actionButton("余额支付", busy: actingId == item.id) {
+                                    runMaint(item.id) {
+                                        _ = try await APIClient.shared.payMaintenance(id: item.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .card(padding: 12)
+                }
+            }
+        }
+    }
+
+    private func maintColor(_ status: Int?) -> Color {
+        switch status {
+        case 2: return Theme.orange
+        case 3: return Theme.green
+        case 4: return Theme.sub
+        default: return Theme.blue
+        }
+    }
+
+    private func actionButton(_ title: String, busy: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(busy ? "处理中" : title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Theme.green)
+                .clipShape(Capsule())
+        }
+        .disabled(busy)
+    }
+
+    private func runMaint(_ id: Int, _ work: @escaping () async throws -> Void) {
+        actingId = id
+        Task {
+            do {
+                try await work()
+                await app.refreshProfile()
+                await app.loadFleet()
+                await loadAppointments()
+                app.showToast("维保状态已更新")
+            } catch {
+                errorText = error.localizedDescription
+            }
+            actingId = nil
         }
     }
 
@@ -126,6 +328,8 @@ struct MaintenanceView: View {
                     ForEach(stations) { station in
                         Button(station.serviceStationName ?? "服务站") {
                             selectedStationId = station.id
+                            selectedPlanId = nil
+                            Task { await loadPlans() }
                         }
                     }
                 } label: {
@@ -233,6 +437,9 @@ struct MaintenanceView: View {
     }
 
     private func load() async {
+        if app.user == nil { await app.refreshProfile() }
+        if app.myCars.isEmpty { await app.loadMyVehicles() }
+        if app.fleet.isEmpty { await app.loadFleet() }
         customerName = app.user?.displayName ?? ""
         phone = app.user?.phonenumber ?? ""
         selectedCarId = presetCar?.carId ?? carOptions.first?.carId
@@ -244,8 +451,27 @@ struct MaintenanceView: View {
             if selectedStationId == nil {
                 selectedStationId = stations.first?.id
             }
+            await loadPlans()
+            await loadAppointments()
         } catch {
             stations = []
+        }
+    }
+
+    private func loadPlans() async {
+        do {
+            plans = try await APIClient.shared.maintenancePlans(stationId: selectedStationId)
+            if selectedPlanId == nil { selectedPlanId = plans.first?.id }
+        } catch {
+            plans = []
+        }
+    }
+
+    private func loadAppointments() async {
+        do {
+            appointments = try await APIClient.shared.maintenanceAppointments()
+        } catch {
+            appointments = []
         }
     }
 
@@ -267,9 +493,12 @@ struct MaintenanceView: View {
                     carId: carId,
                     customerName: customerName,
                     customerPhone: phone,
-                    time: time
+                    time: time,
+                    planId: selectedPlanId,
+                    type: selectedPlan?.maintenanceType ?? 0
                 )
                 showSuccess = true
+                await loadAppointments()
             } catch {
                 errorText = error.localizedDescription
             }

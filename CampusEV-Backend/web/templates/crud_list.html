@@ -1,16 +1,40 @@
 {{define "crud_list_content"}}
+{{if .Message}}
+<div class="flash {{if .MsgOK}}flash-ok{{else}}flash-err{{end}}">{{.Message}}</div>
+{{end}}
 <div class="toolbar">
-  <form method="GET"><input name="q" placeholder="搜索" value="{{.Q}}"><button class="btn btn-sm" type="submit">搜索</button></form>
+  <form method="GET" action="{{if .ListURL}}{{.ListURL}}{{else}}.{{end}}" class="inline">
+    <input name="q" placeholder="搜索" value="{{.Q}}">
+    {{range .Filters}}
+    {{$filter := .}}
+    {{if eq .Type "select"}}
+    <select name="{{.Name}}">
+      <option value="">{{.Label}}</option>
+      {{range .Options}}
+      <option value="{{.Value}}" {{if eq $filter.Value .Value}}selected{{end}}>{{.Label}}</option>
+      {{end}}
+    </select>
+    {{else}}
+    <input name="{{.Name}}" placeholder="{{.Label}}" value="{{.Value}}">
+    {{end}}
+    {{end}}
+    <button class="btn btn-sm" type="submit">筛选</button>
+  </form>
   {{if .NewURL}}<a class="btn btn-sm" href="{{.NewURL}}">新增</a>{{end}}
 </div>
+{{if .Body}}{{.Body}}{{end}}
 <div class="table-wrap">
 <table>
-  <tr>{{range .Headers}}<th>{{.}}</th>{{end}}<th>操作</th></tr>
+  <tr>{{range .Headers}}<th>{{.}}</th>{{end}}{{if .Rows}}<th>操作</th>{{end}}</tr>
+  {{if not .Rows}}
+  <tr><td colspan="99" class="empty-cell">{{if .EmptyText}}{{.EmptyText}}{{else}}暂无数据{{end}}</td></tr>
+  {{else}}
   {{range $row := .Rows}}
   <tr>
     {{range $cell := $row.Cells}}<td>{{$cell}}</td>{{end}}
     <td>{{$row.Actions}}</td>
   </tr>
+  {{end}}
   {{end}}
 </table>
 </div>

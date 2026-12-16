@@ -39,6 +39,8 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>用于在地图上显示附近的充电站与可用车辆</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>用于上传实名认证与驾驶证照片</string>
+	<string>用于上传头像、实名认证与驾驶证照片</string>
+	<key>NSCameraUsageDescription</key>
+	<string>用于扫描车辆二维码开锁用车</string>
 </dict>
 </plist>

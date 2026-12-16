@@ -1,6 +1,7 @@
 package api
 
 import (
+	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/response"
 	"database/sql"
@@ -29,7 +30,7 @@ func (a *API) pileDTO(rows *sql.Rows) ([]map[string]any, error) {
 			"chargingVoltageLable":   labels.PileVoltage(volt),
 			"chargingPileCapacity": cap, "chargingPileAddr": addr,
 			"chargingPileType": ptype, "chargingPileFranchisees": fran,
-			"chargingStationName": stName, "chargingDuration": fmt.Sprintf("%d", 60),
+			"chargingStationName": stName, "chargingDuration": fmt.Sprintf("%.0f", biz.RemainingChargeMinutes(0, biz.DefaultBatteryKWh, biz.PilePowerKW(rate, cap))),
 			"licenseTag": lic, "campusId": campusID,
 		})
 	}
@@ -51,7 +52,7 @@ func (a *API) queryPiles(where string, args ...any) ([]map[string]any, error) {
 }
 
 func (a *API) StationAllList(w http.ResponseWriter, r *http.Request) {
-	stQ := `SELECT station_id,station_name,address,longitude,latitude,electricity_price,pic_path,campus_id FROM ev_station`
+	stQ := `SELECT station_id,station_name,address,longitude,latitude,electricity_price,pic_path,campus_id,COALESCE(covered,0) FROM ev_station`
 	var stArgs []any
 	if cid := r.URL.Query().Get("campusId"); cid != "" {
 		if v, err := strconv.ParseInt(cid, 10, 64); err == nil {
@@ -72,12 +73,16 @@ func (a *API) StationAllList(w http.ResponseWriter, r *http.Request) {
 		var campusID int64
 		var name, addr, pic string
 		var lon, lat, price float64
-		_ = stRows.Scan(&id, &name, &addr, &lon, &lat, &price, &pic, &campusID)
+		var covered int
+		_ = stRows.Scan(&id, &name, &addr, &lon, &lat, &price, &pic, &campusID, &covered)
 		piles, _ := a.queryPiles("p.station_id=?", id)
+		var idle int
+		_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_vehicle WHERE current_station_id=? AND status=1 AND plate_nature=1`, id).Scan(&idle)
 		data = append(data, map[string]any{
 			"chargingStationId": id, "chargingStationName": name, "chargingStationAddr": addr,
 			"longitude": lon, "latitude": lat, "electricityPrice": price, "picPath": pic,
 			"distance": 0, "campusId": campusID, "bsChargingPileList": piles,
+			"covered": covered == 1, "idleCount": idle,
 		})
 	}
 	response.OK(w, "", data)

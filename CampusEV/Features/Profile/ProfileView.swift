@@ -1,10 +1,16 @@
+import PhotosUI
 import SwiftUI
+import UIKit
 
 struct ProfileView: View {
     @EnvironmentObject private var app: AppState
 
     @State private var showMaintenance = false
+    @State private var showFault = false
+    @State private var showSwap = false
     @State private var showLogoutConfirm = false
+    @State private var avatarItem: PhotosPickerItem?
+    @State private var uploadingAvatar = false
 
     var body: some View {
         NavigationStack {
@@ -26,10 +32,40 @@ struct ProfileView: View {
                 MaintenanceView()
                     .environmentObject(app)
             }
+            .sheet(isPresented: $showFault) {
+                FaultReportView()
+                    .environmentObject(app)
+            }
+            .sheet(isPresented: $showSwap) {
+                SwapView()
+                    .environmentObject(app)
+            }
             .confirmationDialog("确定退出登录？", isPresented: $showLogoutConfirm, titleVisibility: .visible) {
                 Button("退出登录", role: .destructive) { app.logout() }
                 Button("取消", role: .cancel) {}
             }
+            .onChange(of: avatarItem) { _, item in
+                guard let item else { return }
+                Task { await uploadAvatar(item) }
+            }
+        }
+    }
+
+    private func uploadAvatar(_ item: PhotosPickerItem) async {
+        uploadingAvatar = true
+        defer {
+            uploadingAvatar = false
+            avatarItem = nil
+        }
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                app.showToast("无法读取照片")
+                return
+            }
+            let jpeg = UIImage(data: data)?.jpegData(compressionQuality: 0.82) ?? data
+            await app.uploadAvatar(jpeg)
+        } catch {
+            app.showToast("头像上传失败")
         }
     }
 
@@ -45,14 +81,51 @@ struct ProfileView: View {
                 .offset(x: 230, y: -40)
 
             HStack(spacing: 14) {
-                ZStack {
-                    Circle()
-                        .fill(.white.opacity(0.14))
-                        .frame(width: 62, height: 62)
-                    Text(app.user?.initial ?? "同")
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundStyle(.white)
+                PhotosPicker(selection: $avatarItem, matching: .images) {
+                    ZStack(alignment: .bottomTrailing) {
+                        ZStack {
+                            Circle()
+                                .fill(.white.opacity(0.14))
+                                .frame(width: 62, height: 62)
+                            if let url = AppConfig.assetURL(app.user?.avatar) {
+                                AsyncImage(url: url) { phase in
+                                    if case .success(let image) = phase {
+                                        image
+                                            .resizable()
+                                            .scaledToFill()
+                                    } else {
+                                        Text(app.user?.initial ?? "同")
+                                            .font(.system(size: 24, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    }
+                                }
+                                .frame(width: 62, height: 62)
+                                .clipShape(Circle())
+                            } else {
+                                Text(app.user?.initial ?? "同")
+                                    .font(.system(size: 24, weight: .bold))
+                                    .foregroundStyle(.white)
+                            }
+                            if uploadingAvatar {
+                                Circle()
+                                    .fill(.black.opacity(0.35))
+                                    .frame(width: 62, height: 62)
+                                ProgressView()
+                                    .tint(.white)
+                            }
+                        }
+                        Image(systemName: "camera.fill")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(Theme.deep)
+                            .frame(width: 20, height: 20)
+                            .background(Theme.lime)
+                            .clipShape(Circle())
+                            .offset(x: 2, y: 2)
+                    }
                 }
+                .buttonStyle(.plain)
+                .disabled(uploadingAvatar)
+                .accessibilityLabel("更换头像")
 
                 VStack(alignment: .leading, spacing: 5) {
                     Text(app.user?.displayName ?? "校园用户")
@@ -120,57 +193,90 @@ struct ProfileView: View {
 
     private var myVehicles: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SectionTitle(title: "我的车辆")
-
-            if app.myCars.isEmpty {
-                HStack(spacing: 12) {
-                    Image(systemName: "plus.circle.fill")
-                        .font(.system(size: 22))
-                        .foregroundStyle(Theme.green.opacity(0.7))
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("还没有绑定车辆")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Theme.ink)
-                        Text("可在「车辆」页浏览校园车队并选择车辆使用")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.sub)
-                    }
-                    Spacer()
+            HStack {
+                SectionTitle(title: "我的车辆")
+                Spacer()
+                NavigationLink {
+                    MyVehiclesView()
+                } label: {
+                    Text("全部")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.green)
                 }
-                .card()
+            }
+
+            if app.myVehicles.isEmpty {
+                NavigationLink {
+                    MyVehiclesView()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 22))
+                            .foregroundStyle(Theme.green.opacity(0.7))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("还没有我的车辆")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(Theme.ink)
+                            Text("私人车可通过通行证添加，校园车可在详情页办理月租")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Theme.sub)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.sub.opacity(0.5))
+                    }
+                    .card()
+                }
+                .buttonStyle(.plain)
             } else {
                 VStack(spacing: 10) {
-                    ForEach(app.myCars) { car in
-                        NavigationLink {
-                            VehicleDetailView(car: car)
-                        } label: {
-                            HStack(spacing: 12) {
-                                CarImageView(path: car.mainImage, height: 52, corner: 12)
-                                    .frame(width: 72)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(car.title)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(Theme.ink)
-                                    PlateView(plate: car.licenseTag ?? "", nature: car.plateNature, compact: true)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(Theme.sub.opacity(0.5))
+                    ForEach(app.myVehicles.prefix(3)) { item in
+                        if let car = item.asCampusCar {
+                            NavigationLink {
+                                VehicleDetailView(car: car)
+                            } label: {
+                                mineRow(item)
                             }
-                            .card(padding: 10)
+                            .buttonStyle(.plain)
+                        } else {
+                            mineRow(item)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
         }
     }
 
+    private func mineRow(_ item: MineVehicle) -> some View {
+        HStack(spacing: 12) {
+            CarImageView(path: item.mainImage, height: 52, corner: 12)
+                .frame(width: 72)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                PlateView(plate: item.licenseTag ?? "", nature: item.plateNature, compact: true)
+                Text(item.bindLabel ?? (item.isRent ? "月租车辆" : "私人车辆"))
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.sub)
+            }
+            Spacer()
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.sub.opacity(0.5))
+        }
+        .card(padding: 10)
+    }
+
     private var menuSection: some View {
         VStack(spacing: 0) {
             navRow(icon: "wallet.pass.fill", title: "我的钱包", tint: Theme.green) {
                 WalletView()
+            }
+            divider
+            navRow(icon: "bicycle", title: "我的车辆", tint: Theme.green, detail: app.myVehicles.isEmpty ? nil : "\(app.myVehicles.count)") {
+                MyVehiclesView()
             }
             divider
             navRow(icon: "ticket.fill", title: "我的卡包", tint: Theme.blue) {
@@ -193,8 +299,18 @@ struct ProfileView: View {
                 RfidPassView()
             }
             divider
-            menuRow(icon: "wrench.and.screwdriver.fill", title: "维保预约", tint: Theme.orange) {
-                showMaintenance = true
+            menuRow(icon: "battery.100.bolt", title: "校园换电", tint: Theme.blue) {
+                showSwap = true
+            }
+            divider
+            if app.hasMonthlyRent {
+                menuRow(icon: "wrench.and.screwdriver.fill", title: "维保预约", tint: Theme.orange) {
+                    showMaintenance = true
+                }
+            } else {
+                menuRow(icon: "exclamationmark.triangle.fill", title: "故障申报", tint: Theme.orange) {
+                    showFault = true
+                }
             }
             divider
             menuRow(icon: "rectangle.portrait.and.arrow.right", title: "退出登录", tint: Theme.red) {

@@ -47,7 +47,21 @@ struct VehicleListView: View {
             .background(Theme.bg.ignoresSafeArea())
             .navigationTitle("校园车辆")
             .navigationBarTitleDisplayMode(.large)
-            .refreshable { await app.loadFleet(keyword: keyword) }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink {
+                        MyVehiclesView()
+                    } label: {
+                        Text("我的车辆")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Theme.green)
+                    }
+                }
+            }
+            .refreshable {
+                await app.loadFleet(keyword: keyword)
+                await app.loadMyVehicles()
+            }
         }
     }
 
@@ -64,7 +78,7 @@ struct VehicleListView: View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(Theme.sub)
-            TextField("搜索车型，如：特斯拉", text: $keyword)
+            TextField("搜索车型，如：小牛", text: $keyword)
                 .font(.system(size: 14))
                 .submitLabel(.search)
                 .onSubmit {
@@ -98,7 +112,10 @@ struct VehicleListView: View {
 
                 HStack(spacing: 8) {
                     tag("续航 \(car.rangeText)", color: Theme.green)
-                    tag("电池 \(car.batteryText)", color: Theme.blue)
+                    tag(car.healthText, color: car.isOffline ? Theme.red : Theme.blue)
+                    if car.isOffline {
+                        tag(car.offlineReason ?? "维修中", color: Theme.orange)
+                    }
                 }
             }
 

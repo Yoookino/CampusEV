@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS ev_station (
     pic_path VARCHAR(512) NOT NULL DEFAULT '',
     status CHAR(1) NOT NULL DEFAULT '0',
     campus_id BIGINT NOT NULL DEFAULT 1,
+    covered TINYINT NOT NULL DEFAULT 0,
     create_time DATETIME NOT NULL,
     KEY idx_campus (campus_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -67,7 +68,7 @@ CREATE TABLE IF NOT EXISTS ev_pile (
     pile_state INT NOT NULL DEFAULT 3,
     voltage INT NOT NULL DEFAULT 1,
     rate INT NOT NULL DEFAULT 2,
-    capacity DECIMAL(10,2) NOT NULL DEFAULT 7.00,
+    capacity DECIMAL(10,2) NOT NULL DEFAULT 0.24,
     addr VARCHAR(256) NOT NULL DEFAULT '',
     franchisees VARCHAR(128) NOT NULL DEFAULT '',
     license_tag VARCHAR(32) NOT NULL DEFAULT '',
@@ -107,12 +108,33 @@ CREATE TABLE IF NOT EXISTS ev_vehicle (
     rent_expire_time DATETIME NULL,
     owner_user_id BIGINT NULL,
     remark VARCHAR(256) NOT NULL DEFAULT '',
+    health_score INT NOT NULL DEFAULT 80,
+    health_label VARCHAR(16) NOT NULL DEFAULT '良好',
+    brake_score INT NOT NULL DEFAULT 80,
+    battery_soc INT NOT NULL DEFAULT 80,
     create_time DATETIME NOT NULL,
     update_time DATETIME NOT NULL,
     KEY idx_status (status),
     KEY idx_car_name (car_name),
     KEY idx_campus (campus_id),
-    KEY idx_plate_nature (plate_nature)
+    KEY idx_plate_nature (plate_nature),
+    CONSTRAINT chk_vehicle_plate_nature CHECK (plate_nature IN (1,2)),
+    CONSTRAINT chk_vehicle_monthly_rent CHECK (monthly_rent_price >= 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS ev_swap_cabinet (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    cabinet_no VARCHAR(32) NOT NULL,
+    name VARCHAR(128) NOT NULL,
+    campus_id BIGINT NOT NULL DEFAULT 1,
+    station_id BIGINT NULL,
+    address VARCHAR(256) NOT NULL DEFAULT '',
+    longitude DECIMAL(10,6) NOT NULL DEFAULT 0,
+    latitude DECIMAL(10,6) NOT NULL DEFAULT 0,
+    status TINYINT NOT NULL DEFAULT 1,
+    create_time DATETIME NOT NULL,
+    UNIQUE KEY uk_cabinet_no (cabinet_no),
+    KEY idx_campus (campus_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ev_battery (
@@ -120,10 +142,14 @@ CREATE TABLE IF NOT EXISTS ev_battery (
     battery_no VARCHAR(64) NOT NULL,
     capacity DECIMAL(10,2) NOT NULL DEFAULT 1.00,
     soc INT NOT NULL DEFAULT 100,
+    health INT NOT NULL DEFAULT 100,
     status INT NOT NULL DEFAULT 1,
     vehicle_id BIGINT NULL,
     station_id BIGINT NULL,
-    UNIQUE KEY uk_battery_no (battery_no)
+    cabinet_id BIGINT NULL,
+    UNIQUE KEY uk_battery_no (battery_no),
+    KEY idx_cabinet (cabinet_id),
+    KEY idx_vehicle (vehicle_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ev_battery_swap (
@@ -134,8 +160,25 @@ CREATE TABLE IF NOT EXISTS ev_battery_swap (
     old_battery_id BIGINT NOT NULL,
     new_battery_id BIGINT NOT NULL,
     station_id BIGINT NOT NULL,
+    cabinet_id BIGINT NULL,
+    amount DECIMAL(10,2) NOT NULL DEFAULT 0,
+    payment_method VARCHAR(32) NOT NULL DEFAULT '',
+    status TINYINT NOT NULL DEFAULT 1,
     swap_time DATETIME NOT NULL,
     KEY idx_user (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS ev_brake_rating (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    car_id BIGINT NOT NULL,
+    ride_id BIGINT NOT NULL,
+    score TINYINT NOT NULL,
+    comment VARCHAR(255) NOT NULL DEFAULT '',
+    create_time DATETIME NOT NULL,
+    UNIQUE KEY uk_ride (ride_id),
+    KEY idx_car (car_id),
+    CONSTRAINT chk_brake_score CHECK (score BETWEEN 1 AND 5)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ev_charging_order (
@@ -157,10 +200,13 @@ CREATE TABLE IF NOT EXISTS ev_charging_order (
     begin_time DATETIME NULL,
     end_time DATETIME NULL,
     payment_time DATETIME NULL,
+    cancel_time DATETIME NULL,
+    cancel_reason VARCHAR(32) NOT NULL DEFAULT '',
     create_time DATETIME NOT NULL,
     UNIQUE KEY uk_order_no (order_no),
     KEY idx_user (user_id),
-    KEY idx_car (car_id)
+    KEY idx_car (car_id),
+    CONSTRAINT chk_charging_order_type CHECK (order_type IN (1,2,3,4))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ev_ride_order (
@@ -181,15 +227,19 @@ CREATE TABLE IF NOT EXISTS ev_ride_order (
     payment_method VARCHAR(32) NOT NULL DEFAULT '',
     user_pass_id BIGINT NULL,
     payment_time DATETIME NULL,
+    cancel_time DATETIME NULL,
+    cancel_reason VARCHAR(32) NOT NULL DEFAULT '',
     create_time DATETIME NOT NULL,
     UNIQUE KEY uk_ride_no (ride_no),
-    KEY idx_user (user_id)
+    KEY idx_user (user_id),
+    CONSTRAINT chk_ride_order_status CHECK (status IN (1,2,3,4))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ev_wallet (
     user_id BIGINT PRIMARY KEY,
     balance DECIMAL(12,2) NOT NULL DEFAULT 0,
-    updated_at DATETIME NOT NULL
+    updated_at DATETIME NOT NULL,
+    CONSTRAINT chk_wallet_balance CHECK (balance >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ev_wallet_txn (
@@ -218,7 +268,8 @@ CREATE TABLE IF NOT EXISTS ev_pass_product (
     description VARCHAR(255) NOT NULL DEFAULT '',
     active TINYINT NOT NULL DEFAULT 1,
     sort INT NOT NULL DEFAULT 0,
-    create_time DATETIME NOT NULL
+    create_time DATETIME NOT NULL,
+    CONSTRAINT chk_pass_product CHECK (price >= 0 AND count > 0 AND valid_days > 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ev_user_pass (
@@ -234,7 +285,8 @@ CREATE TABLE IF NOT EXISTS ev_user_pass (
     expire_time DATETIME NOT NULL,
     status TINYINT NOT NULL DEFAULT 1,
     create_time DATETIME NOT NULL,
-    KEY idx_user (user_id)
+    KEY idx_user (user_id),
+    CONSTRAINT chk_user_pass CHECK (kind IN (1,2) AND remaining_count >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ev_pass_usage (
@@ -250,7 +302,8 @@ CREATE TABLE IF NOT EXISTS ev_credit_account (
     user_id BIGINT PRIMARY KEY,
     score INT NOT NULL DEFAULT 100,
     academic_year VARCHAR(16) NOT NULL DEFAULT '',
-    updated_at DATETIME NOT NULL
+    updated_at DATETIME NOT NULL,
+    CONSTRAINT chk_credit_score CHECK (score >= 0 AND score <= 100)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ev_credit_log (
@@ -321,7 +374,8 @@ CREATE TABLE IF NOT EXISTS ev_realname (
     create_time DATETIME NOT NULL,
     update_time DATETIME NOT NULL,
     UNIQUE KEY uk_user (user_id),
-    KEY idx_student_no (student_no)
+    KEY idx_student_no (student_no),
+    CONSTRAINT chk_realname_id_type CHECK (id_type IN (1,2))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ev_driver_license (
@@ -338,7 +392,8 @@ CREATE TABLE IF NOT EXISTS ev_driver_license (
     reviewed_at DATETIME NULL,
     create_time DATETIME NOT NULL,
     update_time DATETIME NOT NULL,
-    KEY idx_user (user_id)
+    KEY idx_user (user_id),
+    CONSTRAINT chk_driver_license_status CHECK (status IN (0,1,2,3))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ev_rfid_pass (
@@ -351,7 +406,8 @@ CREATE TABLE IF NOT EXISTS ev_rfid_pass (
     create_time DATETIME NOT NULL,
     update_time DATETIME NOT NULL,
     UNIQUE KEY uk_pass_no (pass_no),
-    KEY idx_user (user_id)
+    KEY idx_user (user_id),
+    CONSTRAINT chk_rfid_pass_status CHECK (status IN (0,1,2,3))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS ev_private_vehicle (
@@ -432,6 +488,10 @@ CREATE TABLE IF NOT EXISTS ev_maintenance_appointment (
     maintenance_time DATETIME NULL,
     status INT NOT NULL DEFAULT 0,
     total_price DECIMAL(10,2) NOT NULL DEFAULT 0,
+    plan_id BIGINT NULL,
+    payment_method VARCHAR(32) NOT NULL DEFAULT '',
+    payment_time DATETIME NULL,
+    repair_note VARCHAR(255) NOT NULL DEFAULT '',
     create_time DATETIME NOT NULL,
     KEY idx_user (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -479,7 +539,7 @@ CREATE TABLE IF NOT EXISTS ev_home_pile (
     user_id BIGINT NOT NULL,
     pile_no VARCHAR(32) NOT NULL,
     name VARCHAR(64) NOT NULL DEFAULT '',
-    power DECIMAL(10,2) NOT NULL DEFAULT 7.00,
+    power DECIMAL(10,2) NOT NULL DEFAULT 0.24,
     status INT NOT NULL DEFAULT 1,
     create_time DATETIME NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -492,4 +552,46 @@ CREATE TABLE IF NOT EXISTS ev_home_pile_share (
     price DECIMAL(10,2) NOT NULL DEFAULT 1.00,
     available INT NOT NULL DEFAULT 1,
     create_time DATETIME NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS ev_order_lock (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    vehicle_id BIGINT NOT NULL,
+    order_type VARCHAR(16) NOT NULL,
+    order_id BIGINT NOT NULL,
+    locked_at DATETIME NOT NULL,
+    expire_at DATETIME NOT NULL,
+    status TINYINT NOT NULL DEFAULT 1,
+    release_reason VARCHAR(16) NOT NULL DEFAULT '',
+    release_time DATETIME NULL,
+    KEY idx_vehicle_status (vehicle_id, status),
+    KEY idx_user_status (user_id, status),
+    KEY idx_status_expire (status, expire_at),
+    CONSTRAINT chk_order_lock_status CHECK (status IN (0,1))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS ev_fault_report (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    report_no VARCHAR(64) NOT NULL,
+    user_id BIGINT NOT NULL,
+    car_id BIGINT NOT NULL,
+    order_id BIGINT NULL,
+    source VARCHAR(16) NOT NULL DEFAULT 'scan',
+    fault_type TINYINT NOT NULL,
+    description VARCHAR(512) NOT NULL,
+    images TEXT,
+    location_text VARCHAR(256) NOT NULL DEFAULT '',
+    latitude DECIMAL(10,6) NULL,
+    longitude DECIMAL(10,6) NULL,
+    status TINYINT NOT NULL DEFAULT 0,
+    handler VARCHAR(64) NOT NULL DEFAULT '',
+    handle_remark VARCHAR(255) NOT NULL DEFAULT '',
+    create_time DATETIME NOT NULL,
+    update_time DATETIME NOT NULL,
+    UNIQUE KEY uk_report_no (report_no),
+    KEY idx_user (user_id),
+    KEY idx_status (status),
+    CONSTRAINT chk_fault_status CHECK (status IN (0,1,2,3)),
+    CONSTRAINT chk_fault_type CHECK (fault_type BETWEEN 1 AND 6)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

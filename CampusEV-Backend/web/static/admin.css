@@ -51,6 +51,17 @@ input, select, textarea { padding: .4rem .6rem; border: 1px solid var(--border);
 .bar-track { flex: 1; height: 20px; background: #e2e8f0; border-radius: 4px; overflow: hidden; }
 .bar-fill { height: 100%; background: var(--primary); border-radius: 4px; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+.nav-group { padding: .75rem 1.25rem .25rem; font-size: .7rem; text-transform: uppercase; letter-spacing: .05em; color: #64748b; }
+.flash { padding: .75rem 1rem; border-radius: 8px; margin-bottom: 1rem; font-size: .9rem; }
+.flash-ok { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
+.flash-err { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
+.form-grid .form-field { margin-bottom: .75rem; }
+.form-grid label { display: block; font-size: .875rem; margin-bottom: .25rem; }
+.form-grid input, .form-grid select, .form-grid textarea { width: 100%; max-width: 100%; }
+.form-actions { margin-top: 1rem; display: flex; gap: .5rem; flex-wrap: wrap; }
+.empty-cell { text-align: center; color: var(--muted); padding: 2rem !important; }
+.card-form { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 1rem; margin-top: 1rem; }
+.card-form label { display: inline-block; margin-right: .75rem; font-size: .875rem; }
 @media (max-width: 768px) {
   .layout { flex-direction: column; }
   .sidebar { width: 100%; }

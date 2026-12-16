@@ -9,6 +9,7 @@ func Register(mux *http.ServeMux, a *API) {
 	mux.HandleFunc("POST /dev-api/register", a.Register)
 	mux.HandleFunc("POST /dev-api/login", a.PasswordLogin)
 	mux.HandleFunc("GET /dev-api/getInfo", a.GetInfo)
+	mux.HandleFunc("POST /dev-api/user/avatar", a.UpdateAvatar)
 	mux.HandleFunc("POST /dev-api/logout", a.Logout)
 
 	mux.HandleFunc("GET /dev-api/common/school/list", a.SchoolList)
@@ -48,6 +49,8 @@ func Register(mux *http.ServeMux, a *API) {
 
 	mux.HandleFunc("GET /dev-api/bs-car/car/list", a.CarList)
 	mux.HandleFunc("GET /dev-api/bs-car/pressureDetection/list", a.PressureList)
+	mux.HandleFunc("GET /dev-api/vehicle/mine", a.MineVehicles)
+	mux.HandleFunc("GET /dev-api/ride/scan", a.RideScan)
 
 	mux.HandleFunc("GET /dev-api/bs-smart-charger/station/alllist", a.StationAllList)
 	mux.HandleFunc("GET /dev-api/bs-smart-charger/pile/alllist", a.PileAllList)
@@ -70,8 +73,28 @@ func Register(mux *http.ServeMux, a *API) {
 	mux.HandleFunc("POST /dev-api/ride/end", a.RideEnd)
 	mux.HandleFunc("POST /dev-api/ride/pay", a.RidePay)
 	mux.HandleFunc("GET /dev-api/ride/orders", a.RideOrders)
+	mux.HandleFunc("POST /dev-api/ride/orders/{rideId}/cancel", a.RideOrderCancel)
+	mux.HandleFunc("POST /dev-api/bs-smart-charger/orders/{orderId}/cancel", a.ChargingOrderCancel)
+
+	mux.HandleFunc("POST /dev-api/fault/report", a.FaultReport)
+	mux.HandleFunc("GET /dev-api/fault/reports", a.FaultReportsList)
+	mux.HandleFunc("GET /dev-api/fault/reports/{id}", a.FaultReportDetail)
+
+	mux.HandleFunc("GET /dev-api/ops/dispatch", a.DispatchOverview)
+	mux.HandleFunc("GET /dev-api/swap/cabinets", a.SwapCabinets)
+	mux.HandleFunc("GET /dev-api/swap/vehicles", a.SwapVehicles)
+	mux.HandleFunc("POST /dev-api/swap/execute", a.SwapExecute)
+	mux.HandleFunc("GET /dev-api/swap/records", a.SwapRecords)
+	mux.HandleFunc("GET /dev-api/vehicle/health", a.VehicleHealth)
+	mux.HandleFunc("POST /dev-api/ride/brake-rating", a.BrakeRating)
+	mux.HandleFunc("GET /dev-api/bs-vehicle-owner/maintenance-plan/list", a.MaintPlans)
+	mux.HandleFunc("POST /dev-api/bs-vehicle-owner/maintenance-appointment/{id}/start", a.MaintStart)
+	mux.HandleFunc("POST /dev-api/bs-vehicle-owner/maintenance-appointment/{id}/finish", a.MaintFinish)
+	mux.HandleFunc("POST /dev-api/bs-vehicle-owner/maintenance-appointment/{id}/cancel", a.MaintCancel)
+	mux.HandleFunc("POST /dev-api/bs-vehicle-owner/maintenance-appointment/{id}/pay", a.MaintPay)
 
 	mux.HandleFunc("GET /dev-api/bs-weather-report/weather/getCurrentDayData/{city}", a.WeatherCurrent)
 	mux.HandleFunc("GET /dev-api/common/city/list", a.CityList)
 	mux.HandleFunc("GET /dev-api/common/province/list", a.ProvinceList)
+	mux.HandleFunc("GET /dev-api/common/media", a.MediaCatalog)
 }

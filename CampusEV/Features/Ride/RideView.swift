@@ -16,6 +16,13 @@ struct RideView: View {
     @State private var showRealName = false
     @State private var showCredit = false
     @State private var showWallet = false
+    @State private var cancelRideId: Int?
+    @State private var showCancelConfirm = false
+    @State private var scanHint: String?
+    @State private var scanning = false
+    @State private var pendingBrakeRideId: Int?
+    @State private var brakeScore = 5
+    @State private var showBrakeRating = false
 
     private var canRide: Bool {
         app.realNameStatus == 2 && app.creditScore >= 40
@@ -36,6 +43,9 @@ struct RideView: View {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 16) {
                     speedLimitBar
+                    if rideLimit?.rainy == true {
+                        rainDispatchCard
+                    }
                     if app.realNameStatus != 2 {
                         gateCard(
                             title: "需先完成实名认证才可使用车辆",
@@ -90,7 +100,90 @@ struct RideView: View {
             .sheet(isPresented: $showWallet) {
                 NavigationStack { WalletView().environmentObject(app) }
             }
+            .confirmationDialog(
+                "确定取消该待支付订单？取消后车辆将解除锁定。",
+                isPresented: $showCancelConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("取消订单", role: .destructive) {
+                    if let id = cancelRideId { cancelRide(id) }
+                }
+                Button("返回", role: .cancel) {}
+            }
+            .sheet(isPresented: $showBrakeRating) {
+                brakeRatingSheet
+            }
         }
+    }
+
+    private var rainDispatchCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("雨天调度 · \(rideLimit?.weather ?? "降雨")")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(Theme.ink)
+            Text(rideLimit?.weatherAdvice ?? "雨天请降低车速，优先前往有雨棚站点")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.sub)
+            if let stations = rideLimit?.dispatchStations {
+                ForEach(stations.filter { $0.recommended == true || $0.covered == true }.prefix(3)) { station in
+                    Button {
+                        selectedStationId = station.stationId
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(station.name ?? "站点")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(Theme.ink)
+                                Text(station.reason ?? "")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Theme.sub)
+                            }
+                            Spacer()
+                            Text("空闲 \(station.idleCount ?? 0)")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Theme.green)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .card(padding: 14)
+    }
+
+    private var brakeRatingSheet: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("请为本次骑行的刹车性能打分")
+                    .font(.system(size: 16, weight: .bold))
+                Text("评分会进入车辆健康分，低于预期的刹车会拉低车辆可用性。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.sub)
+                HStack(spacing: 10) {
+                    ForEach(1...5, id: \.self) { value in
+                        Button {
+                            brakeScore = value
+                        } label: {
+                            Image(systemName: value <= brakeScore ? "star.fill" : "star")
+                                .font(.system(size: 26))
+                                .foregroundStyle(Theme.orange)
+                        }
+                    }
+                }
+                Button("提交评分") { submitBrakeRating() }
+                    .buttonStyle(PrimaryButtonStyle())
+                Spacer()
+            }
+            .padding(20)
+            .navigationTitle("刹车评价")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("稍后") { showBrakeRating = false }
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 
     private var speedLimitBar: some View {
@@ -103,6 +196,11 @@ struct RideView: View {
                 Text("· \(period)")
                     .font(.system(size: 11))
                     .foregroundStyle(Theme.sub)
+            }
+            if rideLimit?.rainy == true, let weather = rideLimit?.weatherName ?? rideLimit?.weather {
+                Text("· \(weather)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.blue)
             }
             Spacer()
         }
@@ -131,6 +229,7 @@ struct RideView: View {
     private var pickSection: some View {
         VStack(spacing: 14) {
             stationBar
+            scanCard
 
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -218,20 +317,40 @@ struct RideView: View {
         .card(padding: 12)
     }
 
+    private var scanCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("扫描车辆二维码")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(Theme.ink)
+                Spacer()
+                if scanning {
+                    ProgressView()
+                }
+            }
+            QRScannerView(
+                onCode: { code in
+                    Task { await handleScan(code) }
+                },
+                onUnavailable: { message in
+                    scanHint = message
+                }
+            )
+            Text(scanHint ?? "也可以直接从下方列表选择车辆开锁")
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.sub)
+        }
+        .card(padding: 14)
+    }
+
     private func nearbyRow(_ car: NearbyVehicle) -> some View {
         let selected = selectedCarId == car.carId
         return Button {
             selectedCarId = car.carId
         } label: {
             HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(selected ? Theme.green.opacity(0.16) : Theme.mint)
-                        .frame(width: 42, height: 42)
-                    Image(systemName: "bolt.car.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(Theme.green)
-                }
+                CarImageView(path: car.mainImage, height: 42, corner: 12)
+                    .frame(width: 42)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(car.title)
@@ -244,6 +363,9 @@ struct RideView: View {
                             .foregroundStyle(Theme.sub)
                             .lineLimit(1)
                     }
+                    Text("健康 \(car.healthScore ?? 0) · 电量 \(car.batterySoc ?? 0)%")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(car.suggestSwap == true ? Theme.orange : Theme.green)
                 }
 
                 Spacer()
@@ -404,34 +526,58 @@ struct RideView: View {
         VStack(alignment: .leading, spacing: 10) {
             SectionTitle(title: "待支付骑行订单")
             ForEach(pendingOrders) { order in
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(order.carName ?? "电动车")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Theme.ink)
-                        PlateView(plate: order.licenseTag ?? "", nature: order.plateNature, compact: true)
-                        Text("\(order.durationText) · \(order.distanceText)")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.sub)
-                    }
-                    Spacer()
-                    VStack(alignment: .trailing, spacing: 6) {
-                        Text(order.amountText)
-                            .font(.system(size: 16, weight: .bold, design: .rounded))
-                            .foregroundStyle(Theme.ink)
-                        Button {
-                            payRide(order)
-                        } label: {
-                            Text("支付")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
-                                .background(Theme.green)
-                                .clipShape(Capsule())
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(order.carName ?? "电动车")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(Theme.ink)
+                            PlateView(plate: order.licenseTag ?? "", nature: order.plateNature, compact: true)
+                            Text("\(order.durationText) · \(order.distanceText)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Theme.sub)
+                            if let expire = order.lockExpireTime, !expire.isEmpty {
+                                Text("车辆已锁定 · 锁定至 \(DateText.short(expire))")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(Theme.orange)
+                            } else if order.locked == true {
+                                Text("车辆已锁定 · 到期自动取消")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(Theme.orange)
+                            }
                         }
-                        .disabled(busy)
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 6) {
+                            Text(order.amountText)
+                                .font(.system(size: 16, weight: .bold, design: .rounded))
+                                .foregroundStyle(Theme.ink)
+                            Button {
+                                payRide(order)
+                            } label: {
+                                Text("支付")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 6)
+                                    .background(Theme.green)
+                                    .clipShape(Capsule())
+                            }
+                            .disabled(busy)
+                        }
                     }
+                    Button {
+                        cancelRideId = order.rideId
+                        showCancelConfirm = true
+                    } label: {
+                        Text("取消订单")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.red)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(Theme.red.opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .disabled(busy)
                 }
                 .card(padding: 14)
             }
@@ -494,6 +640,15 @@ struct RideView: View {
                     .font(.system(size: 14, weight: .bold, design: .rounded))
                     .foregroundStyle(Theme.ink)
                 StatusChip(text: order.statusText, color: StatusColor.ride(order.status))
+                if (order.status == 2 || order.status == 3) && order.brakeRated != true {
+                    Button("评刹车") {
+                        pendingBrakeRideId = order.rideId
+                        brakeScore = 5
+                        showBrakeRating = true
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.green)
+                }
             }
         }
         .card(padding: 12)
@@ -514,13 +669,36 @@ struct RideView: View {
         do {
             rideLimit = try await APIClient.shared.rideLimit()
             active = try await APIClient.shared.rideActive()
-            nearby = try await APIClient.shared.rideNearby(
+            let fetched = try await APIClient.shared.rideNearby(
                 stationId: selectedStationId,
                 campusId: app.campusId
             )
+            nearby = fetched
+            if let selectedCarId, !fetched.contains(where: { $0.carId == selectedCarId }) {
+                self.selectedCarId = nil
+            }
             orders = try await APIClient.shared.rideOrders()
             if selectedStationId == nil { selectedStationId = app.stations.first?.id }
         } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    private func handleScan(_ code: String) async {
+        guard !scanning else { return }
+        scanning = true
+        defer { scanning = false }
+        do {
+            let car = try await APIClient.shared.rideScan(code: code)
+            if !nearby.contains(where: { $0.carId == car.carId }) {
+                nearby.insert(car, at: 0)
+            }
+            selectedCarId = car.carId
+            scanHint = "已识别 \(car.title) · \(car.licenseTag ?? "")"
+            errorText = nil
+            app.showToast("已识别车辆，可开锁")
+        } catch {
+            scanHint = error.localizedDescription
             errorText = error.localizedDescription
         }
     }
@@ -550,16 +728,43 @@ struct RideView: View {
             do {
                 let result = try await APIClient.shared.rideEnd(rideId: ride.rideId, stationId: stationId)
                 if result.paid == false {
-                    app.showToast("余额不足，订单已转为待支付，请充值后支付")
+                    var msg = "余额不足，订单已转为待支付，请充值后支付"
+                    if let expire = result.lockExpireTime, !expire.isEmpty {
+                        msg += "（锁定至 \(DateText.short(expire))）"
+                    }
+                    app.showToast(msg)
                 } else {
                     app.showToast(String(format: "还车成功，费用 ¥%.2f", result.amount ?? 0))
                 }
                 await app.refreshProfile()
                 await refresh(showLoading: false)
+                if result.needsBrakeRating != false {
+                    pendingBrakeRideId = ride.rideId
+                    brakeScore = 5
+                    showBrakeRating = true
+                }
             } catch {
                 app.showToast(error.localizedDescription)
             }
             busy = false
+        }
+    }
+
+    private func submitBrakeRating() {
+        guard let rideId = pendingBrakeRideId else {
+            showBrakeRating = false
+            return
+        }
+        Task {
+            do {
+                try await APIClient.shared.rateBrake(rideId: rideId, score: brakeScore)
+                app.showToast("刹车评分已计入车辆健康分")
+                showBrakeRating = false
+                pendingBrakeRideId = nil
+                await app.loadFleet()
+            } catch {
+                app.showToast(error.localizedDescription)
+            }
         }
     }
 
@@ -569,6 +774,20 @@ struct RideView: View {
             do {
                 try await APIClient.shared.ridePay(rideId: order.rideId)
                 app.showToast("支付成功")
+                await refresh(showLoading: false)
+            } catch {
+                app.showToast(error.localizedDescription)
+            }
+            busy = false
+        }
+    }
+
+    private func cancelRide(_ rideId: Int) {
+        busy = true
+        Task {
+            do {
+                try await APIClient.shared.cancelRideOrder(rideId: rideId)
+                app.showToast("订单已取消")
                 await refresh(showLoading: false)
             } catch {
                 app.showToast(error.localizedDescription)

@@ -11,6 +11,7 @@ final class AppState: ObservableObject {
     @Published var user: SysUser?
     @Published var roles: [String] = []
     @Published var myCars: [BsCar] = []
+    @Published var myVehicles: [MineVehicle] = []
     @Published var fleet: [BsCar] = []
     @Published var fleetTotal = 0
     @Published var stations: [ChargingStation] = []
@@ -24,6 +25,9 @@ final class AppState: ObservableObject {
     @Published var realNameStatus: Int = 0
     @Published var licenseStatus: Int = 0
     @Published var balance: Double = 0
+    @Published var hasMonthlyRent: Bool = false
+    @Published var monthlyRentVehicleId: Int?
+    @Published var dispatch: DispatchOverview?
 
     @Published var toast: String?
     @Published var lastError: String?
@@ -42,8 +46,9 @@ final class AppState: ObservableObject {
                 demoSession = DemoSession(
                     stationName: "爱闪充（万科蓝山）充电站",
                     pileName: "1号充电桩",
-                    carTitle: "特斯拉",
+                    carTitle: "小牛",
                     carId: 1,
+                    pilePowerKW: 0.48,
                     startDate: Date().addingTimeInterval(-12 * 60)
                 )
             }
@@ -124,6 +129,31 @@ final class AppState: ObservableObject {
         await bootstrap()
     }
 
+    func register(
+        phone: String,
+        password: String,
+        captcha: String,
+        nickName: String?,
+        schoolId: Int,
+        campusId: Int
+    ) async throws {
+        let result = try await api.register(
+            phone: phone,
+            password: password,
+            captcha: captcha,
+            nickName: nickName,
+            schoolId: schoolId,
+            campusId: campusId
+        )
+        guard let token = result.token, !token.isEmpty else {
+            throw APIError.server("注册成功但未返回登录凭证")
+        }
+        api.token = token
+        TokenStore.save(token)
+        isLoggedIn = true
+        await bootstrap()
+    }
+
     func logout() {
         api.token = nil
         TokenStore.clear()
@@ -132,6 +162,7 @@ final class AppState: ObservableObject {
         user = nil
         roles = []
         myCars = []
+        myVehicles = []
         fleet = []
         stations = []
         piles = []
@@ -143,18 +174,25 @@ final class AppState: ObservableObject {
         realNameStatus = 0
         licenseStatus = 0
         balance = 0
+        hasMonthlyRent = false
+        monthlyRentVehicleId = nil
+        dispatch = nil
     }
 
     func applyUserInfo(_ info: UserInfoResponse) {
         user = info.user
         roles = info.roles ?? []
-        myCars = (info.cars ?? []).compactMap { $0.car }
+        if let cars = info.cars {
+            myCars = cars.compactMap { $0.car }
+        }
         campusId = info.campusId
         campusName = info.campusName ?? ""
         realNameStatus = info.realNameStatus ?? 0
         licenseStatus = info.licenseStatus ?? 0
         creditScore = info.creditScore ?? 100
         balance = info.balance ?? 0
+        hasMonthlyRent = info.hasMonthlyRent ?? false
+        monthlyRentVehicleId = info.monthlyRentVehicleId
     }
 
     func loadCampuses() async {
@@ -164,8 +202,7 @@ final class AppState: ObservableObject {
                let match = campuses.first(where: { $0.id == id }) {
                 campusName = match.name
             } else if campusName.isEmpty, let first = campuses.first {
-                campusId = first.id
-                campusName = first.name
+                await switchCampus(first)
             }
         } catch {
             lastError = error.localizedDescription
@@ -176,15 +213,24 @@ final class AppState: ObservableObject {
         do {
             let info = try await api.userInfo()
             applyUserInfo(info)
-            if let wallet = try await api.wallet(), let bal = wallet.balance {
-                balance = bal
-            }
-            if let credit = try await api.creditInfo(), let score = credit.score {
-                creditScore = score
-            }
         } catch {
             if case APIError.unauthorized = error {
                 logout()
+            }
+        }
+    }
+
+    func uploadAvatar(_ data: Data) async {
+        do {
+            let path = try await api.uploadImage(data: data, filename: "avatar.jpg")
+            try await api.updateAvatar(path)
+            await refreshProfile()
+            showToast("头像已更新")
+        } catch {
+            if case APIError.unauthorized = error {
+                logout()
+            } else {
+                showToast(error.localizedDescription)
             }
         }
     }
@@ -198,7 +244,8 @@ final class AppState: ObservableObject {
             async let p: Void = loadPiles()
             async let f: Void = loadFleet()
             async let o: Void = loadOrders()
-            _ = await (s, p, f, o)
+            async let d: Void = loadDispatch()
+            _ = await (s, p, f, o, d)
             showToast("已切换到 \(campus.name)")
         } catch {
             showToast(error.localizedDescription)
@@ -222,23 +269,35 @@ final class AppState: ObservableObject {
         async let stationTask: Void = loadStations()
         async let pileTask: Void = loadPiles()
         async let orderTask: Void = loadOrders()
-        _ = await (fleetTask, stationTask, pileTask, orderTask)
+        async let mineTask: Void = loadMyVehicles()
+        async let dispatchTask: Void = loadDispatch()
+        _ = await (fleetTask, stationTask, pileTask, orderTask, mineTask, dispatchTask)
+    }
+
+    func loadDispatch() async {
+        do {
+            dispatch = try await api.dispatchOverview(campusId: campusId)
+        } catch {
+            lastError = error.localizedDescription
+        }
     }
 
     func loadFleet(keyword: String? = nil) async {
         isLoadingFleet = true
         defer { isLoadingFleet = false }
         do {
-            let result = try await api.cars(keyword: keyword)
-            let items = result.items
-            if let id = campusId {
-                let filtered = items.filter { $0.campusId == nil || $0.campusId == id }
-                fleet = filtered
-                fleetTotal = filtered.count
-            } else {
-                fleet = items
-                fleetTotal = result.total
-            }
+            let result = try await api.cars(keyword: keyword, campusId: campusId)
+            fleet = result.items
+            fleetTotal = result.total
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func loadMyVehicles() async {
+        do {
+            myVehicles = try await api.mineVehicles()
+            myCars = myVehicles.compactMap(\.asCampusCar)
         } catch {
             lastError = error.localizedDescription
         }
@@ -291,6 +350,7 @@ final class AppState: ObservableObject {
             pileName: pile.name,
             carTitle: car.title,
             carId: car.carId,
+            pilePowerKW: pile.chargingPileCapacity ?? 0.48,
             startDate: Date()
         )
         showToast("已进入本地演示模式（未写入服务器）")
@@ -308,12 +368,14 @@ final class AppState: ObservableObject {
             carId: order.carId ?? 0
         )
         await loadOrders()
+        await refreshProfile()
         showToast("已结束充电")
     }
 
     func pay(order: ChargingOrder) async throws {
         try await api.pay(orderId: order.chargingOrdersId)
         await loadOrders()
+        await refreshProfile()
         showToast("支付成功")
     }
 

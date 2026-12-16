@@ -1,12 +1,37 @@
 {{define "form_content"}}
-<form method="POST" action="{{.FormAction}}" class="table-wrap" style="padding:1.5rem;max-width:480px">
-  {{range .FormFields}}
-  <p style="margin-bottom:.75rem">
-    <label>{{.Label}}</label><br>
-    <input name="{{.Name}}" value="{{.Value}}" type="{{.Type}}" style="width:100%">
-  </p>
-  {{end}}
-  <button type="submit" class="btn">保存</button>
-  <a href="/admin/vehicles" style="margin-left:.5rem">返回</a>
-</form>
+{{if .Message}}
+<div class="flash {{if .MsgOK}}flash-ok{{else}}flash-err{{end}}">{{.Message}}</div>
+{{end}}
+<div class="table-wrap form-grid" style="padding:1.5rem;max-width:640px">
+  <h3 style="margin-bottom:1rem">{{.FormTitle}}</h3>
+  <form method="POST" action="{{.FormAction}}">
+    {{range .FormFields}}
+    {{if eq .Type "hidden"}}
+    <input type="hidden" name="{{.Name}}" value="{{.Value}}">
+    {{else}}
+    <p class="form-field">
+      {{if ne .Label ""}}<label for="f-{{.Name}}">{{.Label}}</label>{{end}}
+      {{if eq .Type "select"}}
+      {{$field := .}}
+      <select id="f-{{.Name}}" name="{{.Name}}">
+        {{range .Options}}
+        <option value="{{.Value}}" {{if eq $field.Value .Value}}selected{{end}}>{{.Label}}</option>
+        {{end}}
+      </select>
+      {{else if eq .Type "textarea"}}
+      <textarea id="f-{{.Name}}" name="{{.Name}}" rows="3">{{.Value}}</textarea>
+      {{else if eq .Type "checkbox"}}
+      <input id="f-{{.Name}}" name="{{.Name}}" type="checkbox" value="1" {{if .Checked}}checked{{end}}>
+      {{else}}
+      <input id="f-{{.Name}}" name="{{.Name}}" value="{{.Value}}" type="{{.Type}}">
+      {{end}}
+    </p>
+    {{end}}
+    {{end}}
+    <p class="form-actions">
+      <button type="submit" class="btn">保存</button>
+      <a class="btn btn-secondary" href="{{if .ListURL}}{{.ListURL}}{{else}}/admin{{end}}">返回列表</a>
+    </p>
+  </form>
+</div>
 {{end}}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"campus-ev/internal/biz"
 	"campus-ev/internal/response"
 	"campus-ev/internal/timefmt"
 	"database/sql"
@@ -33,20 +34,25 @@ func (a *API) MaintStationList(w http.ResponseWriter, r *http.Request) {
 }
 
 type maintAppointBody struct {
-	Type                         int    `json:"type"`
-	MaintenanceServiceStationID  int64  `json:"maintenanceServiceStationId"`
+	Type                          int    `json:"type"`
+	MaintenanceServiceStationID   int64  `json:"maintenanceServiceStationId"`
 	MaintenanceServiceStationName string `json:"maintenanceServiceStationName"`
-	MaintenanceTime              string `json:"maintenanceTime"`
-	DeliveryTime                 string `json:"deliveryTime"`
-	AppointTime                  string `json:"appointTime"`
-	CarID                        int64  `json:"carId"`
-	CustomerName                 string `json:"customerName"`
-	CustomerPhone                string `json:"customerPhone"`
+	MaintenanceTime               string `json:"maintenanceTime"`
+	DeliveryTime                  string `json:"deliveryTime"`
+	AppointTime                   string `json:"appointTime"`
+	PlanID                        int64  `json:"planId"`
+	CarID                         int64  `json:"carId"`
+	CustomerName                  string `json:"customerName"`
+	CustomerPhone                 string `json:"customerPhone"`
 }
 
 func (a *API) MaintAppointment(w http.ResponseWriter, r *http.Request) {
 	uid, ok := a.requireUser(w, r)
 	if !ok {
+		return
+	}
+	if okRent, _ := biz.HasActiveMonthlyRent(a.DB, uid); !okRent {
+		response.BizErr(w, "仅月租用户可预约维保")
 		return
 	}
 	var body maintAppointBody
@@ -57,15 +63,17 @@ func (a *API) MaintAppointment(w http.ResponseWriter, r *http.Request) {
 	now := timefmt.Now()
 	no := fmt.Sprintf("MA%d", time.Now().UnixNano())
 	mt, _ := timefmt.ParseLocal(body.MaintenanceTime)
-	res, err := a.DB.Exec(`INSERT INTO ev_maintenance_appointment (appoint_no,user_id,car_id,station_id,station_name,customer_name,customer_phone,maintenance_time,status,total_price,create_time) VALUES (?,?,?,?,?,?,?,?,0,0,?)`,
+	planID, price, _ := biz.ResolveMaintPlan(a.DB, body.MaintenanceServiceStationID, body.PlanID, body.Type)
+	res, err := a.DB.Exec(`INSERT INTO ev_maintenance_appointment (appoint_no,user_id,car_id,station_id,station_name,customer_name,customer_phone,maintenance_time,status,total_price,plan_id,create_time) VALUES (?,?,?,?,?,?,?,?,0,?,?,?)`,
 		no, uid, body.CarID, body.MaintenanceServiceStationID, body.MaintenanceServiceStationName,
-		body.CustomerName, body.CustomerPhone, mt, now)
+		body.CustomerName, body.CustomerPhone, mt, price, planID, now)
 	if err != nil {
 		response.BizErr(w, "预约失败")
 		return
 	}
 	id, _ := res.LastInsertId()
-	response.OK(w, "", map[string]any{"id": id, "paymentAmount": 0, "paymentId": fmt.Sprintf("PAY%d", id)})
+	biz.SyncVehicleOpsStatus(a.DB, body.CarID)
+	response.OK(w, "", map[string]any{"id": id, "paymentAmount": price, "paymentId": id, "status": 0, "statusLabel": biz.MaintStatusLabel(0)})
 }
 
 func (a *API) MaintAppointmentList(w http.ResponseWriter, r *http.Request) {
@@ -74,6 +82,7 @@ func (a *API) MaintAppointmentList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := a.DB.Query(`SELECT id,appoint_no,car_id,station_id,station_name,customer_name,customer_phone,maintenance_time,status,total_price,create_time FROM ev_maintenance_appointment WHERE user_id=? ORDER BY id DESC`, uid)
+
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
@@ -89,7 +98,7 @@ func (a *API) MaintAppointmentList(w http.ResponseWriter, r *http.Request) {
 		list = append(list, map[string]any{
 			"id": id, "appointNo": no, "carId": carID, "stationId": stID, "stationName": stName,
 			"customerName": cname, "customerPhone": cphone, "maintenanceTime": timefmt.Format(mt.Time),
-			"status": status, "totalPrice": price, "createTime": timefmt.Format(ct.Time),
+			"status": status, "statusLabel": biz.MaintStatusLabel(status), "totalPrice": price, "createTime": timefmt.Format(ct.Time),
 		})
 	}
 	response.OK(w, "", list)

@@ -1,15 +1,34 @@
 {{define "filter_list_content"}}
+{{if .Message}}
+<div class="flash {{if .MsgOK}}flash-ok{{else}}flash-err{{end}}">{{.Message}}</div>
+{{end}}
 <div class="toolbar">
-  <a class="btn btn-sm btn-secondary" href="/admin/charging-orders">全部</a>
-  <a class="btn btn-sm" href="/admin/charging-orders?status=1">进行中</a>
-  <a class="btn btn-sm" href="/admin/charging-orders?status=2">待支付</a>
-  <a class="btn btn-sm" href="/admin/charging-orders?status=3">已完成</a>
+  <form method="GET" action="{{if .ListURL}}{{.ListURL}}{{else}}.{{end}}" class="inline">
+    <input name="q" placeholder="搜索" value="{{.Q}}">
+    {{range .Filters}}
+    <select name="{{.Name}}">
+      <option value="">{{.Label}}</option>
+      {{range .Options}}
+      <option value="{{.Value}}" {{if eq $.Value .Value}}selected{{end}}>{{.Label}}</option>
+      {{end}}
+    </select>
+    {{end}}
+    <button class="btn btn-sm" type="submit">筛选</button>
+  </form>
+  {{if .NewURL}}<a class="btn btn-sm" href="{{.NewURL}}">新增</a>{{end}}
 </div>
 <div class="table-wrap">
 <table>
-  <tr>{{range .Headers}}<th>{{.}}</th>{{end}}</tr>
+  <tr>{{range .Headers}}<th>{{.}}</th>{{end}}<th>操作</th></tr>
+  {{if not .Rows}}
+  <tr><td colspan="99" class="empty-cell">{{if .EmptyText}}{{.EmptyText}}{{else}}暂无数据{{end}}</td></tr>
+  {{else}}
   {{range $row := .Rows}}
-  <tr>{{range $cell := $row.Cells}}<td>{{$cell}}</td>{{end}}</tr>
+  <tr>
+    {{range $cell := $row.Cells}}<td>{{$cell}}</td>{{end}}
+    <td>{{$row.Actions}}</td>
+  </tr>
+  {{end}}
   {{end}}
 </table>
 </div>

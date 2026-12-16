@@ -1,0 +1,6 @@
+.env
+backups/
+/tmp/
+uploads/
+*.log
+campus-ev-server

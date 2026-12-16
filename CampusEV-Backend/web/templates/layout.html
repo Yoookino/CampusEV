@@ -12,24 +12,40 @@
   <aside class="sidebar">
     <h1>校园电驴 CampusEV</h1>
     <nav>
+      <div class="nav-group">概览</div>
       <a href="/admin" {{if eq .Nav "dashboard"}}class="active"{{end}}>数据看板</a>
+      <div class="nav-group">运营</div>
       <a href="/admin/vehicles" {{if eq .Nav "vehicles"}}class="active"{{end}}>车辆管理</a>
       <a href="/admin/stations" {{if eq .Nav "stations"}}class="active"{{end}}>充电站</a>
       <a href="/admin/piles" {{if eq .Nav "piles"}}class="active"{{end}}>充电桩</a>
       <a href="/admin/charging-orders" {{if eq .Nav "charging"}}class="active"{{end}}>充电订单</a>
       <a href="/admin/ride-orders" {{if eq .Nav "rides"}}class="active"{{end}}>骑行订单</a>
+      <a href="/admin/order-locks" {{if eq .Nav "order-locks"}}class="active"{{end}}>订单锁</a>
+      <a href="/admin/fault-reports" {{if eq .Nav "fault-reports"}}class="active"{{end}}>故障申报</a>
+      <div class="nav-group">用户</div>
       <a href="/admin/users" {{if eq .Nav "users"}}class="active"{{end}}>用户管理</a>
-      <a href="/admin/maintenance" {{if eq .Nav "maint"}}class="active"{{end}}>维保</a>
-      <a href="/admin/batteries" {{if eq .Nav "batteries"}}class="active"{{end}}>电池换电</a>
-      <a href="/admin/tire-pressure" {{if eq .Nav "tire"}}class="active"{{end}}>胎压检测</a>
-      <a href="/admin/campuses" {{if eq .Nav "campuses"}}class="active"{{end}}>校区</a>
       <a href="/admin/realname" {{if eq .Nav "realname"}}class="active"{{end}}>实名审核</a>
       <a href="/admin/license" {{if eq .Nav "license"}}class="active"{{end}}>驾照审核</a>
-      <a href="/admin/wallet" {{if eq .Nav "wallet"}}class="active"{{end}}>钱包</a>
-      <a href="/admin/pass-products" {{if eq .Nav "pass"}}class="active"{{end}}>卡券产品</a>
+      <a href="/admin/wallet" {{if eq .Nav "wallet"}}class="active"{{end}}>钱包管理</a>
       <a href="/admin/credit" {{if eq .Nav "credit"}}class="active"{{end}}>信用分</a>
-      <a href="/admin/rfid" {{if eq .Nav "rfid"}}class="active"{{end}}>通行证</a>
+      <a href="/admin/pass-products" {{if eq .Nav "pass"}}class="active"{{end}}>卡券产品</a>
+      <a href="/admin/rfid" {{if eq .Nav "rfid"}}class="active"{{end}}>校园通行证</a>
+      <div class="nav-group">车辆资产</div>
+      <a href="/admin/maintenance" {{if eq .Nav "maint"}}class="active"{{end}}>维保预约</a>
+      <a href="/admin/maintenance-stations" {{if eq .Nav "maint-stations"}}class="active"{{end}}>维保服务站</a>
+      <a href="/admin/maintenance-plans" {{if eq .Nav "maint-plans"}}class="active"{{end}}>维保方案</a>
+      <a href="/admin/batteries" {{if eq .Nav "batteries"}}class="active"{{end}}>电池</a>
+      <a href="/admin/battery-swaps" {{if eq .Nav "battery-swaps"}}class="active"{{end}}>换电记录</a>
+      <a href="/admin/tire-pressure" {{if eq .Nav "tire"}}class="active"{{end}}>胎压检测</a>
+      <a href="/admin/swap-cabinets" {{if eq .Nav "swap-cabinets"}}class="active"{{end}}>换电柜</a>
+      <a href="/admin/brake-ratings" {{if eq .Nav "brake"}}class="active"{{end}}>刹车评分</a>
+      <div class="nav-group">系统</div>
+      <a href="/admin/campuses" {{if eq .Nav "campuses"}}class="active"{{end}}>校区管理</a>
       <a href="/admin/speed-periods" {{if eq .Nav "speed"}}class="active"{{end}}>时段限速</a>
+      <a href="/admin/cities" {{if eq .Nav "cities"}}class="active"{{end}}>城市</a>
+      <a href="/admin/weather" {{if eq .Nav "weather"}}class="active"{{end}}>天气</a>
+      <a href="/admin/home-piles" {{if eq .Nav "home-piles"}}class="active"{{end}}>家用桩</a>
+      <a href="/admin/private-vehicles" {{if eq .Nav "private-vehicles"}}class="active"{{end}}>私人车辆</a>
     </nav>
   </aside>
   <div class="main">

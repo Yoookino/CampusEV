@@ -3,7 +3,17 @@ import SwiftUI
 struct OrdersView: View {
     @EnvironmentObject private var app: AppState
 
-    @State private var filter: OrderFilter = .all
+    @State private var filter: OrderFilter = {
+        #if DEBUG
+        switch ProcessInfo.processInfo.environment["CAMPUS_ORDER_FILTER"] {
+        case "active": return .active
+        case "pending": return .pending
+        case "done": return .done
+        default: break
+        }
+        #endif
+        return .all
+    }()
     @State private var selectedOrder: ChargingOrder?
 
     private enum OrderFilter: String, CaseIterable, Identifiable {
@@ -110,7 +120,15 @@ struct OrdersView: View {
                         .foregroundStyle(Theme.sub)
                 }
                 Spacer()
-                StatusChip(text: order.statusText, color: StatusColor.order(order.chargingOrdersType))
+                VStack(alignment: .trailing, spacing: 4) {
+                    StatusChip(text: order.statusText, color: StatusColor.order(order.chargingOrdersType))
+                    if order.chargingOrdersType == 2,
+                       let expire = order.lockExpireTime, !expire.isEmpty {
+                        Text("锁定至 \(DateText.short(expire))")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(Theme.orange)
+                    }
+                }
             }
 
             HStack(spacing: 0) {
@@ -120,7 +138,7 @@ struct OrdersView: View {
             }
 
             HStack {
-                PlateView(plate: order.licenseTag ?? "", nature: 1, compact: true)
+                PlateView(plate: order.licenseTag ?? "", nature: plateNature(for: order), compact: true)
                 Spacer()
                 Text("查看详情")
                     .font(.system(size: 12, weight: .semibold))
@@ -131,6 +149,12 @@ struct OrdersView: View {
             }
         }
         .card(padding: 16)
+    }
+
+    private func plateNature(for order: ChargingOrder) -> Int? {
+        guard let carId = order.carId else { return nil }
+        return app.myCars.first(where: { $0.carId == carId })?.plateNature
+            ?? app.fleet.first(where: { $0.carId == carId })?.plateNature
     }
 
     private func metric(_ value: String, _ label: String) -> some View {
@@ -155,12 +179,16 @@ struct OrderDetailView: View {
     let order: ChargingOrder
 
     @State private var isWorking = false
+    @State private var showCancelConfirm = false
 
     var body: some View {
         NavigationStack {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 16) {
                     amountHeader
+                    if order.chargingOrdersType == 2 {
+                        lockHint
+                    }
                     detailsCard
                     actions
                 }
@@ -176,7 +204,32 @@ struct OrderDetailView: View {
                         .foregroundStyle(Theme.green)
                 }
             }
+            .confirmationDialog("确定取消该待支付订单？", isPresented: $showCancelConfirm, titleVisibility: .visible) {
+                Button("取消订单", role: .destructive) {
+                    cancelOrder()
+                }
+                Button("返回", role: .cancel) {}
+            }
         }
+    }
+
+    private var lockHint: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "lock.fill")
+                .foregroundStyle(Theme.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("订单锁定中 · 到期自动取消")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                if let expire = order.lockExpireTime, !expire.isEmpty {
+                    Text("锁定至 \(DateText.short(expire))")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.sub)
+                }
+            }
+            Spacer()
+        }
+        .card(padding: 12)
     }
 
     private var amountHeader: some View {
@@ -261,8 +314,17 @@ struct OrderDetailView: View {
             }
             .buttonStyle(PrimaryButtonStyle(enabled: !isWorking))
             .disabled(isWorking)
+
+            Button {
+                showCancelConfirm = true
+            } label: {
+                actionLabel("取消订单", icon: "xmark.circle.fill", primary: false)
+                    .foregroundStyle(Theme.red)
+            }
+            .buttonStyle(PrimaryButtonStyle(enabled: !isWorking))
+            .disabled(isWorking)
         } else {
-            Text("该订单已完成")
+            Text(order.chargingOrdersType == 4 ? "该订单已取消" : "该订单已完成")
                 .font(.system(size: 12))
                 .foregroundStyle(Theme.sub)
                 .frame(maxWidth: .infinity)
@@ -286,6 +348,22 @@ struct OrderDetailView: View {
         Task {
             do {
                 try await operation()
+                await app.loadOrders()
+                dismiss()
+            } catch {
+                app.showToast(error.localizedDescription)
+            }
+            isWorking = false
+        }
+    }
+
+    private func cancelOrder() {
+        isWorking = true
+        Task {
+            do {
+                try await APIClient.shared.cancelChargingOrder(orderId: order.chargingOrdersId)
+                app.showToast("订单已取消")
+                await app.loadOrders()
                 dismiss()
             } catch {
                 app.showToast(error.localizedDescription)

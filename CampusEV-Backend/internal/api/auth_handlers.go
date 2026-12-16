@@ -3,6 +3,7 @@ package api
 import (
 	"campus-ev/internal/auth"
 	"campus-ev/internal/biz"
+	"campus-ev/internal/media"
 	"campus-ev/internal/response"
 	"campus-ev/internal/timefmt"
 	"crypto/rand"
@@ -10,11 +11,15 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 )
+
+var phonePattern = regexp.MustCompile(`^1[3-9]\d{9}$`)
 
 func (a *API) SMSCaptcha(w http.ResponseWriter, r *http.Request) {
 	phone := r.URL.Query().Get("phoneNumber")
@@ -101,6 +106,9 @@ type registerBody struct {
 	Phone    string `json:"phone"`
 	Password string `json:"password"`
 	Captcha  string `json:"captcha"`
+	NickName string `json:"nickName"`
+	SchoolID int64  `json:"schoolId"`
+	CampusID int64  `json:"campusId"`
 }
 
 func (a *API) Register(w http.ResponseWriter, r *http.Request) {
@@ -109,25 +117,67 @@ func (a *API) Register(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "参数错误")
 		return
 	}
+	phone := strings.TrimSpace(body.Phone)
+	if !phonePattern.MatchString(phone) {
+		response.BizErr(w, "手机号格式不正确")
+		return
+	}
+	pwd := strings.TrimSpace(body.Password)
+	if len(pwd) < 6 || len(pwd) > 20 {
+		response.BizErr(w, "密码长度需为6-20位")
+		return
+	}
+	if strings.TrimSpace(body.Captcha) == "" || !a.checkSMS(phone, strings.TrimSpace(body.Captcha)) {
+		response.BizErr(w, "验证码错误或已过期")
+		return
+	}
 	var exists int
-	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM sys_user WHERE phonenumber=?`, body.Phone).Scan(&exists)
+	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM sys_user WHERE phonenumber=?`, phone).Scan(&exists)
 	if exists > 0 {
-		response.BizErr(w, "用户已存在")
+		response.BizErr(w, "该手机号已注册")
 		return
 	}
-	if body.Captcha != "" && !a.checkSMS(body.Phone, body.Captcha) {
-		response.BizErr(w, "验证码错误")
+	schoolID := body.SchoolID
+	if schoolID == 0 {
+		schoolID = 1
+	}
+	campusID := body.CampusID
+	if campusID == 0 {
+		campusID = 1
+	}
+	err := a.DB.QueryRow(`SELECT name FROM ev_school WHERE id=?`, schoolID).Scan(new(string))
+	if err != nil {
+		response.BizErr(w, "校区不存在")
 		return
 	}
-	hash, _ := bcrypt.GenerateFromPassword([]byte(body.Password), bcrypt.DefaultCost)
+	var campusSchool int64
+	err = a.DB.QueryRow(`SELECT school_id FROM ev_campus WHERE id=?`, campusID).Scan(&campusSchool)
+	if err != nil || campusSchool != schoolID {
+		response.BizErr(w, "校区不存在")
+		return
+	}
+	nick := strings.TrimSpace(body.NickName)
+	if nick == "" {
+		nick = "同学" + phone[len(phone)-4:]
+	}
+	hash, _ := bcrypt.GenerateFromPassword([]byte(pwd), bcrypt.DefaultCost)
 	now := timefmt.Now()
-	_, err := a.DB.Exec(`INSERT INTO sys_user (user_name,nick_name,phonenumber,password,school_id,campus_id,create_time) VALUES (?,?,?,?,1,1,?)`,
-		body.Phone, body.Phone, body.Phone, string(hash), now)
+	res, err := a.DB.Exec(`INSERT INTO sys_user (user_name,nick_name,phonenumber,password,avatar,school_id,campus_id,create_time) VALUES (?,?,?,?,?,?,?,?)`,
+		phone, nick, phone, string(hash), media.SeedPath("avatar-default.jpg"), schoolID, campusID, now)
 	if err != nil {
 		response.BizErr(w, "注册失败")
 		return
 	}
-	response.OKMsg(w, "注册成功")
+	uid, _ := res.LastInsertId()
+	_ = biz.EnsureWallet(a.DB, uid)
+	year := biz.CurrentAcademicYear(time.Now().In(time.Local))
+	_, _ = a.DB.Exec(`INSERT INTO ev_credit_account (user_id,score,academic_year,updated_at) VALUES (?,100,?,?) ON DUPLICATE KEY UPDATE user_id=user_id`, uid, year, now)
+	token, err := auth.IssueToken(a.JWTSecret, uid)
+	if err != nil {
+		response.BizErr(w, "注册失败")
+		return
+	}
+	response.OK(w, "注册成功", map[string]any{"userId": uid, "phone": phone, "token": token})
 }
 
 type loginBody struct {
@@ -181,6 +231,11 @@ func (a *API) GetInfo(w http.ResponseWriter, r *http.Request) {
 	score, _ := biz.EnsureCreditAccount(a.DB, uid)
 	_ = biz.EnsureWallet(a.DB, uid)
 	bal, _ := biz.WalletBalance(a.DB, uid)
+	hasRent, rentVID := biz.HasActiveMonthlyRent(a.DB, uid)
+	var rentV any = nil
+	if hasRent {
+		rentV = rentVID
+	}
 	response.GetInfoExtended(w, map[string]any{
 		"userId": u.UserID, "userName": u.UserName, "nickName": u.NickName,
 		"phonenumber": u.Phonenumber, "avatar": u.Avatar, "email": u.Email,
@@ -190,9 +245,54 @@ func (a *API) GetInfo(w http.ResponseWriter, r *http.Request) {
 		"realNameStatus": biz.RealNameAPIStatus(a.DB, uid),
 		"licenseStatus":  biz.LicenseAPIStatus(a.DB, uid),
 		"creditScore":    score, "balance": bal,
+		"hasMonthlyRent": hasRent, "monthlyRentVehicleId": rentV,
 	})
 }
 
 func (a *API) Logout(w http.ResponseWriter, r *http.Request) {
 	response.OKMsg(w, "退出成功")
+}
+
+func (a *API) UpdateAvatar(w http.ResponseWriter, r *http.Request) {
+	uid, ok := a.requireUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Avatar string `json:"avatar"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		response.BizErr(w, "参数错误")
+		return
+	}
+	path := strings.TrimSpace(body.Avatar)
+	if !validAvatarPath(path) {
+		response.BizErr(w, "头像地址无效")
+		return
+	}
+	if _, err := a.DB.Exec(`UPDATE sys_user SET avatar=? WHERE user_id=?`, path, uid); err != nil {
+		response.BizErr(w, "头像保存失败")
+		return
+	}
+	response.OK(w, "头像已更新", map[string]any{"avatar": path})
+}
+
+func validAvatarPath(path string) bool {
+	if path == "" || len(path) > 240 || strings.Contains(path, "..") {
+		return false
+	}
+	if !strings.HasPrefix(path, "/uploads/") {
+		return false
+	}
+	dot := strings.LastIndex(path, ".")
+	if dot < 0 || dot == len(path)-1 {
+		return false
+	}
+	ext := strings.ToLower(path[dot+1:])
+	switch ext {
+	case "jpg", "jpeg", "png", "webp", "heic":
+		return true
+	default:
+		return false
+	}
 }

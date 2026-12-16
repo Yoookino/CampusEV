@@ -65,7 +65,7 @@ func (a *API) PassBuy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().In(time.Local)
-	expire := now.AddDate(0, 0, days*body.Quantity)
+	expire := now.AddDate(0, 0, days)
 	totalCnt := cnt * body.Quantity
 	if err := biz.WalletDeduct(a.DB, uid, total, "PASS", body.ProductID, "购买卡券"); err != nil {
 		response.BizErr(w, "余额不足，请先充值")
@@ -131,19 +131,34 @@ func (a *API) RentMonthly(w http.ResponseWriter, r *http.Request) {
 	if body.Months < 1 {
 		body.Months = 1
 	}
-	var nature int
+	var nature, carStatus int
 	var price float64
 	var carName string
 	var rentUID sql.NullInt64
 	var rentExp sql.NullTime
-	err := a.DB.QueryRow(`SELECT plate_nature, monthly_rent_price, car_name, rent_user_id, rent_expire_time FROM ev_vehicle WHERE car_id=?`, body.VehicleID).
-		Scan(&nature, &price, &carName, &rentUID, &rentExp)
+	var carCampus int64
+	err := a.DB.QueryRow(`SELECT plate_nature, monthly_rent_price, car_name, rent_user_id, rent_expire_time, status, campus_id FROM ev_vehicle WHERE car_id=?`, body.VehicleID).
+		Scan(&nature, &price, &carName, &rentUID, &rentExp, &carStatus, &carCampus)
 	if err != nil {
 		response.BizErr(w, "车辆不存在")
 		return
 	}
 	if nature != 1 {
 		response.BizErr(w, "私人车辆不可月租")
+		return
+	}
+	_, userCampus, _, _ := biz.EnsureUserCampus(a.DB, uid)
+	if carCampus != userCampus {
+		response.BizErr(w, "只能月租当前校区的车辆")
+		return
+	}
+	renewing := rentUID.Valid && rentUID.Int64 == uid && rentExp.Valid && rentExp.Time.After(time.Now())
+	if !renewing && carStatus != 1 {
+		response.BizErr(w, "车辆当前不可月租")
+		return
+	}
+	if biz.HasActiveLock(a.DB, body.VehicleID) {
+		response.BizErr(w, "车辆待支付锁定中，暂不可用")
 		return
 	}
 	now := time.Now().In(time.Local)
@@ -161,13 +176,23 @@ func (a *API) RentMonthly(w http.ResponseWriter, r *http.Request) {
 	if rentUID.Valid && rentUID.Int64 == uid && rentExp.Valid && rentExp.Time.After(now) {
 		expire = rentExp.Time.AddDate(0, body.Months, 0)
 	}
+	claim, err := a.DB.Exec(`UPDATE ev_vehicle SET rent_user_id=?, rent_expire_time=? WHERE car_id=? AND plate_nature=1 AND (rent_user_id IS NULL OR rent_expire_time IS NULL OR rent_expire_time<=? OR rent_user_id=?)`,
+		uid, expire, body.VehicleID, now, uid)
+	if err != nil {
+		response.BizErr(w, "月租失败")
+		return
+	}
+	if n, _ := claim.RowsAffected(); n == 0 {
+		response.BizErr(w, "车辆已被月租，暂时不可用")
+		return
+	}
 	if err := biz.WalletDeduct(a.DB, uid, totalPrice, "RENT", body.VehicleID, fmt.Sprintf("月租·%s", carName)); err != nil {
+		_, _ = a.DB.Exec(`UPDATE ev_vehicle SET rent_user_id=?, rent_expire_time=? WHERE car_id=? AND rent_user_id=?`, rentUID, rentExp, body.VehicleID, uid)
 		response.BizErr(w, "余额不足，请先充值")
 		return
 	}
-	_, _ = a.DB.Exec(`UPDATE ev_vehicle SET rent_user_id=?, rent_expire_time=? WHERE car_id=?`, uid, expire, body.VehicleID)
 	passName := fmt.Sprintf("月租·%s", carName)
-	_, _ = a.DB.Exec(`INSERT INTO ev_user_pass (user_id,product_id,name,kind,vehicle_id,total_count,remaining_count,start_time,expire_time,status,create_time) VALUES (?,NULL,?,?,?,0,0,?,?,1,?)`,
+	_, _ = a.DB.Exec(`INSERT INTO ev_user_pass (user_id,product_id,name,kind,vehicle_id,total_count,remaining_count,start_time,expire_time,status,create_time) VALUES (?,NULL,?,2,?,0,0,?,?,1,?)`,
 		uid, passName, body.VehicleID, now, expire, now)
 	bal, _ = biz.WalletBalance(a.DB, uid)
 	response.OK(w, "", map[string]any{"price": totalPrice, "expireTime": timefmt.Format(expire), "balance": bal})

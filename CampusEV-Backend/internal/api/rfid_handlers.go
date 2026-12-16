@@ -3,6 +3,7 @@ package api
 import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
+	"campus-ev/internal/media"
 	"campus-ev/internal/response"
 	"campus-ev/internal/timefmt"
 	"database/sql"
@@ -186,6 +187,7 @@ func (a *API) PrivateVehiclesList(w http.ResponseWriter, r *http.Request) {
 			"id": id, "plateCity": city, "plateNo": pno, "plateNature": 2, "plateNatureLabel": "私人",
 			"brand": brand, "model": model, "color": color, "vin": vin,
 			"rfidPassId": rfidID, "rfidPassNo": passNo, "status": status, "createTime": timefmt.Format(ct.Time),
+			"imagePaths": []string{media.BrandImage(brand)},
 		})
 	}
 	response.OK(w, "", list)

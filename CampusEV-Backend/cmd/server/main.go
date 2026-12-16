@@ -4,8 +4,10 @@ import (
 	"campus-ev/internal/admin"
 	"campus-ev/internal/api"
 	"campus-ev/internal/auth"
+	"campus-ev/internal/biz"
 	"campus-ev/internal/config"
 	"campus-ev/internal/db"
+	"campus-ev/internal/media"
 	"campus-ev/internal/response"
 	"log"
 	"net/http"
@@ -18,24 +20,38 @@ func main() {
 		_ = os.Setenv("TZ", "Asia/Shanghai")
 	}
 	cfg := config.Load()
+
+	migrateDB, err := db.Open(cfg.MigrateDSN)
+	if err != nil {
+		log.Fatal("migrate connect:", err)
+	}
+	if err := db.Migrate(migrateDB); err != nil {
+		_ = migrateDB.Close()
+		log.Fatal("migrate:", err)
+	}
+	_ = migrateDB.Close()
+
 	database, err := db.Open(cfg.DSN)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer database.Close()
-	if err := db.Migrate(database); err != nil {
-		log.Fatal("migrate:", err)
+	if err := media.EnsureSeedFiles(); err != nil {
+		log.Fatal("media:", err)
 	}
 	if err := db.Seed(database); err != nil {
 		log.Fatal("seed:", err)
 	}
+	biz.StartWeatherSync(database)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		response.OK(w, "ok", "up")
 	})
 
-	mux.Handle("/uploads/", http.StripPrefix("/uploads/", http.FileServer(http.Dir("uploads"))))
+	uploads := http.StripPrefix("/uploads/", http.FileServer(http.Dir("uploads")))
+	mux.Handle("/uploads/", uploads)
+	mux.Handle("/dev-api/uploads/", http.StripPrefix("/dev-api/uploads/", http.FileServer(http.Dir("uploads"))))
 
 	api.Register(mux, &api.API{DB: database, JWTSecret: cfg.JWTSecret})
 

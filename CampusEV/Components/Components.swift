@@ -118,36 +118,38 @@ struct CarImageView: View {
     var corner: CGFloat = 16
 
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [Theme.mint, Color(hex: 0xDDF3E7)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            if let url = imageURL {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    default:
-                        placeholder
-                    }
-                }
-            } else {
-                placeholder
+        Color.clear
+            .overlay {
+                LinearGradient(
+                    colors: [Theme.mint, Color(hex: 0xDDF3E7)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
             }
-        }
-        .frame(height: height)
-        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            .overlay {
+                if let url = imageURL {
+                    AsyncImage(url: url) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image
+                                .resizable()
+                                .scaledToFill()
+                        default:
+                            placeholder
+                        }
+                    }
+                } else {
+                    placeholder
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
     }
 
     private var imageURL: URL? {
-        guard let path, !path.isEmpty else { return nil }
-        if path.hasPrefix("http") { return URL(string: path) }
-        let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
-        return URL(string: AppConfig.assetHost + encoded)
+        AppConfig.assetURL(path)
     }
 
     private var placeholder: some View {

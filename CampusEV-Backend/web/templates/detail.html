@@ -1,0 +1,16 @@
+{{define "detail_content"}}
+{{if .Message}}
+<div class="flash {{if .MsgOK}}flash-ok{{else}}flash-err{{end}}">{{.Message}}</div>
+{{end}}
+<div class="table-wrap" style="padding:1.5rem;max-width:720px">
+  <h3 style="margin-bottom:1rem">{{.Title}}</h3>
+  <table>
+    {{range .DetailRows}}
+    <tr><th style="width:140px">{{.Label}}</th><td>{{.Value}}</td></tr>
+    {{end}}
+  </table>
+  <p style="margin-top:1rem">
+    <a class="btn btn-secondary" href="{{if .ListURL}}{{.ListURL}}{{else}}/admin{{end}}">返回列表</a>
+  </p>
+</div>
+{{end}}

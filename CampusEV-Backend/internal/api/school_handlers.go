@@ -77,6 +77,18 @@ func (a *API) CampusSwitch(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "只能切换本校校区")
 		return
 	}
+	var riding int
+	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_ride_order WHERE user_id=? AND status=1`, uid).Scan(&riding)
+	if riding > 0 {
+		response.BizErr(w, "骑行中不能切换校区")
+		return
+	}
+	var charging int
+	_ = a.DB.QueryRow(`SELECT COUNT(*) FROM ev_charging_order WHERE user_id=? AND order_type=1`, uid).Scan(&charging)
+	if charging > 0 {
+		response.BizErr(w, "充电中不能切换校区")
+		return
+	}
 	_, _ = a.DB.Exec(`UPDATE sys_user SET campus_id=? WHERE user_id=?`, body.CampusID, uid)
 	response.OK(w, "", map[string]any{"campusId": body.CampusID, "campusName": name})
 }

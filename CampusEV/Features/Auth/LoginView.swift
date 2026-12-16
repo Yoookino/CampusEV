@@ -10,6 +10,7 @@ struct LoginView: View {
     @State private var isLoggingIn = false
     @State private var errorText: String?
     @State private var countTask: Task<Void, Never>?
+    @State private var showRegister = false
 
     @FocusState private var focused: Field?
 
@@ -42,19 +43,22 @@ struct LoginView: View {
             }
         }
         .onDisappear { countTask?.cancel() }
+        .sheet(isPresented: $showRegister) {
+            RegisterView()
+                .environmentObject(app)
+        }
+        .onAppear {
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["CAMPUS_OPEN"] == "register" {
+                showRegister = true
+            }
+            #endif
+        }
     }
 
     private var brand: some View {
         VStack(alignment: .leading, spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(Theme.gradGreen)
-                    .frame(width: 64, height: 64)
-                    .shadow(color: Theme.green.opacity(0.5), radius: 16, y: 8)
-                Image(systemName: "bolt.car.fill")
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
+            CarImageView(path: "/uploads/seed/banner-campus.jpg", height: 148, corner: 22)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("校园电驴")
@@ -120,6 +124,16 @@ struct LoginView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.sub)
                 .lineSpacing(3)
+
+            Button {
+                showRegister = true
+            } label: {
+                Text("还没有账号？立即注册")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.green)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 4)
+            }
         }
         .padding(22)
         .background(Theme.card)

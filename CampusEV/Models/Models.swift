@@ -77,6 +77,8 @@ struct UserInfoResponse: Decodable {
     let licenseStatus: Int?
     let creditScore: Int?
     let balance: Double?
+    let hasMonthlyRent: Bool?
+    let monthlyRentVehicleId: Int?
 }
 
 // MARK: - 车辆
@@ -111,6 +113,13 @@ struct BsCar: Decodable, Identifiable {
     let campusId: Int?
     let rentedByMe: Bool?
     let rentExpireTime: String?
+    let status: Int?
+    let healthScore: Int?
+    let healthLabel: String?
+    let brakeScore: Int?
+    let batterySoc: Int?
+    let suggestSwap: Bool?
+    let offlineReason: String?
 
     var id: Int { carId }
     var title: String { carName ?? "电动车" }
@@ -121,8 +130,125 @@ struct BsCar: Decodable, Identifiable {
         return "—"
     }
     var batteryText: String {
+        if let soc = batterySoc { return "电量 \(soc)%" }
         if let b = batteryCapacity { return String(format: "%.1f kWh", b) }
         return "—"
+    }
+    var healthText: String {
+        if let score = healthScore { return "健康 \(score)" }
+        return healthLabel ?? "健康 —"
+    }
+    var isOffline: Bool { status == 4 || status == 5 }
+    var powerText: String {
+        guard let p = totalPower else { return "—" }
+        if p >= 50 { return "\(p) W" }
+        return "\(p) kW"
+    }
+    var driveText: String {
+        switch driveType {
+        case "2": return "双驱"
+        case "1": return "后驱"
+        case let value? where !value.isEmpty: return value
+        default: return "—"
+        }
+    }
+}
+
+struct MineVehicle: Decodable, Identifiable {
+    let kind: String?
+    let source: String?
+    let bindLabel: String?
+    let carId: Int?
+    let privateVehicleId: Int?
+    let carName: String?
+    let carModels: String?
+    let licenseTag: String?
+    let frameNumber: String?
+    let totalPower: Int?
+    let totalTorque: Int?
+    let batteryCapacity: Double?
+    let batteryBrand: String?
+    let consumeElectricity: Double?
+    let standardTotalMileage: Int?
+    let driveType: String?
+    let imagePaths: [String]?
+    let theBrandOfTheVehicle: String?
+    let uniqueIdentificationOfTheVehicle: String?
+    let conductor: Int?
+    let wheelbase: Int?
+    let curbWeight: Int?
+    let trunkVolume: Int?
+    let createTime: String?
+    let remark: String?
+    let plateCity: String?
+    let plateNature: Int?
+    let plateNatureLabel: String?
+    let monthlyRentPrice: Double?
+    let conditionLabel: String?
+    let campusId: Int?
+    let rentedByMe: Bool?
+    let rentExpireTime: String?
+    let status: Int?
+    let healthScore: Int?
+    let healthLabel: String?
+    let brakeScore: Int?
+    let batterySoc: Int?
+    let suggestSwap: Bool?
+    let offlineReason: String?
+    let color: String?
+    let vin: String?
+    let rfidPassNo: String?
+    let scanCode: String?
+
+    var id: String {
+        "\(source ?? "campus")-\(kind ?? "private")-\(carId ?? 0)-\(privateVehicleId ?? 0)"
+    }
+
+    var title: String { carName ?? "电动车" }
+    var isRent: Bool { kind == "rent" }
+    var isRFID: Bool { source == "rfid" }
+    var mainImage: String? { imagePaths?.first }
+
+    var asCampusCar: BsCar? {
+        guard let carId, source != "rfid" else { return nil }
+        return BsCar(
+            carId: carId,
+            carName: carName,
+            carModels: carModels,
+            licenseTag: licenseTag,
+            frameNumber: frameNumber,
+            totalPower: totalPower,
+            totalTorque: totalTorque,
+            batteryCapacity: batteryCapacity,
+            batteryBrand: batteryBrand,
+            consumeElectricity: consumeElectricity,
+            standardTotalMileage: standardTotalMileage,
+            driveType: driveType,
+            imagePaths: imagePaths,
+            theBrandOfTheVehicle: theBrandOfTheVehicle,
+            uniqueIdentificationOfTheVehicle: uniqueIdentificationOfTheVehicle,
+            conductor: conductor,
+            wheelbase: wheelbase,
+            curbWeight: curbWeight,
+            trunkVolume: trunkVolume,
+            createTime: createTime,
+            remark: remark,
+            plateCity: plateCity,
+            plateNature: plateNature,
+            plateNatureLabel: plateNatureLabel,
+            monthlyRentPrice: monthlyRentPrice,
+            conditionLabel: conditionLabel,
+            campusId: campusId,
+            rentedByMe: rentedByMe,
+            rentExpireTime: rentExpireTime,
+            status: status,
+            healthScore: healthScore,
+            healthLabel: healthLabel,
+            brakeScore: brakeScore,
+            batterySoc: batterySoc,
+            suggestSwap: suggestSwap,
+            offlineReason: offlineReason
+        )
     }
 }
 
@@ -146,6 +272,8 @@ struct ChargingStation: Decodable, Identifiable {
     let electricityPrice: Double?
     let picPath: String?
     let distance: Double?
+    let covered: Bool?
+    let idleCount: Int?
     let bsChargingPileList: [ChargingPile]?
 
     var id: Int { chargingStationId }
@@ -188,6 +316,13 @@ struct ChargingPile: Decodable, Identifiable {
         }
     }
     var isFree: Bool { chargingPileState == 3 }
+    var powerText: String {
+        let kw = chargingPileCapacity ?? 0.24
+        if kw > 0 && kw < 3 {
+            return String(format: "%.0f W", kw * 1000)
+        }
+        return chargingPileRateLable ?? "慢充"
+    }
 }
 
 // MARK: - 充电订单
@@ -221,6 +356,10 @@ struct ChargingOrder: Decodable, Identifiable {
     let paymentTime: String?
     let createTime: String?
     let updateTime: String?
+    let lockExpireTime: String?
+    let locked: Bool?
+    let cancelTime: String?
+    let cancelReason: String?
 
     var id: Int { chargingOrdersId }
     var statusText: String {
@@ -229,6 +368,7 @@ struct ChargingOrder: Decodable, Identifiable {
         case 1: return "进行中"
         case 2: return "待支付"
         case 3: return "已完成"
+        case 4: return "已取消"
         default: return "未知"
         }
     }
@@ -261,15 +401,20 @@ struct DemoSession: Identifiable {
     let pileName: String
     let carTitle: String
     let carId: Int
+    let pilePowerKW: Double
     let startDate: Date
 
     var elapsedMinutes: Double {
         max(0, Date().timeIntervalSince(startDate) / 60)
     }
 
-    var energy: Double { elapsedMinutes * 0.6 }
-    var amount: Double { energy * 1.3 }
-    var remainingMinutes: Double { max(0, 60 - elapsedMinutes) }
+    private var powerKW: Double {
+        pilePowerKW > 0 && pilePowerKW < 3 ? pilePowerKW : 0.48
+    }
+
+    var energy: Double { min(1.5, elapsedMinutes / 60 * powerKW) }
+    var amount: Double { energy * 1.4 }
+    var remainingMinutes: Double { max(0, (1.5 - energy) / powerKW * 60) }
     var durationText: String { DurationText.short(minutes: elapsedMinutes) }
 }
 
@@ -288,9 +433,15 @@ struct NearbyVehicle: Decodable, Identifiable {
     let monthlyRentPrice: Double?
     let conditionLabel: String?
     let rentedByMe: Bool?
+    let imagePaths: [String]?
+    let healthScore: Int?
+    let healthLabel: String?
+    let batterySoc: Int?
+    let suggestSwap: Bool?
 
     var id: Int { carId }
     var title: String { carName ?? "电动车" }
+    var mainImage: String? { imagePaths?.first }
 }
 
 struct RideStartResult: Decodable {
@@ -333,6 +484,9 @@ struct RideEndResult: Decodable {
     let balance: Double?
     let paid: Bool?
     let status: Int?
+    let lockExpireTime: String?
+    let carId: Int?
+    let needsBrakeRating: Bool?
 }
 
 struct RideOrder: Decodable, Identifiable {
@@ -360,6 +514,11 @@ struct RideOrder: Decodable, Identifiable {
     let status: Int?
     let statusLabel: String?
     let createTime: String?
+    let lockExpireTime: String?
+    let locked: Bool?
+    let cancelTime: String?
+    let cancelReason: String?
+    let brakeRated: Bool?
 
     var id: Int { rideId }
     var statusText: String { statusLabel ?? "—" }
@@ -574,6 +733,167 @@ struct RideLimit: Decodable {
     let creditLimit: Int?
     let periodLimit: Int?
     let periodName: String?
+    let weatherLimit: Int?
+    let weatherName: String?
+    let weather: String?
+    let temperature: String?
+    let rainy: Bool?
+    let weatherAdvice: String?
+    let dispatchStations: [DispatchStation]?
+}
+
+struct DispatchStation: Decodable, Identifiable {
+    let stationId: Int?
+    let name: String?
+    let address: String?
+    let covered: Bool?
+    let idleCount: Int?
+    let swapReady: Int?
+    let reason: String?
+    let recommended: Bool?
+
+    var id: Int { stationId ?? 0 }
+}
+
+struct DispatchOverview: Decodable {
+    let city: String?
+    let weather: String?
+    let temperature: String?
+    let wind: String?
+    let humidity: String?
+    let rainy: Bool?
+    let severe: Bool?
+    let weatherAdvice: String?
+    let speedLimit: Int?
+    let weatherLimit: Int?
+    let stations: [DispatchStation]?
+}
+
+struct SwapCabinet: Decodable, Identifiable {
+    let id: Int
+    let cabinetNo: String?
+    let name: String?
+    let campusId: Int?
+    let stationId: Int?
+    let address: String?
+    let longitude: Double?
+    let latitude: Double?
+    let status: Int?
+    let readyCount: Int?
+    let statusLabel: String?
+}
+
+struct SwapVehicle: Decodable, Identifiable {
+    let carId: Int
+    let carName: String?
+    let licenseTag: String?
+    let plateNature: Int?
+    let plateNatureLabel: String?
+    let batterySoc: Int?
+    let status: Int?
+    let suggestSwap: Bool?
+    let amount: Double?
+    let paymentMethod: String?
+
+    var id: Int { carId }
+    var title: String { carName ?? "电动车" }
+}
+
+struct SwapRecord: Decodable, Identifiable {
+    let swapId: Int
+    let swapNo: String?
+    let carId: Int?
+    let carName: String?
+    let licenseTag: String?
+    let cabinetId: Int?
+    let cabinetName: String?
+    let oldBatteryId: Int?
+    let newBatteryId: Int?
+    let amount: Double?
+    let paymentMethod: String?
+    let paymentMethodLabel: String?
+    let swapTime: String?
+
+    var id: Int { swapId }
+}
+
+struct SwapResult: Decodable {
+    let swapId: Int?
+    let swapNo: String?
+    let batterySoc: Int?
+    let amount: Double?
+    let paymentMethod: String?
+    let balance: Double?
+}
+
+struct VehicleHealth: Decodable {
+    let carId: Int?
+    let healthScore: Int?
+    let healthLabel: String?
+    let tireScore: Int?
+    let batteryScore: Int?
+    let brakeScore: Int?
+    let batterySoc: Int?
+    let batteryHealth: Int?
+    let batteryStatus: Int?
+    let tireWarning: Int?
+    let brakeCount: Int?
+    let offline: Bool?
+    let offlineReason: String?
+    let suggestSwap: Bool?
+    let tires: [TirePressure]?
+}
+
+struct TirePressure: Decodable, Identifiable {
+    let tirePosition: String?
+    let pressure: Double?
+    let temperature: Double?
+    let warningLevel: Int?
+    let createTime: String?
+
+    var id: String { tirePosition ?? UUID().uuidString }
+    var warningText: String {
+        switch warningLevel {
+        case 2: return "警告"
+        case 1: return "注意"
+        default: return "正常"
+        }
+    }
+}
+
+struct MaintenancePlan: Decodable, Identifiable {
+    let id: Int
+    let stationId: Int?
+    let planName: String?
+    let maintenanceType: Int?
+    let maintenanceTypeLabel: String?
+    let price: Double?
+    let duration: Int?
+}
+
+struct MaintenanceAppointment: Decodable, Identifiable {
+    let id: Int
+    let appointNo: String?
+    let carId: Int?
+    let stationId: Int?
+    let stationName: String?
+    let customerName: String?
+    let customerPhone: String?
+    let maintenanceTime: String?
+    let status: Int?
+    let statusLabel: String?
+    let totalPrice: Double?
+    let createTime: String?
+
+    var statusText: String { statusLabel ?? "—" }
+}
+
+struct MaintActionResult: Decodable {
+    let id: Int?
+    let status: Int?
+    let statusLabel: String?
+    let balance: Double?
+    let amount: Double?
 }
 
 // MARK: - 里程 / 维保
@@ -606,6 +926,57 @@ struct AppointmentResult: Decodable {
     let id: Int?
     let paymentAmount: Double?
     let paymentId: Int?
+
+    init(from decoder: Decoder) throws {
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        id = try box.decodeIfPresent(Int.self, forKey: .id)
+        paymentAmount = try box.decodeIfPresent(Double.self, forKey: .paymentAmount)
+        if let number = try? box.decodeIfPresent(Int.self, forKey: .paymentId) {
+            paymentId = number
+        } else if let text = try? box.decodeIfPresent(String.self, forKey: .paymentId) {
+            paymentId = Int(text.filter(\.isNumber))
+        } else {
+            paymentId = nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, paymentAmount, paymentId
+    }
+}
+
+struct RegisterResult: Decodable {
+    let userId: Int?
+    let phone: String?
+    let token: String?
+}
+
+struct FaultReport: Decodable, Identifiable {
+    let id: Int
+    let reportNo: String?
+    let carId: Int?
+    let carName: String?
+    let licenseTag: String?
+    let orderId: Int?
+    let source: String?
+    let faultType: Int?
+    let faultTypeLabel: String?
+    let description: String?
+    let images: [String]?
+    let locationText: String?
+    let latitude: Double?
+    let longitude: Double?
+    let status: Int?
+    let statusLabel: String?
+    let handler: String?
+    let handleRemark: String?
+    let createTime: String?
+    let updateTime: String?
+}
+
+struct FaultReportCreateResult: Decodable {
+    let id: Int?
+    let reportNo: String?
 }
 
 // MARK: - 展示辅助

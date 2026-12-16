@@ -17,16 +17,16 @@ func PileState(st int) string {
 
 func PileRate(r int) string {
 	if r == 1 {
-		return "快"
+		return "快充"
 	}
-	return "慢"
+	return "慢充"
 }
 
 func PileVoltage(v int) string {
 	if v == 2 {
-		return "380V"
+		return "60V"
 	}
-	return "220V"
+	return "48V"
 }
 
 func ChargingOrderType(t int) string {
@@ -202,6 +202,57 @@ func RFIDDirection(d int) string {
 		return "出"
 	}
 	return "进"
+}
+
+func FaultType(t int) string {
+	switch t {
+	case 1:
+		return "刹车"
+	case 2:
+		return "车灯"
+	case 3:
+		return "轮胎"
+	case 4:
+		return "电池"
+	case 5:
+		return "车架"
+	case 6:
+		return "其他"
+	default:
+		return ""
+	}
+}
+
+func MaintStatus(s int) string {
+	switch s {
+	case 0:
+		return "已预约"
+	case 1:
+		return "维修中"
+	case 2:
+		return "待支付"
+	case 3:
+		return "已完成"
+	case 4:
+		return "已取消"
+	default:
+		return ""
+	}
+}
+
+func FaultStatus(s int) string {
+	switch s {
+	case 0:
+		return "待处理"
+	case 1:
+		return "处理中"
+	case 2:
+		return "已完成"
+	case 3:
+		return "已驳回"
+	default:
+		return ""
+	}
 }
 
 func RideStatus(t int) string {

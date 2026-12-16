@@ -91,6 +91,46 @@ extension APIClient {
         return code
     }
 
+    func registerCaptcha(phone: String) async throws -> Int {
+        let response: DataIntResponse = try await send(
+            "/sms/captchaNoReg",
+            query: ["phoneNumber": phone]
+        )
+        guard let code = response.data else {
+            throw APIError.server(response.msg ?? "验证码获取失败")
+        }
+        return code
+    }
+
+    func register(
+        phone: String,
+        password: String,
+        captcha: String,
+        nickName: String?,
+        schoolId: Int,
+        campusId: Int
+    ) async throws -> RegisterResult {
+        var body: [String: Any] = [
+            "phone": phone,
+            "password": password,
+            "captcha": captcha,
+            "schoolId": schoolId,
+            "campusId": campusId
+        ]
+        if let nickName, !nickName.trimmingCharacters(in: .whitespaces).isEmpty {
+            body["nickName"] = nickName
+        }
+        let response: ObjectResponse<RegisterResult> = try await send(
+            "/register",
+            method: "POST",
+            json: body
+        )
+        guard let result = response.data else {
+            throw APIError.server(response.msg ?? "注册失败")
+        }
+        return result
+    }
+
     func smsLogin(mobile: String, code: String) async throws -> String {
         let response: TokenResponse = try await send(
             "/sms/login",
@@ -107,13 +147,39 @@ extension APIClient {
         try await send("/getInfo")
     }
 
+    func updateAvatar(_ path: String) async throws {
+        struct AvatarResult: Decodable { let avatar: String? }
+        let _: ObjectResponse<AvatarResult> = try await send(
+            "/user/avatar",
+            method: "POST",
+            json: ["avatar": path]
+        )
+    }
+
     // MARK: 车辆
 
-    func cars(pageNum: Int = 1, pageSize: Int = 100, keyword: String? = nil) async throws -> (items: [BsCar], total: Int) {
+    func cars(pageNum: Int = 1, pageSize: Int = 100, keyword: String? = nil, campusId: Int? = nil) async throws -> (items: [BsCar], total: Int) {
         var query = ["pageNum": "\(pageNum)", "pageSize": "\(pageSize)"]
         if let keyword, !keyword.isEmpty { query["carName"] = keyword }
+        if let campusId { query["campusId"] = "\(campusId)" }
         let response: PageResponse<BsCar> = try await send("/bs-car/car/list", query: query)
         return (response.rows ?? [], response.total ?? 0)
+    }
+
+    func mineVehicles() async throws -> [MineVehicle] {
+        let response: ListResponse<MineVehicle> = try await send("/vehicle/mine")
+        return response.data ?? []
+    }
+
+    func rideScan(code: String) async throws -> NearbyVehicle {
+        let response: ObjectResponse<NearbyVehicle> = try await send(
+            "/ride/scan",
+            query: ["code": code]
+        )
+        guard let car = response.data else {
+            throw APIError.server(response.msg ?? "未识别到车辆")
+        }
+        return car
     }
 
     // MARK: 充电站 / 充电桩
@@ -190,7 +256,11 @@ extension APIClient {
 
     func rideLimit() async throws -> RideLimit {
         let response: ObjectResponse<RideLimit> = try await send("/ride/limit")
-        return response.data ?? RideLimit(speedLimit: nil, baseLimit: nil, licenseLimit: nil, creditLimit: nil, periodLimit: nil, periodName: nil)
+        return response.data ?? RideLimit(
+            speedLimit: nil, baseLimit: nil, licenseLimit: nil, creditLimit: nil,
+            periodLimit: nil, periodName: nil, weatherLimit: nil, weatherName: nil,
+            weather: nil, temperature: nil, rainy: nil, weatherAdvice: nil, dispatchStations: nil
+        )
     }
 
     func rideStart(carId: Int, stationId: Int) async throws -> RideStartResult {
@@ -218,7 +288,10 @@ extension APIClient {
         )
         return response.data ?? RideEndResult(
             rideId: rideId, amount: 0, durationMin: 0, distanceKm: 0,
-            paymentMethod: nil, paymentMethodLabel: nil, balance: nil, paid: nil, status: nil
+            paymentMethod: nil, paymentMethodLabel: nil, balance: nil, paid: nil, status: nil,
+            lockExpireTime: nil,
+            carId: nil,
+            needsBrakeRating: nil
         )
     }
 
@@ -233,6 +306,54 @@ extension APIClient {
     func rideOrders() async throws -> [RideOrder] {
         let response: ListResponse<RideOrder> = try await send("/ride/orders")
         return response.data ?? []
+    }
+
+    func cancelRideOrder(rideId: Int) async throws {
+        let _: DataIntResponse = try await send(
+            "/ride/orders/\(rideId)/cancel",
+            method: "POST"
+        )
+    }
+
+    func cancelChargingOrder(orderId: Int) async throws {
+        let _: DataIntResponse = try await send(
+            "/bs-smart-charger/orders/\(orderId)/cancel",
+            method: "POST"
+        )
+    }
+
+    // MARK: 故障申报
+
+    func faultReports() async throws -> [FaultReport] {
+        let response: ListResponse<FaultReport> = try await send("/fault/reports")
+        return response.data ?? []
+    }
+
+    func submitFaultReport(
+        carId: Int,
+        faultType: Int,
+        description: String,
+        images: [String]?,
+        locationText: String?,
+        orderId: Int? = nil
+    ) async throws -> Int {
+        var body: [String: Any] = [
+            "carId": carId,
+            "faultType": faultType,
+            "description": description
+        ]
+        if let images, !images.isEmpty { body["images"] = images }
+        if let locationText, !locationText.isEmpty { body["locationText"] = locationText }
+        if let orderId { body["orderId"] = orderId }
+        let response: ObjectResponse<FaultReportCreateResult> = try await send(
+            "/fault/report",
+            method: "POST",
+            json: body
+        )
+        guard let id = response.data?.id else {
+            throw APIError.server(response.msg ?? "申报失败")
+        }
+        return id
     }
 
     // MARK: 里程
@@ -257,13 +378,44 @@ extension APIClient {
         return response.data ?? []
     }
 
+    func maintenancePlans(stationId: Int? = nil) async throws -> [MaintenancePlan] {
+        var query: [String: String] = [:]
+        if let stationId { query["stationId"] = "\(stationId)" }
+        let response: ListResponse<MaintenancePlan> = try await send("/bs-vehicle-owner/maintenance-plan/list", query: query)
+        return response.data ?? []
+    }
+
+    func maintenanceAppointments() async throws -> [MaintenanceAppointment] {
+        let response: ListResponse<MaintenanceAppointment> = try await send("/bs-vehicle-owner/maintenance-appointment/list")
+        return response.data ?? []
+    }
+
+    func startMaintenance(id: Int) async throws {
+        let _: ObjectResponse<MaintActionResult> = try await send("/bs-vehicle-owner/maintenance-appointment/\(id)/start", method: "POST")
+    }
+
+    func finishMaintenance(id: Int) async throws {
+        let _: ObjectResponse<MaintActionResult> = try await send("/bs-vehicle-owner/maintenance-appointment/\(id)/finish", method: "POST")
+    }
+
+    func payMaintenance(id: Int) async throws -> MaintActionResult? {
+        let response: ObjectResponse<MaintActionResult> = try await send("/bs-vehicle-owner/maintenance-appointment/\(id)/pay", method: "POST")
+        return response.data
+    }
+
+    func cancelMaintenance(id: Int) async throws {
+        let _: ObjectResponse<MaintActionResult> = try await send("/bs-vehicle-owner/maintenance-appointment/\(id)/cancel", method: "POST")
+    }
+
     func createAppointment(
         stationId: Int?,
         stationName: String,
         carId: Int,
         customerName: String,
         customerPhone: String,
-        time: String
+        time: String,
+        planId: Int? = nil,
+        type: Int = 0
     ) async throws -> AppointmentResult? {
         var body: [String: Any] = [
             "maintenanceServiceStationName": stationName,
@@ -271,9 +423,10 @@ extension APIClient {
             "carId": carId,
             "customerName": customerName,
             "customerPhone": customerPhone,
-            "type": 0
+            "type": type
         ]
         if let stationId { body["maintenanceServiceStationId"] = stationId }
+        if let planId { body["planId"] = planId }
         let response: MaintenanceAppointmentResponse = try await send(
             "/bs-vehicle-owner/maintenance-appointment",
             method: "POST",
@@ -517,5 +670,61 @@ extension APIClient {
             throw APIError.server(decoded.msg ?? "上传失败")
         }
         return path
+    }
+
+    // MARK: 调度 / 换电 / 健康
+
+    func dispatchOverview(campusId: Int? = nil) async throws -> DispatchOverview? {
+        var query: [String: String] = [:]
+        if let campusId { query["campusId"] = "\(campusId)" }
+        let response: ObjectResponse<DispatchOverview> = try await send("/ops/dispatch", query: query)
+        return response.data
+    }
+
+    func swapCabinets(campusId: Int? = nil) async throws -> [SwapCabinet] {
+        var query: [String: String] = [:]
+        if let campusId { query["campusId"] = "\(campusId)" }
+        let response: ListResponse<SwapCabinet> = try await send("/swap/cabinets", query: query)
+        return response.data ?? []
+    }
+
+    func swapVehicles() async throws -> [SwapVehicle] {
+        let response: ListResponse<SwapVehicle> = try await send("/swap/vehicles")
+        return response.data ?? []
+    }
+
+    func executeSwap(carId: Int, cabinetId: Int) async throws -> SwapResult {
+        let response: ObjectResponse<SwapResult> = try await send(
+            "/swap/execute",
+            method: "POST",
+            json: ["carId": carId, "cabinetId": cabinetId]
+        )
+        guard let result = response.data else {
+            throw APIError.server(response.msg ?? "换电失败")
+        }
+        return result
+    }
+
+    func swapRecords() async throws -> [SwapRecord] {
+        let response: ListResponse<SwapRecord> = try await send("/swap/records")
+        return response.data ?? []
+    }
+
+    func vehicleHealth(carId: Int) async throws -> VehicleHealth? {
+        let response: ObjectResponse<VehicleHealth> = try await send("/vehicle/health", query: ["carId": "\(carId)"])
+        return response.data
+    }
+
+    func rateBrake(rideId: Int, score: Int, comment: String = "") async throws {
+        struct BrakeRatingResult: Decodable {
+            let carId: Int?
+            let brakeScore: Int?
+            let healthScore: Int?
+        }
+        let _: ObjectResponse<BrakeRatingResult> = try await send(
+            "/ride/brake-rating",
+            method: "POST",
+            json: ["rideId": rideId, "score": score, "comment": comment]
+        )
     }
 }

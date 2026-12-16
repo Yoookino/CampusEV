@@ -5,6 +5,7 @@ struct HomeView: View {
     @Binding var selection: AppTab
 
     @State private var showMaintenance = false
+    @State private var showFault = false
     @State private var showRide = false
     @State private var showWallet = false
     @State private var showPass = false
@@ -12,13 +13,17 @@ struct HomeView: View {
     @State private var showRealName = false
     @State private var showLicense = false
     @State private var showRfid = false
+    @State private var showMine = false
+    @State private var privateDetailCar: BsCar?
+    @State private var showSwap = false
 
     var body: some View {
         NavigationStack {
             ScrollView(showsIndicators: false) {
-                VStack(spacing: 18) {
+                VStack(spacing: 14) {
                     header
                     walletCreditBar
+                    weatherDispatchCard
                     heroBanner
                     statsRow
                     quickActions
@@ -32,7 +37,7 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 6)
-                .padding(.bottom, 28)
+                .padding(.bottom, 110)
             }
             .background(Theme.bg.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
@@ -40,6 +45,10 @@ struct HomeView: View {
         }
         .sheet(isPresented: $showMaintenance) {
             MaintenanceView()
+                .environmentObject(app)
+        }
+        .sheet(isPresented: $showFault) {
+            FaultReportView()
                 .environmentObject(app)
         }
         .sheet(isPresented: $showRide) {
@@ -64,6 +73,16 @@ struct HomeView: View {
         .sheet(isPresented: $showRfid) {
             NavigationStack { RfidPassView().environmentObject(app) }
         }
+        .sheet(isPresented: $showMine) {
+            NavigationStack { MyVehiclesView().environmentObject(app) }
+        }
+        .sheet(isPresented: $showSwap) {
+            SwapView()
+                .environmentObject(app)
+        }
+        .sheet(item: $privateDetailCar) { car in
+            NavigationStack { VehicleDetailView(car: car).environmentObject(app) }
+        }
         .onAppear {
             #if DEBUG
             let env = ProcessInfo.processInfo.environment
@@ -77,6 +96,20 @@ struct HomeView: View {
             case "realname": showRealName = true
             case "license": showLicense = true
             case "rfid": showRfid = true
+            case "fault": showFault = true
+            case "mine": showMine = true
+            case "swap": showSwap = true
+            case "maintenance": showMaintenance = true
+            case "private":
+                Task {
+                    if app.myVehicles.isEmpty { await app.loadMyVehicles() }
+                    privateDetailCar = app.myVehicles.first(where: { $0.plateNature == 2 })?.asCampusCar
+                }
+            case "campus":
+                Task {
+                    if app.fleet.isEmpty { await app.loadFleet() }
+                    privateDetailCar = app.fleet.first(where: { $0.plateNature != 2 && $0.rentedByMe != true })
+                }
             default: break
             }
             #endif
@@ -87,14 +120,35 @@ struct HomeView: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(Theme.mint)
-                    .frame(width: 46, height: 46)
-                Text(app.user?.initial ?? "同")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(Theme.green)
+            Button {
+                selection = .profile
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(Theme.mint)
+                        .frame(width: 46, height: 46)
+                    if let url = AppConfig.assetURL(app.user?.avatar) {
+                        AsyncImage(url: url) { phase in
+                            if case .success(let image) = phase {
+                                image
+                                    .resizable()
+                                    .scaledToFill()
+                            } else {
+                                Text(app.user?.initial ?? "同")
+                                    .font(.system(size: 18, weight: .bold))
+                                    .foregroundStyle(Theme.green)
+                            }
+                        }
+                        .frame(width: 46, height: 46)
+                        .clipShape(Circle())
+                    } else {
+                        Text(app.user?.initial ?? "同")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(Theme.green)
+                    }
+                }
             }
+            .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(greeting)，\(app.user?.displayName ?? "同学")")
@@ -151,7 +205,7 @@ struct HomeView: View {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "yensign.circle.fill")
-                    Text(String(format: "余额 ¥%.0f", app.balance))
+                    Text(String(format: "余额 ¥%.2f", app.balance))
                 }
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Theme.green)
@@ -172,31 +226,95 @@ struct HomeView: View {
 
     // MARK: - Hero
 
+    private var weatherDispatchCard: some View {
+        let rainy = app.dispatch?.rainy == true
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: rainy ? "cloud.rain.fill" : "cloud.sun.fill")
+                    .foregroundStyle(rainy ? Theme.blue : Theme.orange)
+                Text("\(app.dispatch?.city ?? "福州") · \(app.dispatch?.weather ?? "天气加载中")")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(Theme.ink)
+                Spacer()
+                Text(app.dispatch?.temperature ?? "")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.sub)
+            }
+            Text(app.dispatch?.weatherAdvice ?? "正在同步雨天调度与限速")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.sub)
+                .fixedSize(horizontal: false, vertical: true)
+            if let limit = app.dispatch?.speedLimit {
+                Text("当前综合限速 \(limit) km/h")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.deep)
+            }
+            if let stations = app.dispatch?.stations, !stations.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(stations) { station in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(station.name ?? "站点")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(1)
+                                Text(station.covered == true ? "有雨棚" : "露天")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(station.covered == true ? Theme.green : Theme.orange)
+                                Text("空闲 \(station.idleCount ?? 0) · 可换电 \(station.swapReady ?? 0)")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(Theme.sub)
+                                if station.recommended == true {
+                                    Text("推荐")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(Theme.green)
+                                }
+                            }
+                            .padding(10)
+                            .frame(width: 148, alignment: .leading)
+                            .background(station.recommended == true ? Theme.mint : Theme.bg)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                    }
+                }
+            }
+            Button {
+                showSwap = true
+            } label: {
+                HStack {
+                    Image(systemName: "battery.100.bolt")
+                    Text("去换电")
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Theme.deep)
+            }
+        }
+        .card(padding: 14)
+    }
+
     private var heroBanner: some View {
         ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(Theme.gradDeep)
+            CarImageView(path: "/uploads/seed/banner-campus.jpg", height: 184, corner: 26)
 
-            Circle()
-                .fill(Theme.green.opacity(0.35))
-                .frame(width: 180, height: 180)
-                .blur(radius: 24)
-                .offset(x: 220, y: -60)
+            LinearGradient(
+                colors: [Theme.deep.opacity(0.82), Theme.deep.opacity(0.35), Theme.deep.opacity(0.12)],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
 
-            Image(systemName: "bolt.car.fill")
-                .font(.system(size: 96))
-                .foregroundStyle(.white.opacity(0.08))
-                .rotationEffect(.degrees(-8))
-                .offset(x: 230, y: 26)
-
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text("校园共享出行")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Theme.lime)
                 Text("满电出发\n每一程都轻松")
-                    .font(.system(size: 24, weight: .heavy))
+                    .font(.system(size: 22, weight: .heavy))
                     .foregroundStyle(.white)
-                    .lineSpacing(3)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 Button {
                     showRide = true
@@ -208,15 +326,17 @@ struct HomeView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Theme.deep)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, 8)
                     .background(.white)
                     .clipShape(Capsule())
                 }
                 .padding(.top, 2)
             }
-            .padding(22)
+            .padding(16)
         }
-        .frame(height: 200)
+        .frame(maxWidth: .infinity)
+        .frame(height: 184)
+        .clipped()
     }
 
     // MARK: - Stats
@@ -254,8 +374,14 @@ struct HomeView: View {
             quickItem(icon: "bolt.car.fill", title: "充电服务", tint: Theme.blue) {
                 selection = .charging
             }
-            quickItem(icon: "wrench.and.screwdriver.fill", title: "维保预约", tint: Theme.orange) {
-                showMaintenance = true
+            if app.hasMonthlyRent {
+                quickItem(icon: "wrench.and.screwdriver.fill", title: "维保预约", tint: Theme.orange) {
+                    showMaintenance = true
+                }
+            } else {
+                quickItem(icon: "exclamationmark.triangle.fill", title: "故障申报", tint: Theme.orange) {
+                    showFault = true
+                }
             }
             quickItem(icon: "list.bullet.rectangle", title: "我的订单", tint: Theme.deep) {
                 selection = .orders
@@ -394,8 +520,10 @@ struct HomeView: View {
     private func metric(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(value)
-                .font(.system(size: 18, weight: .bold, design: .rounded))
+                .font(.system(size: 16, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
             Text(title)
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.6))
@@ -431,14 +559,8 @@ struct HomeView: View {
 
     private func stationRow(_ station: ChargingStation) -> some View {
         HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Theme.mint)
-                    .frame(width: 48, height: 48)
-                Image(systemName: "ev.charger.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Theme.green)
-            }
+            CarImageView(path: station.picPath, height: 48, corner: 14)
+                .frame(width: 48)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(station.name)

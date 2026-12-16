@@ -23,5 +23,5 @@ func Migrate(db *sql.DB) error {
 			}
 		}
 	}
-	return nil
+	return EnsureV5(db)
 }

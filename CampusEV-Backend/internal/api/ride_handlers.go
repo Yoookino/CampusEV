@@ -3,6 +3,7 @@ package api
 import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
+	"campus-ev/internal/media"
 	"campus-ev/internal/response"
 	"campus-ev/internal/timefmt"
 	"database/sql"
@@ -26,9 +27,21 @@ func (a *API) RideLimit(w http.ResponseWriter, r *http.Request) {
 		creditLim = lim.CreditLimit
 	}
 	periodLim := lim.PeriodLimit
+	weather := biz.CurrentWeather(a.DB, "福州")
+	stations := biz.DispatchStations(a.DB, campusID, weather)
+	dispatch := []map[string]any{}
+	for _, s := range stations {
+		dispatch = append(dispatch, map[string]any{
+			"stationId": s.StationID, "name": s.Name, "address": s.Address, "covered": s.Covered,
+			"idleCount": s.IdleCount, "swapReady": s.SwapReady, "reason": s.Reason, "recommended": s.Recommended,
+		})
+	}
 	response.OK(w, "", map[string]any{
 		"speedLimit": lim.SpeedLimit, "baseLimit": lim.BaseLimit,
 		"licenseLimit": lim.LicenseLim, "creditLimit": creditLim, "periodLimit": periodLim, "periodName": lim.PeriodName,
+		"weatherLimit": lim.WeatherLimit, "weatherName": lim.WeatherName,
+		"weather": weather.Weather, "temperature": weather.Temperature, "rainy": weather.Rainy,
+		"weatherAdvice": weather.Advice, "dispatchStations": dispatch,
 	})
 }
 
@@ -37,15 +50,12 @@ func (a *API) RideNearby(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	_ = biz.ReleaseExpiredLocks(a.DB)
 	_, campusID, _, _ := biz.EnsureUserCampus(a.DB, uid)
-	if cid := r.URL.Query().Get("campusId"); cid != "" {
-		if v, err := strconv.ParseInt(cid, 10, 64); err == nil {
-			campusID = v
-		}
-	}
 	stationID := r.URL.Query().Get("stationId")
 	now := time.Now()
-	q := `SELECT car_id,car_name,car_models,license_tag,status,current_station_id,plate_city,plate_nature,monthly_rent_price,condition_label,campus_id,rent_user_id,rent_expire_time FROM ev_vehicle WHERE status=1 AND plate_nature=1 AND campus_id=?`
+	q := `SELECT car_id,car_name,car_models,license_tag,status,current_station_id,plate_city,plate_nature,monthly_rent_price,condition_label,campus_id,rent_user_id,rent_expire_time,COALESCE(image_paths,''),COALESCE(the_brand_of_the_vehicle,'') FROM ev_vehicle WHERE status=1 AND plate_nature=1 AND campus_id=?
+		AND NOT EXISTS (SELECT 1 FROM ev_order_lock l WHERE l.vehicle_id=ev_vehicle.car_id AND l.status=1)`
 	args := []any{campusID}
 	if stationID != "" {
 		q += " AND current_station_id=?"
@@ -60,13 +70,13 @@ func (a *API) RideNearby(w http.ResponseWriter, r *http.Request) {
 	list := []map[string]any{}
 	for rows.Next() {
 		var id, status, nature int
-		var name, models, lic, pcity, cond string
+		var name, models, lic, pcity, cond, imgJSON, brand string
 		var cur sql.NullInt64
 		var rentPrice float64
 		var cid int64
 		var rentUID sql.NullInt64
 		var rentExp sql.NullTime
-		_ = rows.Scan(&id, &name, &models, &lic, &status, &cur, &pcity, &nature, &rentPrice, &cond, &cid, &rentUID, &rentExp)
+		_ = rows.Scan(&id, &name, &models, &lic, &status, &cur, &pcity, &nature, &rentPrice, &cond, &cid, &rentUID, &rentExp, &imgJSON, &brand)
 		if biz.IsVehicleRentedByOther(a.DB, int64(id), uid, now) {
 			continue
 		}
@@ -74,11 +84,21 @@ func (a *API) RideNearby(w http.ResponseWriter, r *http.Request) {
 		if cur.Valid {
 			curV = cur.Int64
 		}
+		var imgs []string
+		if imgJSON != "" {
+			_ = json.Unmarshal([]byte(imgJSON), &imgs)
+		}
+		if len(imgs) == 0 {
+			imgs = []string{media.BrandImage(brand)}
+		}
 		m := map[string]any{
 			"carId": id, "carName": name, "carModels": models, "licenseTag": lic,
-			"status": status, "currentStationId": curV,
+			"status": status, "currentStationId": curV, "imagePaths": imgs,
 		}
 		for k, v := range a.vehicleV2Map(id, uid, pcity, nature, rentPrice, cond, cid, rentUID, rentExp) {
+			m[k] = v
+		}
+		for k, v := range a.vehicleHealthMap(int64(id)) {
 			m[k] = v
 		}
 		list = append(list, m)
@@ -97,6 +117,11 @@ func (a *API) RideStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	biz.ProcessPendingAutoReviews(a.DB, uid)
+	_ = biz.ReleaseExpiredLocks(a.DB)
+	if biz.HasPendingOrder(a.DB, uid) {
+		response.BizErr(w, "您有待支付订单，请先支付或取消")
+		return
+	}
 	if !biz.RealNamePassed(a.DB, uid) {
 		response.BizErr(w, "请先完成实名认证")
 		return
@@ -120,7 +145,8 @@ func (a *API) RideStart(w http.ResponseWriter, r *http.Request) {
 	_, campusID, _, _ := biz.EnsureUserCampus(a.DB, uid)
 	var status, nature int
 	var vCampus int64
-	err := a.DB.QueryRow(`SELECT status, plate_nature, campus_id FROM ev_vehicle WHERE car_id=?`, body.CarID).Scan(&status, &nature, &vCampus)
+	var curStation sql.NullInt64
+	err := a.DB.QueryRow(`SELECT status, plate_nature, campus_id, current_station_id FROM ev_vehicle WHERE car_id=?`, body.CarID).Scan(&status, &nature, &vCampus, &curStation)
 	if err != nil || status != 1 || nature != 1 {
 		response.BizErr(w, "车辆不可用")
 		return
@@ -129,10 +155,18 @@ func (a *API) RideStart(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "只能骑行当前校区的车辆")
 		return
 	}
+	if biz.HasActiveLock(a.DB, body.CarID) {
+		response.BizErr(w, "车辆待支付锁定中，暂不可用")
+		return
+	}
 	var stCampus int64
 	err = a.DB.QueryRow(`SELECT campus_id FROM ev_station WHERE station_id=?`, body.StationID).Scan(&stCampus)
 	if err != nil || stCampus != campusID {
 		response.BizErr(w, "站点无效")
+		return
+	}
+	if !curStation.Valid || curStation.Int64 != body.StationID {
+		response.BizErr(w, "车辆不在该站点")
 		return
 	}
 	now := time.Now()
@@ -180,6 +214,7 @@ func (a *API) RideActive(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	_ = biz.ReleaseExpiredLocks(a.DB)
 	biz.ProcessPendingAutoReviews(a.DB, uid)
 	data, err := a.buildActiveRide(uid)
 	if err != nil {
@@ -270,6 +305,15 @@ func (a *API) RideEnd(w http.ResponseWriter, r *http.Request) {
 	dist := biz.Round2(mins * 0.25)
 	baseFee := biz.CalcScanFee(mins)
 	now := timefmt.Now()
+	claim, err := a.DB.Exec(`UPDATE ev_ride_order SET status=2 WHERE ride_id=? AND user_id=? AND status=1`, body.RideID, uid)
+	if err != nil {
+		response.BizErr(w, "还车失败")
+		return
+	}
+	if n, _ := claim.RowsAffected(); n == 0 {
+		response.BizErr(w, "骑行订单不存在")
+		return
+	}
 	finalStatus := 2
 	payMethod := "BALANCE"
 	amount := baseFee
@@ -327,12 +371,26 @@ func (a *API) RideEnd(w http.ResponseWriter, r *http.Request) {
 	_, _ = a.DB.Exec(`UPDATE ev_ride_order SET status=?,end_station_id=?,end_time=?,duration_min=?,distance_km=?,amount=?,payment_method=?,payment_time=?,fee_mode=? WHERE ride_id=?`,
 		finalStatus, body.StationID, now, mins, dist, amount, payMethod, payTime, actualFeeMode, body.RideID)
 	_, _ = a.DB.Exec(`UPDATE ev_vehicle SET status=1, current_station_id=? WHERE car_id=?`, body.StationID, carID)
+	biz.SyncVehicleOpsStatus(a.DB, carID)
+	if finalStatus == 2 {
+		_ = biz.LockVehicleForOrder(a.DB, uid, carID, "ride", body.RideID)
+	} else if finalStatus == 3 {
+		_ = biz.ReleaseLockByOrder(a.DB, "ride", body.RideID, "paid")
+	}
 	bal, _ := biz.WalletBalance(a.DB, uid)
-	response.OK(w, "还车成功", map[string]any{
+	resp := map[string]any{
 		"rideId": body.RideID, "amount": amount, "durationMin": mins, "distanceKm": dist,
 		"paymentMethod": payMethod, "paymentMethodLabel": labels.PaymentMethodLabel(payMethod),
-		"balance": bal, "paid": paid, "status": finalStatus,
-	})
+		"balance": bal, "paid": paid, "status": finalStatus, "carId": carID, "needsBrakeRating": !biz.RideBrakeRated(a.DB, body.RideID),
+	}
+	if locked, exp := biz.LockFieldsForOrder(a.DB, "ride", body.RideID); locked {
+		resp["locked"] = true
+		resp["lockExpireTime"] = exp
+	} else {
+		resp["locked"] = false
+		resp["lockExpireTime"] = ""
+	}
+	response.OK(w, "还车成功", resp)
 }
 
 type ridePayBody struct {
@@ -357,12 +415,22 @@ func (a *API) RidePay(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "余额不足，请先充值")
 		return
 	}
+	now := timefmt.Now()
+	res, err := a.DB.Exec(`UPDATE ev_ride_order SET status=3,payment_method='BALANCE',payment_time=? WHERE ride_id=? AND user_id=? AND status=2`, now, body.RideID, uid)
+	if err != nil {
+		response.BizErr(w, "支付失败")
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		response.BizErr(w, "订单状态错误")
+		return
+	}
 	if err := biz.WalletDeduct(a.DB, uid, amount, "RIDE", body.RideID, "骑行订单支付"); err != nil {
+		_, _ = a.DB.Exec(`UPDATE ev_ride_order SET status=2,payment_method='',payment_time=NULL WHERE ride_id=? AND user_id=? AND status=3`, body.RideID, uid)
 		response.BizErr(w, "余额不足，请先充值")
 		return
 	}
-	now := timefmt.Now()
-	_, _ = a.DB.Exec(`UPDATE ev_ride_order SET status=3,payment_method='BALANCE',payment_time=? WHERE ride_id=?`, now, body.RideID)
+	_ = biz.ReleaseLockByOrder(a.DB, "ride", body.RideID, "paid")
 	response.OK(w, "", 1)
 }
 
@@ -371,6 +439,7 @@ func (a *API) RideOrders(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	_ = biz.ReleaseExpiredLocks(a.DB)
 	q := `SELECT r.ride_id,r.ride_no,r.car_id,v.car_name,v.license_tag,v.plate_city,v.plate_nature,r.start_station_id,ss.station_name,r.end_station_id,es.station_name,
 		r.start_time,r.end_time,r.duration_min,r.distance_km,r.amount,r.status,r.payment_method,r.fee_mode,r.create_time
 		FROM ev_ride_order r
@@ -393,7 +462,7 @@ func (a *API) RideOrders(w http.ResponseWriter, r *http.Request) {
 		var start, end, ct sql.NullTime
 		var dur, dist, amt float64
 		_ = rows.Scan(&rid, &rno, &carID, &cname, &lic, &pcity, &nature, &ssID, &ssName, &esID, &esName, &start, &end, &dur, &dist, &amt, &status, &payM, &feeM, &ct)
-		list = append(list, map[string]any{
+		item := map[string]any{
 			"rideId": rid, "rideNo": rno, "carId": carID, "carName": cname, "licenseTag": lic,
 			"plateCity": pcity, "plateNature": nature, "plateNatureLabel": labels.PlateNature(nature),
 			"startStationId": ssID.Int64, "startStationName": ssName,
@@ -403,7 +472,33 @@ func (a *API) RideOrders(w http.ResponseWriter, r *http.Request) {
 			"status": status, "statusLabel": labels.RideStatus(status), "createTime": timefmt.Format(ct.Time),
 			"paymentMethod": payM, "paymentMethodLabel": labels.PaymentMethodLabel(payM),
 			"feeMode": feeM, "feeModeLabel": labels.FeeModeLabel(feeM),
-		})
+			"brakeRated": biz.RideBrakeRated(a.DB, int64(rid)),
+		}
+		if locked, exp := biz.LockFieldsForOrder(a.DB, "ride", int64(rid)); locked {
+			item["locked"] = true
+			item["lockExpireTime"] = exp
+		} else {
+			item["locked"] = false
+			item["lockExpireTime"] = ""
+		}
+		list = append(list, item)
 	}
 	response.OK(w, "", list)
+}
+
+func (a *API) RideOrderCancel(w http.ResponseWriter, r *http.Request) {
+	uid, ok := a.requireUser(w, r)
+	if !ok {
+		return
+	}
+	rideID, err := strconv.ParseInt(r.PathValue("rideId"), 10, 64)
+	if err != nil || rideID <= 0 {
+		response.BizErr(w, "参数错误")
+		return
+	}
+	if err := biz.CancelPendingRide(a.DB, uid, rideID); err != nil {
+		response.BizErr(w, "订单状态错误")
+		return
+	}
+	response.OK(w, "订单已取消", 1)
 }

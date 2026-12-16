@@ -1,25 +1,46 @@
 package api
 
 import (
+	"campus-ev/internal/biz"
+	"campus-ev/internal/media"
 	"campus-ev/internal/response"
 	"database/sql"
 	"net/http"
 )
 
+func (a *API) MediaCatalog(w http.ResponseWriter, r *http.Request) {
+	response.OK(w, "", map[string]any{
+		"banner":        media.SeedPath("banner-campus.jpg"),
+		"avatarDefault": media.SeedPath("avatar-default.jpg"),
+		"vehicles": []string{
+			media.SeedPath("bike-yadi.jpg"),
+			media.SeedPath("bike-aima.jpg"),
+			media.SeedPath("bike-tailg.jpg"),
+			media.SeedPath("bike-ninebot.jpg"),
+			media.SeedPath("bike-niu.jpg"),
+			media.SeedPath("bike-luyuan.jpg"),
+		},
+		"stations": []string{
+			media.SeedPath("station-east.jpg"),
+			media.SeedPath("station-library.jpg"),
+			media.SeedPath("station-coast.jpg"),
+			media.SeedPath("station-dorm.jpg"),
+		},
+		"learning": []string{
+			media.SeedPath("learn-safety.jpg"),
+			media.SeedPath("learn-rules.jpg"),
+			media.SeedPath("learn-accident.jpg"),
+		},
+	})
+}
+
 func (a *API) WeatherCurrent(w http.ResponseWriter, r *http.Request) {
 	city := r.PathValue("city")
+	info := biz.CurrentWeather(a.DB, city)
 	var id int
-	var weather, temp, wind, hum string
-	err := a.DB.QueryRow(`SELECT id,weather,temperature,wind,humidity FROM ev_weather WHERE city=? ORDER BY weather_date DESC LIMIT 1`, city).
-		Scan(&id, &weather, &temp, &wind, &hum)
-	if err != nil {
-		response.OK(w, "", map[string]any{
-			"city": city, "weather": "晴", "temperature": "10~18℃", "wind": "东南风3级", "humidity": "60%",
-		})
-		return
-	}
+	_ = a.DB.QueryRow(`SELECT id FROM ev_weather WHERE city=? ORDER BY weather_date DESC LIMIT 1`, info.City).Scan(&id)
 	response.OK(w, "", map[string]any{
-		"id": id, "city": city, "weather": weather, "temperature": temp, "wind": wind, "humidity": hum,
+		"id": id, "city": info.City, "weather": info.Weather, "temperature": info.Temperature, "wind": info.Wind, "humidity": info.Humidity,
 	})
 }
 

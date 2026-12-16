@@ -203,7 +203,8 @@ struct RealNameView: View {
         Task {
             if let data = try? await item.loadTransferable(type: Data.self) {
                 do {
-                    let url = try await APIClient.shared.uploadImage(data: data, filename: "id.jpg")
+                    let jpeg = UIImage(data: data)?.jpegData(compressionQuality: 0.82) ?? data
+                    let url = try await APIClient.shared.uploadImage(data: jpeg, filename: "id.jpg")
                     onDone(url)
                 } catch {
                     app.showToast(error.localizedDescription)

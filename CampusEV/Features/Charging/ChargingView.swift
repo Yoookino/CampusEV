@@ -4,6 +4,7 @@ struct ChargingView: View {
     @EnvironmentObject private var app: AppState
 
     @State private var mapStation: ChargingStation?
+    @State private var showSwap = false
 
     private var mapMarkers: [AMapStationMarker] {
         app.stations.compactMap { station in
@@ -17,11 +18,16 @@ struct ChargingView: View {
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 16) {
                     mapCard
+                    swapHint
 
                     if let order = app.activeOrder {
                         ActiveChargingCard(order: order)
                     } else if app.demoSession != nil {
                         DemoChargingCard()
+                    }
+
+                    if let pending = app.pendingOrders.first {
+                        PendingChargingCard(order: pending)
                     }
 
                     stationSection
@@ -36,6 +42,18 @@ struct ChargingView: View {
                 await app.loadStations()
                 await app.loadPiles()
                 await app.refreshOrders()
+            }
+            .task {
+                #if DEBUG
+                if ProcessInfo.processInfo.environment["CAMPUS_OPEN"] == "station" {
+                    if app.stations.isEmpty { await app.loadStations() }
+                    if mapStation == nil { mapStation = app.stations.first }
+                }
+                #endif
+            }
+            .sheet(isPresented: $showSwap) {
+                SwapView()
+                    .environmentObject(app)
             }
             .sheet(item: $mapStation) { station in
                 NavigationStack {
@@ -81,6 +99,30 @@ struct ChargingView: View {
         )
     }
 
+    private var swapHint: some View {
+        Button {
+            showSwap = true
+        } label: {
+            HStack {
+                Image(systemName: "battery.100.bolt")
+                    .foregroundStyle(Theme.green)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("低电量可去换电柜")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                    Text(app.dispatch?.rainy == true ? "雨天建议优先换电，不必长时间露天充电" : "月租车辆换电免费，扫码/私人车 2 元")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.sub)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .foregroundStyle(Theme.sub)
+            }
+            .card(padding: 14)
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: - Stations
 
     private var stationSection: some View {
@@ -107,14 +149,8 @@ struct ChargingView: View {
 
     private func stationRow(_ station: ChargingStation) -> some View {
         HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Theme.mint)
-                    .frame(width: 50, height: 50)
-                Image(systemName: "ev.charger.fill")
-                    .font(.system(size: 21, weight: .semibold))
-                    .foregroundStyle(Theme.green)
-            }
+            CarImageView(path: station.picPath, height: 50, corner: 14)
+                .frame(width: 50)
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(station.name)
@@ -132,6 +168,16 @@ struct ChargingView: View {
                     Text(String(format: "¥%.2f/kWh", station.electricityPrice ?? 0))
                         .font(.system(size: 10))
                         .foregroundStyle(Theme.sub)
+                    if station.covered == true {
+                        Text("有雨棚")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Theme.blue)
+                    }
+                    if let idle = station.idleCount {
+                        Text("空闲车 \(idle)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Theme.sub)
+                    }
                 }
             }
 
@@ -164,16 +210,23 @@ struct StationDetailView: View {
     @State private var errorText: String?
     @State private var showDemoOffer = false
 
+    /// 充电只可选本人私人车辆和仍在租期内的月租车辆。扫码骑行车、月卡车不进入列表。
     private var carOptions: [BsCar] {
-        app.myCars.isEmpty ? app.fleet : app.myCars
+        app.myVehicles.compactMap { item in
+            guard let car = item.asCampusCar else { return nil }
+            if let campusId = app.campusId, let carCampus = car.campusId, carCampus != campusId { return nil }
+            if item.isRent || item.rentedByMe == true { return car }
+            if item.kind == "private" || item.plateNature == 2 { return car }
+            return nil
+        }
     }
 
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 16) {
                 headerCard
-                pileSection
                 carSection
+                pileSection
                 if let errorText {
                     Text(errorText)
                         .font(.system(size: 12))
@@ -188,8 +241,11 @@ struct StationDetailView: View {
         .background(Theme.bg.ignoresSafeArea())
         .navigationTitle("站点详情")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            if selectedCarId == nil { selectedCarId = carOptions.first?.carId }
+        .task {
+            await app.loadMyVehicles()
+            if selectedCarId == nil || !carOptions.contains(where: { $0.carId == selectedCarId }) {
+                selectedCarId = carOptions.first?.carId
+            }
         }
         .alert("服务器暂不可用", isPresented: $showDemoOffer) {
             Button("本地演示") { startDemo() }
@@ -201,6 +257,8 @@ struct StationDetailView: View {
 
     private var headerCard: some View {
         VStack(alignment: .leading, spacing: 12) {
+            CarImageView(path: station.picPath, height: 168, corner: 18)
+
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(station.name)
@@ -279,7 +337,7 @@ struct StationDetailView: View {
         let selected = selectedPile?.id == pile.id
 
         return Button {
-            guard pile.chargingPileState != 1 else { return }
+            guard pile.isFree else { return }
             selectedPile = pile
         } label: {
             VStack(spacing: 6) {
@@ -294,6 +352,9 @@ struct StationDetailView: View {
                 Text(pile.stateText)
                     .font(.system(size: 9))
                     .foregroundStyle(color)
+                Text(pile.powerText)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(Theme.sub)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 12)
@@ -313,21 +374,34 @@ struct StationDetailView: View {
             SectionTitle(title: "选择车辆")
 
             if carOptions.isEmpty {
-                EmptyStateView(icon: "bicycle", title: "暂无可选车辆", subtitle: "请先到车辆页加载车队")
+                EmptyStateView(icon: "bicycle", title: "暂无可充电车辆", subtitle: "仅私人车辆和月租车辆可以充电。扫码用户、月卡用户不能选择车辆")
                     .card()
             } else {
-                HStack {
-                    Image(systemName: "bolt.car.fill")
-                        .foregroundStyle(Theme.green)
-                    Picker("车辆", selection: $selectedCarId) {
-                        ForEach(carOptions) { car in
-                            Text("\(car.title) \(car.licenseTag ?? "")")
-                                .tag(Optional(car.carId))
+                VStack(spacing: 8) {
+                    ForEach(carOptions) { car in
+                        Button {
+                            selectedCarId = car.carId
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "bolt.car.fill")
+                                    .foregroundStyle(Theme.green)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(chargeCarLabel(car))
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(Theme.ink)
+                                        .lineLimit(1)
+                                    Text(car.rentedByMe == true || car.plateNature == 1 ? "月租车辆" : "私人车辆")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Theme.sub)
+                                }
+                                Spacer()
+                                Image(systemName: selectedCarId == car.carId ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(selectedCarId == car.carId ? Theme.green : Theme.sub)
+                            }
+                            .padding(.vertical, 4)
                         }
+                        .buttonStyle(.plain)
                     }
-                    .pickerStyle(.menu)
-                    .tint(Theme.ink)
-                    Spacer()
                 }
                 .card(padding: 14)
             }
@@ -347,8 +421,14 @@ struct StationDetailView: View {
                 }
             }
         }
-        .buttonStyle(PrimaryButtonStyle(enabled: selectedPile != nil && selectedCarId != nil && !isStarting))
-        .disabled(selectedPile == nil || selectedCarId == nil || isStarting)
+        .buttonStyle(PrimaryButtonStyle(enabled: selectedPile?.isFree == true && selectedCarId != nil && !isStarting))
+        .disabled(selectedPile?.isFree != true || selectedCarId == nil || isStarting)
+    }
+
+    private func chargeCarLabel(_ car: BsCar) -> String {
+        let renting = car.rentedByMe == true || app.myVehicles.contains { $0.carId == car.carId && $0.isRent }
+        let kind = renting ? "月租" : "私人"
+        return "\(kind) · \(car.title) \(car.licenseTag ?? "")"
     }
 
     private func start() {
@@ -364,7 +444,11 @@ struct StationDetailView: View {
                 dismiss()
             } catch {
                 errorText = error.localizedDescription
-                showDemoOffer = true
+                if case APIError.network = error {
+                    showDemoOffer = true
+                } else if case APIError.decoding = error {
+                    showDemoOffer = true
+                }
             }
             isStarting = false
         }
@@ -379,6 +463,39 @@ struct StationDetailView: View {
     }
 }
 
+struct PendingChargingCard: View {
+    @EnvironmentObject private var app: AppState
+    let order: ChargingOrder
+    @State private var paying = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("待支付充电订单")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(Theme.ink)
+            Text("\(order.licenseTag ?? "车辆") · \(order.energyText) · ¥\(String(format: "%.2f", order.amount))")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.sub)
+            Button {
+                paying = true
+                Task {
+                    do {
+                        try await app.pay(order: order)
+                    } catch {
+                        app.showToast(error.localizedDescription)
+                    }
+                    paying = false
+                }
+            } label: {
+                Text(paying ? "支付中" : "去支付")
+            }
+            .buttonStyle(PrimaryButtonStyle(enabled: !paying))
+            .disabled(paying)
+        }
+        .card(padding: 14)
+    }
+}
+
 // MARK: - 演示会话卡片
 
 struct DemoChargingCard: View {
@@ -388,8 +505,8 @@ struct DemoChargingCard: View {
     var body: some View {
         if let session = app.demoSession {
             let elapsed = now.timeIntervalSince(session.startDate) / 60
-            let energy = elapsed * 0.6
-            let amount = energy * 1.3
+            let energy = session.energy
+            let amount = energy * 1.4
 
             VStack(alignment: .leading, spacing: 16) {
                 HStack {

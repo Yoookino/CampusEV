@@ -7,6 +7,17 @@ import (
 	"time"
 )
 
+// ProcessAllPendingAutoReviews 后台列表前调用，处理全库待审记录（≥10 秒自动通过）
+func ProcessAllPendingAutoReviews(db *sql.DB) {
+	now := time.Now().In(time.Local)
+	_, _ = db.Exec(`UPDATE ev_realname SET status=1, reviewer='自动审核', reviewed_at=?, update_time=? WHERE status=0 AND create_time<=?`,
+		now, now, now.Add(-10*time.Second))
+	_, _ = db.Exec(`UPDATE ev_driver_license SET status=1, reviewer='自动审核', reviewed_at=?, update_time=? WHERE status=0 AND create_time<=?`,
+		now, now, now.Add(-10*time.Second))
+	_, _ = db.Exec(`UPDATE ev_rfid_pass SET status=1, issued_at=?, update_time=? WHERE status=0 AND create_time<=?`,
+		now, now, now.Add(-10*time.Second))
+}
+
 func ProcessPendingAutoReviews(db *sql.DB, uid int64) {
 	now := time.Now().In(time.Local)
 	var ct time.Time
@@ -103,19 +114,41 @@ func IsVehicleRentedByOther(db *sql.DB, carID, uid int64, now time.Time) bool {
 	var rentUID sql.NullInt64
 	var exp sql.NullTime
 	_ = db.QueryRow(`SELECT rent_user_id, rent_expire_time FROM ev_vehicle WHERE car_id=?`, carID).Scan(&rentUID, &exp)
+	return VehicleRentedByOther(rentUID, exp, uid, now)
+}
+
+func VehicleRentedByOther(rentUID sql.NullInt64, exp sql.NullTime, uid int64, now time.Time) bool {
 	if !rentUID.Valid || !exp.Valid {
 		return false
 	}
-	if exp.Time.After(now) && rentUID.Int64 != uid {
-		return true
-	}
-	return false
+	return exp.Time.After(now) && rentUID.Int64 != uid
+}
+
+func VehicleCurrentlyRented(rentUID sql.NullInt64, exp sql.NullTime, now time.Time) bool {
+	return rentUID.Valid && exp.Valid && exp.Time.After(now)
 }
 
 func UserEffectiveMonthlyRent(db *sql.DB, uid, carID int64, now time.Time) bool {
 	var rentUID sql.NullInt64
 	var exp sql.NullTime
 	_ = db.QueryRow(`SELECT rent_user_id, rent_expire_time FROM ev_vehicle WHERE car_id=?`, carID).Scan(&rentUID, &exp)
+	return rentUID.Valid && rentUID.Int64 == uid && exp.Valid && exp.Time.After(now)
+}
+
+// UserCanChargeVehicle 充电只允许本人私人车辆，或本人仍在租期内的月租车辆。
+// 扫码骑行、月卡用户不能用共享车或他人车辆充电。
+func UserCanChargeVehicle(db *sql.DB, carID, uid int64, now time.Time) bool {
+	var nature int
+	var owner, rentUID sql.NullInt64
+	var exp sql.NullTime
+	err := db.QueryRow(`SELECT plate_nature, owner_user_id, rent_user_id, rent_expire_time FROM ev_vehicle WHERE car_id=?`, carID).
+		Scan(&nature, &owner, &rentUID, &exp)
+	if err != nil {
+		return false
+	}
+	if nature == 2 && owner.Valid && owner.Int64 == uid {
+		return true
+	}
 	return rentUID.Valid && rentUID.Int64 == uid && exp.Valid && exp.Time.After(now)
 }
 
