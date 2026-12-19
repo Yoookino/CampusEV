@@ -147,6 +147,9 @@ func (a *API) Register(w http.ResponseWriter, r *http.Request) {
 		"user_name": phone, "nick_name": nick, "phonenumber": phone, "password": string(hash),
 		"avatar": media.SeedPath("avatar-default.jpg"), "email": "", "sex": "0", "status": "0",
 		"school_id": schoolID, "campus_id": campusID, "create_time": now,
+		"wallet": bson.M{"balance": 0.0, "updated_at": now},
+		"credit": bson.M{"score": 100, "academic_year": biz.CurrentAcademicYear(now), "updated_at": now},
+		"campus": bson.M{"id": campusID, "name": store.Str(campus, "name")},
 	})
 	if err != nil {
 		response.BizErr(w, "注册失败")
@@ -195,7 +198,10 @@ func (a *API) GetInfo(w http.ResponseWriter, r *http.Request) {
 	biz.ProcessPendingAutoReviews(a.DB, uid)
 	campusID := store.Int64(user, "campus_id")
 	schoolID := store.Int64(user, "school_id")
-	campusName := store.NameOf(a.DB, "ev_campus", "id", campusID, "name")
+	campusName := store.SubStr(user, "campus", "name")
+	if campusName == "" {
+		campusName = store.NameOf(a.DB, "ev_campus", "id", campusID, "name")
+	}
 	score, _ := biz.EnsureCreditAccount(a.DB, uid)
 	_ = biz.EnsureWallet(a.DB, uid)
 	bal, _ := biz.WalletBalance(a.DB, uid)

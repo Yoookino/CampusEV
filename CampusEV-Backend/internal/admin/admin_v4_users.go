@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"fmt"
 	"html/template"
@@ -36,13 +37,14 @@ func (a *Admin) UsersList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		id := di(doc, "user_id")
-		bal := 0.0
-		if wdoc := a.one("ev_wallet", bson.M{"user_id": id}); wdoc != nil {
-			bal = df(wdoc, "balance")
-		}
+		bal := store.SubFloat(doc, "wallet", "balance")
 		score := int64(100)
-		if cdoc := a.one("ev_credit_account", bson.M{"user_id": id}); cdoc != nil {
-			score = di(cdoc, "score")
+		if credit := store.Sub(doc, "credit"); credit != nil && store.Has(credit, "score") {
+			score = di(credit, "score")
+		}
+		campusName := store.SubStr(doc, "campus", "name")
+		if campusName == "" {
+			campusName = a.nameOf("ev_campus", "id", di(doc, "campus_id"), "name")
 		}
 		stLabel := "正常"
 		if userStatusText(doc) == "1" {
@@ -56,7 +58,7 @@ func (a *Admin) UsersList(w http.ResponseWriter, r *http.Request) {
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
 				h(strconv.FormatInt(id, 10)), h(ds(doc, "user_name")), h(ds(doc, "nick_name")), h(ds(doc, "phonenumber")),
-				h(a.nameOf("ev_campus", "id", di(doc, "campus_id"), "name")), h("用户"),
+				h(campusName), h("用户"),
 				h(fmt.Sprintf("%.2f", bal)), h(strconv.FormatInt(score, 10)), h(stLabel), h(docTime(doc, "create_time")),
 			},
 			Actions: template.HTML(acts),
@@ -125,6 +127,9 @@ func (a *Admin) UserSave(w http.ResponseWriter, r *http.Request) {
 	}
 	now := timefmt.Now()
 	pass := r.FormValue("password")
+	campusID := int64(formInt(r.FormValue("campus_id"), 1))
+	campusName := a.nameOf("ev_campus", "id", campusID, "name")
+	campusSnap := bson.M{"id": campusID, "name": campusName}
 	if id == "" {
 		if len(pass) < 6 {
 			redirectList(w, r, "/admin/users", "保存失败：密码至少6位", false)
@@ -135,17 +140,16 @@ func (a *Admin) UserSave(w http.ResponseWriter, r *http.Request) {
 			redirectList(w, r, "/admin/users", "保存失败："+err.Error(), false)
 			return
 		}
-		uid, err := a.DB.InsertAuto("sys_user", "user_id", bson.M{
+		_, err = a.DB.InsertAuto("sys_user", "user_id", bson.M{
 			"user_name": uname, "nick_name": r.FormValue("nick_name"), "phonenumber": phone, "password": string(hash),
 			"email": r.FormValue("email"), "sex": r.FormValue("sex"), "status": r.FormValue("status"),
-			"school_id": formInt(r.FormValue("school_id"), 1), "campus_id": formInt(r.FormValue("campus_id"), 1),
+			"school_id": formInt(r.FormValue("school_id"), 1), "campus_id": campusID,
 			"avatar": r.FormValue("avatar"), "create_time": now,
+			"wallet": bson.M{"balance": 0.0, "updated_at": now},
+			"credit": bson.M{"score": 100, "academic_year": academicYearNow(), "updated_at": now},
+			"campus": campusSnap,
 		})
 		if err != nil {
-			redirectList(w, r, "/admin/users", "保存失败："+err.Error(), false)
-			return
-		}
-		if err := ensureCreditWallet(a.DB, uid); err != nil {
 			redirectList(w, r, "/admin/users", "保存失败："+err.Error(), false)
 			return
 		}
@@ -155,8 +159,11 @@ func (a *Admin) UserSave(w http.ResponseWriter, r *http.Request) {
 	fields := bson.M{
 		"nick_name": r.FormValue("nick_name"), "phonenumber": phone, "email": r.FormValue("email"),
 		"sex": r.FormValue("sex"), "status": r.FormValue("status"),
-		"school_id": formInt(r.FormValue("school_id"), 1), "campus_id": formInt(r.FormValue("campus_id"), 1),
+		"school_id": formInt(r.FormValue("school_id"), 1), "campus_id": campusID,
 		"avatar": r.FormValue("avatar"),
+	}
+	if r.FormValue("campus_id") != "" {
+		fields["campus"] = campusSnap
 	}
 	if pass != "" {
 		if len(pass) < 6 {
@@ -193,8 +200,6 @@ func (a *Admin) UserDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	phone := a.phoneOf(uid)
 	_, _ = a.DB.DeleteMany("ev_wallet_txn", bson.M{"user_id": uid})
-	_, _ = a.DB.DeleteMany("ev_wallet", bson.M{"user_id": uid})
-	_, _ = a.DB.DeleteMany("ev_credit_account", bson.M{"user_id": uid})
 	_, _ = a.DB.DeleteMany("ev_credit_log", bson.M{"user_id": uid})
 	if phone != "" {
 		_, _ = a.DB.DeleteMany("ev_sms_code", bson.M{"phone": phone})

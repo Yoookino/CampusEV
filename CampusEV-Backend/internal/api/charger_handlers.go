@@ -7,40 +7,72 @@ import (
 	"campus-ev/internal/store"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
-func (a *API) pileDTO(docs []bson.M) []map[string]any {
-	list := []map[string]any{}
-	for _, p := range docs {
-		st, _ := a.one("ev_station", bson.M{"station_id": store.Int64(p, "station_id")})
-		rate := int(store.Int64(p, "rate"))
-		cap := store.Float(p, "capacity")
-		state := int(store.Int64(p, "pile_state"))
-		volt := int(store.Int64(p, "voltage"))
-		list = append(list, map[string]any{
-			"chargingPileId": store.Int64(p, "pile_id"), "chargingStationId": store.Int64(p, "station_id"),
-			"chargingPileName": store.Str(p, "pile_name"), "chargingPileNo": store.Str(p, "pile_no"),
-			"chargingPileState": state, "chargingPileStateLable": labels.PileState(state),
-			"chargingPileRateLable": labels.PileRate(rate), "chargingVoltageLable": labels.PileVoltage(volt),
-			"chargingPileCapacity": cap, "chargingPileAddr": store.Str(p, "addr"),
-			"chargingPileType": store.Str(p, "pile_type"), "chargingPileFranchisees": store.Str(p, "franchisees"),
-			"chargingStationName": store.Str(st, "station_name"),
-			"chargingDuration":    fmt.Sprintf("%.0f", biz.RemainingChargeMinutes(0, biz.DefaultBatteryKWh, biz.PilePowerKW(rate, cap))),
-			"licenseTag":          store.Str(p, "license_tag"), "campusId": store.Int64(st, "campus_id"),
-		})
+func pileMap(p bson.M, st bson.M) map[string]any {
+	stationID := store.Int64(p, "station_id")
+	if stationID == 0 {
+		stationID = store.Int64(st, "station_id")
 	}
+	rate := int(store.Int64(p, "rate"))
+	cap := store.Float(p, "capacity")
+	state := int(store.Int64(p, "pile_state"))
+	volt := int(store.Int64(p, "voltage"))
+	return map[string]any{
+		"chargingPileId": store.Int64(p, "pile_id"), "chargingStationId": stationID,
+		"chargingPileName": store.Str(p, "pile_name"), "chargingPileNo": store.Str(p, "pile_no"),
+		"chargingPileState": state, "chargingPileStateLable": labels.PileState(state),
+		"chargingPileRateLable": labels.PileRate(rate), "chargingVoltageLable": labels.PileVoltage(volt),
+		"chargingPileCapacity": cap, "chargingPileAddr": store.Str(p, "addr"),
+		"chargingPileType": store.Str(p, "pile_type"), "chargingPileFranchisees": store.Str(p, "franchisees"),
+		"chargingStationName": store.Str(st, "station_name"),
+		"chargingDuration":    fmt.Sprintf("%.0f", biz.RemainingChargeMinutes(0, biz.DefaultBatteryKWh, biz.PilePowerKW(rate, cap))),
+		"licenseTag":          store.Str(p, "license_tag"), "campusId": store.Int64(st, "campus_id"),
+	}
+}
+
+func stationPileDTO(st bson.M) []map[string]any {
+	piles := store.SubList(st, "piles")
+	list := make([]map[string]any, 0, len(piles))
+	for _, p := range piles {
+		list = append(list, pileMap(p, st))
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		return store.Int64(list[i], "chargingPileId") < store.Int64(list[j], "chargingPileId")
+	})
 	return list
 }
 
-func (a *API) queryPiles(filter bson.M) ([]map[string]any, error) {
-	docs, err := a.DB.Find("ev_pile", filter, bson.D{{Key: "pile_id", Value: 1}}, 0, 0)
+func (a *API) queryPiles(campusID int64, stationID int64, state int) ([]map[string]any, error) {
+	filter := bson.M{}
+	if campusID > 0 {
+		filter["campus_id"] = campusID
+	}
+	if stationID > 0 {
+		filter["station_id"] = stationID
+	}
+	docs, err := a.DB.Find("ev_station", filter, bson.D{{Key: "station_id", Value: 1}}, 0, 0)
 	if err != nil {
 		return nil, err
 	}
-	return a.pileDTO(docs), nil
+	list := []map[string]any{}
+	for _, st := range docs {
+		for _, p := range store.SubList(st, "piles") {
+			if state > 0 && int(store.Int64(p, "pile_state")) != state {
+				continue
+			}
+			list = append(list, pileMap(p, st))
+		}
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		return store.Int64(list[i], "chargingPileId") < store.Int64(list[j], "chargingPileId")
+	})
+	return list, nil
 }
 
 func (a *API) StationAllList(w http.ResponseWriter, r *http.Request) {
@@ -55,35 +87,43 @@ func (a *API) StationAllList(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "查询失败")
 		return
 	}
+	stationIDs := make([]int64, 0, len(docs))
+	for _, st := range docs {
+		stationIDs = append(stationIDs, store.Int64(st, "station_id"))
+	}
+	idleMap := map[int64]int64{}
+	if len(stationIDs) > 0 {
+		rows, _ := a.DB.Aggregate("ev_vehicle", mongo.Pipeline{
+			{{Key: "$match", Value: bson.M{"status": 1, "plate_nature": 1, "current_station_id": bson.M{"$in": stationIDs}}}},
+			{{Key: "$group", Value: bson.M{"_id": "$current_station_id", "count": bson.M{"$sum": 1}}}},
+		})
+		for _, row := range rows {
+			idleMap[store.Int64(row, "_id")] = store.Int64(row, "count")
+		}
+	}
 	data := []map[string]any{}
 	for _, st := range docs {
 		id := store.Int64(st, "station_id")
-		piles, _ := a.queryPiles(bson.M{"station_id": id})
-		idle := a.count("ev_vehicle", bson.M{"current_station_id": id, "status": 1, "plate_nature": 1})
+		piles := stationPileDTO(st)
 		data = append(data, map[string]any{
 			"chargingStationId": id, "chargingStationName": store.Str(st, "station_name"), "chargingStationAddr": store.Str(st, "address"),
 			"longitude": store.Float(st, "longitude"), "latitude": store.Float(st, "latitude"),
 			"electricityPrice": store.Float(st, "electricity_price"), "picPath": store.Str(st, "pic_path"),
 			"distance": 0, "campusId": store.Int64(st, "campus_id"), "bsChargingPileList": piles,
-			"covered": store.Int64(st, "covered") == 1, "idleCount": idle,
+			"covered": store.Int64(st, "covered") == 1, "idleCount": idleMap[id],
 		})
 	}
 	response.OK(w, "", data)
 }
 
 func (a *API) PileAllList(w http.ResponseWriter, r *http.Request) {
-	filter := bson.M{}
+	var campusID int64
 	if cid := r.URL.Query().Get("campusId"); cid != "" {
 		if v, err := strconv.ParseInt(cid, 10, 64); err == nil {
-			stations, _ := a.DB.Find("ev_station", bson.M{"campus_id": v}, nil, 0, 0)
-			ids := []int64{}
-			for _, st := range stations {
-				ids = append(ids, store.Int64(st, "station_id"))
-			}
-			filter["station_id"] = bson.M{"$in": ids}
+			campusID = v
 		}
 	}
-	piles, err := a.queryPiles(filter)
+	piles, err := a.queryPiles(campusID, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return

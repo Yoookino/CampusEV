@@ -5,6 +5,7 @@ import (
 	"campus-ev/internal/timefmt"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 type HealthDetail struct {
@@ -121,14 +122,23 @@ func RecalcVehicleHealth(db *store.DB, carID int64) (HealthDetail, error) {
 		}
 	}
 
-	ratings, _ := db.Find("ev_brake_rating", bson.M{"car_id": carID}, nil, 0, 0)
-	cnt := len(ratings)
+	cnt := 0
+	sum := 0.0
+	for _, coll := range []string{"ev_ride_order", "ev_maintenance_appointment"} {
+		rows, err := db.Aggregate(coll, mongo.Pipeline{
+			{{Key: "$match", Value: bson.M{"car_id": carID, "brake_rating": bson.M{"$exists": true}}}},
+			{{Key: "$group", Value: bson.M{"_id": nil, "cnt": bson.M{"$sum": 1}, "avg": bson.M{"$avg": "$brake_rating.score"}}}},
+		})
+		if err == nil && len(rows) > 0 {
+			c := int(store.Int64(rows[0], "cnt"))
+			if c > 0 {
+				cnt += c
+				sum += store.Float(rows[0], "avg") * float64(c)
+			}
+		}
+	}
 	d.BrakeCount = cnt
 	if cnt > 0 {
-		sum := 0.0
-		for _, doc := range ratings {
-			sum += store.Float(doc, "score")
-		}
 		d.BrakeScore = brakeScoreFromStars(sum/float64(cnt), cnt)
 	}
 
@@ -136,7 +146,12 @@ func RecalcVehicleHealth(db *store.DB, carID int64) (HealthDetail, error) {
 	d.Label = HealthLabel(d.Score)
 	d.Offline, d.OfflineReason = healthShouldOffline(db, carID, d)
 	_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{
-		"health_score": d.Score, "health_label": d.Label, "brake_score": d.BrakeScore, "battery_soc": d.BatterySOC,
+		"health": bson.M{
+			"score": d.Score, "label": d.Label, "tire_score": d.TireScore, "battery_score": d.BatteryScore,
+			"brake_score": d.BrakeScore, "battery_soc": d.BatterySOC, "battery_health": d.BatteryHealth,
+			"battery_status": d.BatteryStatus, "tire_warning": d.TireWarning, "brake_count": d.BrakeCount,
+			"offline": d.Offline, "offline_reason": d.OfflineReason, "updated_at": timefmt.Now(),
+		},
 	})
 	return d, nil
 }
@@ -180,8 +195,11 @@ func SyncVehicleOpsStatus(db *store.DB, carID int64) {
 }
 
 func RideBrakeRated(db *store.DB, rideID int64) bool {
-	n, _ := db.Count("ev_brake_rating", bson.M{"ride_id": rideID})
-	return n > 0
+	ride, err := db.FindOne("ev_ride_order", bson.M{"ride_id": rideID})
+	if err != nil {
+		return false
+	}
+	return store.Sub(ride, "brake_rating") != nil || store.Has(ride, "brake_rating")
 }
 
 func RecalcAllVehicleHealth(db *store.DB) {

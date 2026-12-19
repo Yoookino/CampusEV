@@ -2,6 +2,7 @@ package admin
 
 import (
 	"campus-ev/internal/biz"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"fmt"
 	"html/template"
@@ -132,14 +133,32 @@ func (a *Admin) BatterySwapList(w http.ResponseWriter, r *http.Request) {
 	d.Headers = []string{"ID", "编号", "用户", "车辆", "旧电池", "新电池", "站点", "时间"}
 	for _, doc := range a.docs("ev_battery_swap", bson.M{}, bson.D{{Key: "swap_id", Value: -1}}, 200) {
 		id := di(doc, "swap_id")
+		phone := store.SubStr(doc, "user", "phonenumber")
+		if phone == "" {
+			phone = a.phoneOf(di(doc, "user_id"))
+		}
+		lic := store.SubStr(doc, "car", "license_tag")
+		if lic == "" {
+			lic = a.plateOf(di(doc, "vehicle_id"))
+		}
+		oldBat := store.SubStr(doc, "old_battery", "battery_no")
+		if oldBat == "" {
+			oldBat = a.nameOf("ev_battery", "battery_id", di(doc, "old_battery_id"), "battery_no")
+		}
+		newBat := store.SubStr(doc, "new_battery", "battery_no")
+		if newBat == "" {
+			newBat = a.nameOf("ev_battery", "battery_id", di(doc, "new_battery_id"), "battery_no")
+		}
+		stationName := store.SubStr(doc, "station", "station_name")
+		if stationName == "" {
+			stationName = a.nameOf("ev_station", "station_id", di(doc, "station_id"), "station_name")
+		}
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/battery-swaps/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/battery-swaps/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				h(strconv.FormatInt(id, 10)), h(ds(doc, "swap_no")), h(a.phoneOf(di(doc, "user_id"))), h(a.plateOf(di(doc, "vehicle_id"))),
-				h(a.nameOf("ev_battery", "battery_id", di(doc, "old_battery_id"), "battery_no")),
-				h(a.nameOf("ev_battery", "battery_id", di(doc, "new_battery_id"), "battery_no")),
-				h(a.nameOf("ev_station", "station_id", di(doc, "station_id"), "station_name")), h(docTime(doc, "swap_time")),
+				h(strconv.FormatInt(id, 10)), h(ds(doc, "swap_no")), h(phone), h(lic),
+				h(oldBat), h(newBat), h(stationName), h(docTime(doc, "swap_time")),
 			},
 			Actions: template.HTML(acts),
 		})
@@ -193,10 +212,30 @@ func (a *Admin) BatterySwapSave(w http.ResponseWriter, r *http.Request) {
 	if st.Valid {
 		swapT = st.Time
 	}
+	uid := formInt64(r.FormValue("user_id")).Int64
+	vid := formInt64(r.FormValue("vehicle_id")).Int64
+	oldBID := formInt64(r.FormValue("old_battery_id")).Int64
+	newBID := formInt64(r.FormValue("new_battery_id")).Int64
+	stationID := formInt64(r.FormValue("station_id")).Int64
+	var cabinetSnap any
+	var cabinetID any
+	if cid := formInt64(r.FormValue("cabinet_id")); cid.Valid && cid.Int64 > 0 {
+		cabinetID = cid.Int64
+		if cab := a.one("ev_swap_cabinet", bson.M{"id": cid.Int64}); cab != nil {
+			cabinetSnap = bson.M{"id": cid.Int64, "name": ds(cab, "name"), "cabinet_no": ds(cab, "cabinet_no")}
+		}
+	}
 	doc := bson.M{
-		"swap_no": no, "user_id": formInt64(r.FormValue("user_id")).Int64, "vehicle_id": formInt64(r.FormValue("vehicle_id")).Int64,
-		"old_battery_id": formInt64(r.FormValue("old_battery_id")).Int64, "new_battery_id": formInt64(r.FormValue("new_battery_id")).Int64,
-		"station_id": formInt64(r.FormValue("station_id")).Int64, "swap_time": swapT,
+		"swap_no": no, "user_id": uid, "vehicle_id": vid,
+		"old_battery_id": oldBID, "new_battery_id": newBID,
+		"station_id": stationID, "swap_time": swapT,
+		"user": a.userSnap(uid), "car": a.carBriefSnap(vid),
+		"station":     a.stationBriefSnap(stationID),
+		"old_battery": a.batterySnap(oldBID), "new_battery": a.batterySnap(newBID),
+		"cabinet": cabinetSnap,
+	}
+	if cabinetID != nil {
+		doc["cabinet_id"] = cabinetID
 	}
 	var err error
 	if r.FormValue("id") == "" {

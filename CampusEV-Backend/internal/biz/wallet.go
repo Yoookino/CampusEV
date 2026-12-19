@@ -8,31 +8,37 @@ import (
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 func WalletBalance(db *store.DB, uid int64) (float64, error) {
-	doc, err := db.FindOne("ev_wallet", bson.M{"user_id": uid})
+	doc, err := db.FindOne("sys_user", bson.M{"user_id": uid})
 	if err == store.ErrNoDocuments {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	return store.Float(doc, "balance"), nil
+	return store.SubFloat(doc, "wallet", "balance"), nil
 }
 
 func EnsureWallet(db *store.DB, uid int64) error {
-	if db.Exists("ev_wallet", bson.M{"user_id": uid}) {
+	user, err := db.FindOne("sys_user", bson.M{"user_id": uid})
+	if err == store.ErrNoDocuments {
+		return fmt.Errorf("用户不存在")
+	}
+	if err != nil {
+		return err
+	}
+	if store.Sub(user, "wallet") != nil {
 		return nil
 	}
-	err := db.Insert("ev_wallet", bson.M{"_id": uid, "user_id": uid, "balance": 0.0, "updated_at": timefmt.Now()})
-	if store.IsDup(err) {
-		return nil
-	}
+	_, err = db.SetIfMissing("sys_user", bson.M{"user_id": uid}, "wallet", bson.M{"balance": 0.0, "updated_at": timefmt.Now()})
 	return err
 }
 
 func WalletRecharge(db *store.DB, uid int64, amount float64, channel string) (balance float64, txnNo string, err error) {
+	amount = Round2(amount)
 	if err = EnsureWallet(db, uid); err != nil {
 		return
 	}
@@ -42,13 +48,27 @@ func WalletRecharge(db *store.DB, uid int64, amount float64, channel string) (ba
 	}
 	defer unlock()
 	err = db.WithTxn(func(ctx mongo.SessionContext) error {
-		var wallet bson.M
-		if e := db.C("ev_wallet").FindOne(ctx, bson.M{"user_id": uid}).Decode(&wallet); e != nil {
+		now := time.Now().In(time.Local)
+		var updated bson.M
+		e := db.C("sys_user").FindOneAndUpdate(ctx, bson.M{"user_id": uid},
+			bson.M{
+				"$inc": bson.M{"wallet.balance": amount},
+				"$set": bson.M{"wallet.updated_at": now},
+			},
+			options.FindOneAndUpdate().SetReturnDocument(options.After),
+		).Decode(&updated)
+		if e != nil {
 			return e
 		}
-		before := store.Float(wallet, "balance")
-		after := Round2(before + amount)
-		now := time.Now().In(time.Local)
+		rawAfter := store.SubFloat(updated, "wallet", "balance")
+		after := Round2(rawAfter)
+		before := Round2(after - amount)
+		if rawAfter != after {
+			if _, e = db.C("sys_user").UpdateOne(ctx, bson.M{"user_id": uid},
+				bson.M{"$set": bson.M{"wallet.balance": after}}); e != nil {
+				return e
+			}
+		}
 		txnNo = fmt.Sprintf("WR%d%d", uid, now.UnixNano())
 		id, e := db.NextID("ev_wallet_txn")
 		if e != nil {
@@ -62,10 +82,6 @@ func WalletRecharge(db *store.DB, uid int64, amount float64, channel string) (ba
 		if e = db.InsertCtx(ctx, "ev_wallet_txn", txn); e != nil {
 			return e
 		}
-		_, e = db.C("ev_wallet").UpdateOne(ctx, bson.M{"user_id": uid}, bson.M{"$set": bson.M{"balance": after, "updated_at": now}})
-		if e != nil {
-			return e
-		}
 		balance = after
 		return nil
 	})
@@ -73,6 +89,7 @@ func WalletRecharge(db *store.DB, uid int64, amount float64, channel string) (ba
 }
 
 func WalletDeduct(db *store.DB, uid int64, amount float64, refType string, refID int64, remark string) error {
+	amount = Round2(amount)
 	if err := EnsureWallet(db, uid); err != nil {
 		return err
 	}
@@ -82,16 +99,31 @@ func WalletDeduct(db *store.DB, uid int64, amount float64, refType string, refID
 	}
 	defer unlock()
 	return db.WithTxn(func(ctx mongo.SessionContext) error {
-		var wallet bson.M
-		if err := db.C("ev_wallet").FindOne(ctx, bson.M{"user_id": uid}).Decode(&wallet); err != nil {
-			return err
-		}
-		before := store.Float(wallet, "balance")
-		if before < amount {
+		now := time.Now().In(time.Local)
+		var updated bson.M
+		err := db.C("sys_user").FindOneAndUpdate(ctx,
+			bson.M{"user_id": uid, "wallet.balance": bson.M{"$gte": amount}},
+			bson.M{
+				"$inc": bson.M{"wallet.balance": -amount},
+				"$set": bson.M{"wallet.updated_at": now},
+			},
+			options.FindOneAndUpdate().SetReturnDocument(options.After),
+		).Decode(&updated)
+		if err == mongo.ErrNoDocuments {
 			return fmt.Errorf("余额不足")
 		}
-		after := Round2(before - amount)
-		now := time.Now().In(time.Local)
+		if err != nil {
+			return err
+		}
+		rawAfter := store.SubFloat(updated, "wallet", "balance")
+		after := Round2(rawAfter)
+		before := Round2(after + amount)
+		if rawAfter != after {
+			if _, err = db.C("sys_user").UpdateOne(ctx, bson.M{"user_id": uid},
+				bson.M{"$set": bson.M{"wallet.balance": after}}); err != nil {
+				return err
+			}
+		}
 		txnNo := fmt.Sprintf("WD%d%d", uid, now.UnixNano())
 		id, err := db.NextID("ev_wallet_txn")
 		if err != nil {
@@ -105,8 +137,7 @@ func WalletDeduct(db *store.DB, uid int64, amount float64, refType string, refID
 		if err = db.InsertCtx(ctx, "ev_wallet_txn", txn); err != nil {
 			return err
 		}
-		_, err = db.C("ev_wallet").UpdateOne(ctx, bson.M{"user_id": uid, "balance": bson.M{"$gte": amount}}, bson.M{"$set": bson.M{"balance": after, "updated_at": now}})
-		return err
+		return nil
 	})
 }
 

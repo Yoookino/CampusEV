@@ -135,8 +135,10 @@ func persistWeather(db *store.DB, info WeatherInfo) {
 		return
 	}
 	today := time.Now().In(time.Local).Format("2006-01-02")
+	expireAt := time.Now().AddDate(0, 0, 365)
 	n, err := db.Set("ev_weather", bson.M{"city": "福州", "weather_date": today}, bson.M{
 		"weather": info.Weather, "temperature": info.Temperature, "wind": info.Wind, "humidity": info.Humidity,
+		"expire_at": expireAt,
 	})
 	if err != nil || n > 0 {
 		return
@@ -144,6 +146,7 @@ func persistWeather(db *store.DB, info WeatherInfo) {
 	_, _ = db.InsertAuto("ev_weather", "id", bson.M{
 		"city": "福州", "weather_date": today, "weather": info.Weather,
 		"temperature": info.Temperature, "wind": info.Wind, "humidity": info.Humidity,
+		"expire_at": expireAt,
 	})
 }
 

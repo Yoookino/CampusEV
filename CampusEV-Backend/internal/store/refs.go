@@ -7,7 +7,8 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 )
 
-// RefRule 描述一条逻辑外键。MongoDB 没有 FOREIGN KEY，写入和删除由这里检查，保证编号能连到父文档。
+// RefRule 描述跨文档的逻辑引用。文档模型把 1:1 / 1:N 子数据嵌入父文档后，
+// 这些关系天然一致，不再需要逻辑外键；这里只保留独立聚合之间的引用校验。
 type RefRule struct {
 	Coll        string
 	Field       string
@@ -18,24 +19,21 @@ type RefRule struct {
 
 var parentKeys = map[string]string{
 	"ev_school": "id", "ev_campus": "id", "sys_user": "user_id", "ev_admin": "id",
-	"ev_station": "station_id", "ev_pile": "pile_id", "ev_vehicle": "car_id",
-	"ev_swap_cabinet": "id", "ev_battery": "battery_id", "ev_battery_swap": "swap_id",
-	"ev_brake_rating": "id", "ev_charging_order": "order_id", "ev_ride_order": "ride_id",
-	"ev_wallet": "user_id", "ev_wallet_txn": "id", "ev_pass_product": "id", "ev_user_pass": "id",
-	"ev_pass_usage": "id", "ev_credit_account": "user_id", "ev_credit_log": "id",
-	"ev_learning_video": "id", "ev_learning_record": "id", "ev_realname": "id",
-	"ev_driver_license": "id", "ev_rfid_pass": "id", "ev_private_vehicle": "id",
-	"ev_maintenance_station": "id", "ev_maintenance_plan": "id", "ev_home_pile": "id",
-	"ev_order_lock": "id", "ev_fault_report": "id",
+	"ev_station": "station_id", "ev_vehicle": "car_id", "ev_swap_cabinet": "id",
+	"ev_battery": "battery_id", "ev_battery_swap": "swap_id", "ev_charging_order": "order_id",
+	"ev_ride_order": "ride_id", "ev_wallet_txn": "id", "ev_pass_product": "id",
+	"ev_user_pass": "id", "ev_credit_log": "id", "ev_learning_video": "id",
+	"ev_learning_record": "id", "ev_rfid_pass": "id", "ev_maintenance_station": "id",
+	"ev_home_pile": "id", "ev_order_lock": "id", "ev_fault_report": "id",
 }
 
-// RefRules 是课程报告里的逻辑外键清单。可空字段只有在有值时才要求父记录存在。
+// RefRules 只覆盖独立聚合之间的引用；嵌入关系（钱包、信用、实名、驾照、私人车、
+// 通行证使用记录、充电桩、限速时段、维保方案、分享、刹车评分）已随父文档保存。
 var RefRules = []RefRule{
 	{"ev_campus", "school_id", "ev_school", "id", false},
 	{"sys_user", "school_id", "ev_school", "id", false},
 	{"sys_user", "campus_id", "ev_campus", "id", false},
 	{"ev_station", "campus_id", "ev_campus", "id", false},
-	{"ev_pile", "station_id", "ev_station", "station_id", false},
 	{"ev_vehicle", "campus_id", "ev_campus", "id", false},
 	{"ev_vehicle", "current_station_id", "ev_station", "station_id", true},
 	{"ev_vehicle", "rent_user_id", "sys_user", "user_id", true},
@@ -51,51 +49,31 @@ var RefRules = []RefRule{
 	{"ev_battery_swap", "new_battery_id", "ev_battery", "battery_id", false},
 	{"ev_battery_swap", "station_id", "ev_station", "station_id", false},
 	{"ev_battery_swap", "cabinet_id", "ev_swap_cabinet", "id", true},
-	{"ev_brake_rating", "user_id", "sys_user", "user_id", false},
-	{"ev_brake_rating", "car_id", "ev_vehicle", "car_id", false},
-	{"ev_brake_rating", "ride_id", "ev_ride_order", "ride_id", false},
 	{"ev_charging_order", "user_id", "sys_user", "user_id", false},
 	{"ev_charging_order", "car_id", "ev_vehicle", "car_id", false},
 	{"ev_charging_order", "station_id", "ev_station", "station_id", false},
-	{"ev_charging_order", "pile_id", "ev_pile", "pile_id", false},
 	{"ev_ride_order", "user_id", "sys_user", "user_id", false},
 	{"ev_ride_order", "car_id", "ev_vehicle", "car_id", false},
 	{"ev_ride_order", "campus_id", "ev_campus", "id", false},
 	{"ev_ride_order", "start_station_id", "ev_station", "station_id", true},
 	{"ev_ride_order", "end_station_id", "ev_station", "station_id", true},
 	{"ev_ride_order", "user_pass_id", "ev_user_pass", "id", true},
-	{"ev_wallet", "user_id", "sys_user", "user_id", false},
 	{"ev_wallet_txn", "user_id", "sys_user", "user_id", false},
 	{"ev_user_pass", "user_id", "sys_user", "user_id", false},
 	{"ev_user_pass", "product_id", "ev_pass_product", "id", true},
 	{"ev_user_pass", "vehicle_id", "ev_vehicle", "car_id", true},
-	{"ev_pass_usage", "user_id", "sys_user", "user_id", false},
-	{"ev_pass_usage", "user_pass_id", "ev_user_pass", "id", false},
-	{"ev_pass_usage", "ride_id", "ev_ride_order", "ride_id", false},
-	{"ev_credit_account", "user_id", "sys_user", "user_id", false},
 	{"ev_credit_log", "user_id", "sys_user", "user_id", false},
 	{"ev_learning_record", "user_id", "sys_user", "user_id", false},
 	{"ev_learning_record", "video_id", "ev_learning_video", "id", false},
-	{"ev_realname", "user_id", "sys_user", "user_id", false},
-	{"ev_realname", "school_id", "ev_school", "id", false},
-	{"ev_realname", "campus_id", "ev_campus", "id", false},
-	{"ev_driver_license", "user_id", "sys_user", "user_id", false},
 	{"ev_rfid_pass", "user_id", "sys_user", "user_id", false},
-	{"ev_private_vehicle", "user_id", "sys_user", "user_id", false},
-	{"ev_private_vehicle", "rfid_pass_id", "ev_rfid_pass", "id", false},
 	{"ev_rfid_access_log", "pass_id", "ev_rfid_pass", "id", false},
 	{"ev_rfid_access_log", "campus_id", "ev_campus", "id", false},
-	{"ev_speed_period", "campus_id", "ev_campus", "id", true},
 	{"ev_car_mileage", "car_id", "ev_vehicle", "car_id", false},
-	{"ev_maintenance_plan", "station_id", "ev_maintenance_station", "id", false},
 	{"ev_maintenance_appointment", "user_id", "sys_user", "user_id", false},
 	{"ev_maintenance_appointment", "car_id", "ev_vehicle", "car_id", false},
 	{"ev_maintenance_appointment", "station_id", "ev_maintenance_station", "id", false},
-	{"ev_maintenance_appointment", "plan_id", "ev_maintenance_plan", "id", true},
 	{"ev_tire_pressure", "car_id", "ev_vehicle", "car_id", false},
 	{"ev_home_pile", "user_id", "sys_user", "user_id", false},
-	{"ev_home_pile_share", "home_pile_id", "ev_home_pile", "id", false},
-	{"ev_home_pile_share", "owner_user_id", "sys_user", "user_id", false},
 	{"ev_order_lock", "user_id", "sys_user", "user_id", false},
 	{"ev_order_lock", "vehicle_id", "ev_vehicle", "car_id", false},
 	{"ev_fault_report", "user_id", "sys_user", "user_id", false},
@@ -114,7 +92,7 @@ func (d *DB) parentExists(ctx context.Context, parent, field string, id int64) (
 	return n > 0, err
 }
 
-// CheckRefs 在写入前确认关联编号能连到父文档。
+// CheckRefs 在写入前确认跨文档引用能连到父文档；嵌入关系由文档结构自身保证。
 func (d *DB) CheckRefs(ctx context.Context, coll string, doc bson.M) error {
 	for _, rule := range RefRules {
 		if rule.Coll != coll {
@@ -181,6 +159,40 @@ func (d *DB) checkSpecialRefs(ctx context.Context, coll string, doc bson.M) erro
 		if !ride && !charge {
 			return fmt.Errorf("参照完整性：ev_fault_report.order_id=%d 没有对应的骑行或充电订单", id)
 		}
+	case "ev_charging_order":
+		// 充电桩已嵌入站点文档，校验 station_id 对应站点下确实存在 pile_id。
+		if refMissing(doc, "pile_id") {
+			return nil
+		}
+		stID := Int64(doc, "station_id")
+		pileID := Int64(doc, "pile_id")
+		st, err := d.FindOne("ev_station", bson.M{"station_id": stID})
+		if err != nil {
+			return err
+		}
+		for _, p := range SubList(st, "piles") {
+			if Int64(p, "pile_id") == pileID {
+				return nil
+			}
+		}
+		return fmt.Errorf("参照完整性：ev_station %d 下不存在充电桩 %d", stID, pileID)
+	case "ev_maintenance_appointment":
+		// 维保方案已嵌入服务站文档。
+		if refMissing(doc, "plan_id") {
+			return nil
+		}
+		stID := Int64(doc, "station_id")
+		planID := Int64(doc, "plan_id")
+		st, err := d.FindOne("ev_maintenance_station", bson.M{"id": stID})
+		if err != nil {
+			return err
+		}
+		for _, p := range SubList(st, "plans") {
+			if Int64(p, "id") == planID {
+				return nil
+			}
+		}
+		return fmt.Errorf("参照完整性：ev_maintenance_station %d 下不存在维保方案 %d", stID, planID)
 	}
 	return nil
 }
@@ -190,6 +202,10 @@ func refsTouched(coll string, fields bson.M) bool {
 		return true
 	}
 	if coll == "ev_fault_report" && Has(fields, "order_id") {
+		return true
+	}
+	if (coll == "ev_charging_order" && (Has(fields, "station_id") || Has(fields, "pile_id"))) ||
+		(coll == "ev_maintenance_appointment" && (Has(fields, "station_id") || Has(fields, "plan_id"))) {
 		return true
 	}
 	for _, rule := range RefRules {
@@ -280,7 +296,7 @@ func (d *DB) checkDeleteRefs(ctx context.Context, coll string, filter bson.M) er
 	return cur.Err()
 }
 
-// AuditRefs 扫描全部逻辑外键。有一条对不上就返回错误，避免报表连不上父记录。
+// AuditRefs 扫描全部跨文档引用。嵌入关系不再需要扫描。
 func (d *DB) AuditRefs() error {
 	ctx := d.Ctx()
 	for _, rule := range RefRules {
@@ -300,12 +316,11 @@ func (d *DB) AuditRefs() error {
 			}
 		}
 		if err := cur.Err(); err != nil {
-			_ = cur.Close(ctx)
 			return err
 		}
 		_ = cur.Close(ctx)
 	}
-	for _, coll := range []string{"ev_order_lock", "ev_fault_report"} {
+	for _, coll := range []string{"ev_order_lock", "ev_fault_report", "ev_charging_order", "ev_maintenance_appointment"} {
 		cur, err := d.C(coll).Find(ctx, bson.M{})
 		if err != nil {
 			return err
@@ -322,7 +337,6 @@ func (d *DB) AuditRefs() error {
 			}
 		}
 		if err := cur.Err(); err != nil {
-			_ = cur.Close(ctx)
 			return err
 		}
 		_ = cur.Close(ctx)

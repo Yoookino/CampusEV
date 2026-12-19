@@ -33,7 +33,7 @@ func (a *API) RFIDPasses(w http.ResponseWriter, r *http.Request) {
 		status := int(store.Int64(p, "status"))
 		var bound any
 		plate := ""
-		if pv, found := a.one("ev_private_vehicle", bson.M{"rfid_pass_id": store.Int64(p, "id")}); found {
+		if pv := store.Sub(p, "private_vehicle"); pv != nil {
 			bound = store.Int64(pv, "id")
 			plate = store.Str(pv, "plate_city") + "·" + store.Str(pv, "plate_no")
 		}
@@ -95,7 +95,7 @@ func (a *API) RFIDCancel(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "通行证不存在")
 		return
 	}
-	if a.count("ev_private_vehicle", bson.M{"rfid_pass_id": id}) > 0 {
+	if store.Sub(pass, "private_vehicle") != nil {
 		response.BizErr(w, "请先解绑车辆")
 		return
 	}
@@ -153,20 +153,27 @@ func (a *API) PrivateVehiclesList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	docs, err := a.DB.Find("ev_private_vehicle", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 0)
+	docs, err := a.DB.Find("ev_rfid_pass", bson.M{"private_vehicle": bson.M{"$exists": true}, "private_vehicle.user_id": uid}, bson.D{{Key: "private_vehicle.id", Value: -1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
 	list := []map[string]any{}
-	for _, v := range docs {
-		pass, _ := a.one("ev_rfid_pass", bson.M{"id": store.Int64(v, "rfid_pass_id")})
+	for _, pass := range docs {
+		v := store.Sub(pass, "private_vehicle")
+		if v == nil {
+			continue
+		}
 		brand := store.Str(v, "brand")
+		passID := store.Int64(v, "rfid_pass_id")
+		if passID == 0 {
+			passID = store.Int64(pass, "id")
+		}
 		list = append(list, map[string]any{
 			"id": store.Int64(v, "id"), "plateCity": store.Str(v, "plate_city"), "plateNo": store.Str(v, "plate_no"),
 			"plateNature": 2, "plateNatureLabel": "私人", "brand": brand, "model": store.Str(v, "model"),
 			"color": store.Str(v, "color"), "vin": store.Str(v, "vin"),
-			"rfidPassId": store.Int64(v, "rfid_pass_id"), "rfidPassNo": store.Str(pass, "pass_no"),
+			"rfidPassId": passID, "rfidPassNo": store.Str(pass, "pass_no"),
 			"status": store.Int64(v, "status"), "createTime": fmtDocTime(v, "create_time"),
 			"imagePaths": []string{media.BrandImage(brand)},
 		})
@@ -208,19 +215,31 @@ func (a *API) PrivateVehicleCreate(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "通行证无效")
 		return
 	}
-	if a.count("ev_private_vehicle", bson.M{"rfid_pass_id": body.RFIDPassID}) > 0 {
+	if store.Sub(pass, "private_vehicle") != nil {
 		response.BizErr(w, "通行证已绑定车辆")
 		return
 	}
 	if body.PlateNo == "" {
 		body.PlateNo = genPlateNo()
 	}
-	id, err := a.DB.InsertAuto("ev_private_vehicle", "id", bson.M{
-		"user_id": uid, "plate_city": body.PlateCity, "plate_no": body.PlateNo, "brand": body.Brand, "model": body.Model,
-		"color": body.Color, "vin": body.VIN, "rfid_pass_id": body.RFIDPassID, "status": 1, "create_time": biz.GenTxnTime(),
-	})
+	id, err := a.DB.NextID("ev_private_vehicle")
 	if err != nil {
 		response.BizErr(w, "添加失败")
+		return
+	}
+	now := biz.GenTxnTime()
+	n, err := a.DB.Set("ev_rfid_pass",
+		bson.M{"id": body.RFIDPassID, "user_id": uid, "status": 1, "private_vehicle": bson.M{"$exists": false}},
+		bson.M{"private_vehicle": bson.M{
+			"id": id, "user_id": uid, "plate_city": body.PlateCity, "plate_no": body.PlateNo, "brand": body.Brand, "model": body.Model,
+			"color": body.Color, "vin": body.VIN, "rfid_pass_id": body.RFIDPassID, "status": 1, "create_time": now,
+		}})
+	if err != nil {
+		response.BizErr(w, "添加失败")
+		return
+	}
+	if n == 0 {
+		response.BizErr(w, "通行证已绑定车辆")
 		return
 	}
 	response.OK(w, "", map[string]any{"id": id})
@@ -232,9 +251,13 @@ func (a *API) PrivateVehicleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if _, err := a.DB.DeleteOne("ev_private_vehicle", bson.M{"id": id, "user_id": uid}); err != nil {
-		response.BizErr(w, "删除失败")
-		return
+	if pass, err := a.DB.FindOne("ev_rfid_pass", bson.M{"private_vehicle.id": id}); err == nil {
+		pv := store.Sub(pass, "private_vehicle")
+		if pv != nil && store.Int64(pv, "user_id") == uid {
+			_, _ = a.DB.C("ev_rfid_pass").UpdateOne(a.DB.Ctx(),
+				bson.M{"id": store.Int64(pass, "id"), "private_vehicle.id": id, "private_vehicle.user_id": uid},
+				bson.M{"$unset": bson.M{"private_vehicle": ""}})
+		}
 	}
 	response.OK(w, "", 1)
 }

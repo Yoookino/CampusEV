@@ -1,58 +1,46 @@
 package db
 
 import (
-	"fmt"
-
 	"campus-ev/internal/store"
 
 	"go.mongodb.org/mongo-driver/bson"
 )
 
-// repairRefs 把对不上父记录的刹车评分改挂到尚未评分的骑行订单，保证评分能连回订单。
+// repairRefs 在文档模型 v6 中不再需要修复独立刹车评分集合（评分已嵌入订单）；
+// 这里只补齐骑行订单缺失的关联快照，保证读路径与审计一致。
 func repairRefs(db *store.DB) error {
-	rides, err := db.Find("ev_ride_order", bson.M{}, bson.D{{Key: "ride_id", Value: 1}}, 0, 0)
+	users := findByKey(db, "sys_user", "user_id")
+	cars := findByKey(db, "ev_vehicle", "car_id")
+	campuses := findByKey(db, "ev_campus", "id")
+	stations := findByKey(db, "ev_station", "station_id")
+	rides, err := db.Find("ev_ride_order", bson.M{}, nil, 0, 0)
 	if err != nil {
 		return err
 	}
-	rideByID := map[int64]bson.M{}
-	for _, ride := range rides {
-		rideByID[store.Int64(ride, "ride_id")] = ride
-	}
-	ratings, err := db.Find("ev_brake_rating", bson.M{}, bson.D{{Key: "id", Value: 1}}, 0, 0)
-	if err != nil {
-		return err
-	}
-	used := map[int64]bool{}
-	var orphans []bson.M
-	for _, rating := range ratings {
-		rideID := store.Int64(rating, "ride_id")
-		if _, ok := rideByID[rideID]; ok && rideID > 0 {
-			used[rideID] = true
-			continue
+	for _, r := range rides {
+		rid := store.Int64(r, "ride_id")
+		uid := store.Int64(r, "user_id")
+		cid := store.Int64(r, "car_id")
+		campusID := store.Int64(r, "campus_id")
+		sid := store.Int64(r, "start_station_id")
+		eid := store.Int64(r, "end_station_id")
+		var startSnap, endSnap any
+		if sid > 0 && stations[sid] != nil {
+			startSnap = snapStationBrief(stations[sid])
 		}
-		orphans = append(orphans, rating)
-	}
-	for _, rating := range orphans {
-		var chosen bson.M
-		for _, ride := range rides {
-			id := store.Int64(ride, "ride_id")
-			if !used[id] {
-				chosen = ride
-				break
-			}
+		if eid > 0 && stations[eid] != nil {
+			endSnap = snapStationBrief(stations[eid])
 		}
-		if chosen == nil {
-			return fmt.Errorf("刹车评分 %d 找不到可关联的骑行订单", store.Int64(rating, "id"))
+		fields := bson.M{
+			"user":          snapUser(users[uid]),
+			"car":           snapCarRide(cars[cid]),
+			"campus":        snapCampus(campuses[campusID]),
+			"start_station": startSnap,
+			"end_station":   endSnap,
 		}
-		rideID := store.Int64(chosen, "ride_id")
-		if _, err := db.Set("ev_brake_rating", bson.M{"id": store.Int64(rating, "id")}, bson.M{
-			"ride_id": rideID,
-			"user_id": store.Int64(chosen, "user_id"),
-			"car_id":  store.Int64(chosen, "car_id"),
-		}); err != nil {
+		if err := setMissingFields(db, "ev_ride_order", bson.M{"ride_id": rid}, r, fields); err != nil {
 			return err
 		}
-		used[rideID] = true
 	}
 	return nil
 }

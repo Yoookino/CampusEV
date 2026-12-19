@@ -3,8 +3,8 @@ package admin
 import (
 	"campus-ev/internal/auth"
 	"campus-ev/internal/labels"
-	"campus-ev/web"
 	"campus-ev/internal/store"
+	"campus-ev/web"
 	"fmt"
 	"html/template"
 	"io/fs"
@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -37,12 +38,12 @@ type PageData struct {
 	RideOrders   []OrderRow
 	BarData      []BarItem
 	// generic list
-	Q        string
-	Headers  []string
-	Rows     []ListRow
-	NewURL   string
-	ListURL  string
-	Filters  []FilterField
+	Q         string
+	Headers   []string
+	Rows      []ListRow
+	NewURL    string
+	ListURL   string
+	Filters   []FilterField
 	EmptyText string
 	// form
 	FormAction string
@@ -58,7 +59,11 @@ type PageData struct {
 
 type StatCard struct{ Label, Value string }
 type OrderRow struct{ No, Amount, Status string }
-type BarItem struct{ Label string; Count int; Pct int }
+type BarItem struct {
+	Label string
+	Count int
+	Pct   int
+}
 type ListRow struct {
 	Cells   []template.HTML
 	Actions template.HTML
@@ -197,6 +202,14 @@ func (a *Admin) Logout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/admin/login", http.StatusFound)
 }
 
+func facetCount(row bson.M, key string) int64 {
+	lists := store.SubList(row, key)
+	if len(lists) == 0 {
+		return 0
+	}
+	return di(lists[0], "n")
+}
+
 func (a *Admin) Dashboard(w http.ResponseWriter, r *http.Request) {
 	sess, ok := a.require(w, r)
 	if !ok {
@@ -205,15 +218,62 @@ func (a *Admin) Dashboard(w http.ResponseWriter, r *http.Request) {
 	d := a.base(sess)
 	d.Title = "数据看板"
 	d.Nav = "dashboard"
-	cars := int(a.count("ev_vehicle", bson.M{}))
-	freeCars := int(a.count("ev_vehicle", bson.M{"status": 1}))
-	stations := int(a.count("ev_station", bson.M{}))
-	piles := int(a.count("ev_pile", bson.M{}))
-	freePiles := int(a.count("ev_pile", bson.M{"pile_state": 3}))
+
+	cars, freeCars := 0, 0
+	if rows, err := a.DB.Aggregate("ev_vehicle", mongo.Pipeline{
+		bson.D{{Key: "$facet", Value: bson.M{
+			"total": []bson.M{{"$count": "n"}},
+			"free":  []bson.M{{"$match": bson.M{"status": 1}}, {"$count": "n"}},
+		}}},
+	}); err == nil && len(rows) > 0 {
+		cars = int(facetCount(rows[0], "total"))
+		freeCars = int(facetCount(rows[0], "free"))
+	}
+
+	stations, piles, freePiles := 0, 0, 0
+	if rows, err := a.DB.Aggregate("ev_station", mongo.Pipeline{
+		bson.D{{Key: "$facet", Value: bson.M{
+			"stations": []bson.M{{"$count": "n"}},
+			"pile_total": []bson.M{
+				{"$project": bson.M{"n": bson.M{"$size": bson.M{"$ifNull": []any{"$piles", bson.A{}}}}}},
+				{"$group": bson.M{"_id": nil, "n": bson.M{"$sum": "$n"}}},
+			},
+			"pile_free": []bson.M{
+				{"$project": bson.M{"n": bson.M{"$size": bson.M{"$filter": bson.M{
+					"input": bson.M{"$ifNull": []any{"$piles", bson.A{}}},
+					"as":    "p",
+					"cond":  bson.M{"$eq": []any{"$$p.pile_state", 3}},
+				}}}}},
+				{"$group": bson.M{"_id": nil, "n": bson.M{"$sum": "$n"}}},
+			},
+		}}},
+	}); err == nil && len(rows) > 0 {
+		stations = int(facetCount(rows[0], "stations"))
+		piles = int(facetCount(rows[0], "pile_total"))
+		freePiles = int(facetCount(rows[0], "pile_free"))
+	}
+
 	users := int(a.count("sys_user", bson.M{}))
 	todayStart := time.Date(time.Now().Year(), time.Now().Month(), time.Now().Day(), 0, 0, 0, 0, time.Local)
-	todayOrders := int(a.count("ev_charging_order", bson.M{"create_time": bson.M{"$gte": todayStart}}))
-	revenue := a.DB.Sum("ev_charging_order", "payment_amount", bson.M{"order_type": 3})
+	todayOrders, revenue := 0, 0.0
+	if rows, err := a.DB.Aggregate("ev_charging_order", mongo.Pipeline{
+		bson.D{{Key: "$facet", Value: bson.M{
+			"today": []bson.M{
+				{"$match": bson.M{"create_time": bson.M{"$gte": todayStart}}},
+				{"$count": "n"},
+			},
+			"revenue": []bson.M{
+				{"$match": bson.M{"order_type": 3}},
+				{"$group": bson.M{"_id": nil, "s": bson.M{"$sum": "$payment_amount"}}},
+			},
+		}}},
+	}); err == nil && len(rows) > 0 {
+		todayOrders = int(facetCount(rows[0], "today"))
+		if rev := store.SubList(rows[0], "revenue"); len(rev) > 0 {
+			revenue = df(rev[0], "s")
+		}
+	}
+
 	d.Stats = []StatCard{
 		{"车辆总数", strconv.Itoa(cars)}, {"空闲车辆", strconv.Itoa(freeCars)},
 		{"充电站", strconv.Itoa(stations)}, {"充电桩", strconv.Itoa(piles)},
@@ -233,7 +293,7 @@ func (a *Admin) Dashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	var bars []bar
 	for _, st := range a.docs("ev_station", bson.M{}, bson.D{{Key: "station_id", Value: 1}}, 0) {
-		c := int(a.count("ev_pile", bson.M{"station_id": di(st, "station_id")}))
+		c := len(store.SubList(st, "piles"))
 		if c > maxC {
 			maxC = c
 		}

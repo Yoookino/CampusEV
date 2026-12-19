@@ -27,18 +27,50 @@ func MaintStatusLabel(st int) string {
 
 func ResolveMaintPlan(db *store.DB, stationID, planID int64, maintType int) (id int64, price float64, name string) {
 	if planID > 0 {
-		if doc, err := db.FindOne("ev_maintenance_plan", bson.M{"id": planID}); err == nil {
-			return store.Int64(doc, "id"), store.Float(doc, "price"), store.Str(doc, "plan_name")
+		if stationID > 0 {
+			if st, err := db.FindOne("ev_maintenance_station", bson.M{"id": stationID}); err == nil {
+				for _, p := range store.SubList(st, "plans") {
+					if store.Int64(p, "id") == planID {
+						return store.Int64(p, "id"), store.Float(p, "price"), store.Str(p, "plan_name")
+					}
+				}
+			}
+		}
+		stations, _ := db.Find("ev_maintenance_station", bson.M{"plans.id": planID}, nil, 0, 0)
+		for _, st := range stations {
+			for _, p := range store.SubList(st, "plans") {
+				if store.Int64(p, "id") == planID {
+					return store.Int64(p, "id"), store.Float(p, "price"), store.Str(p, "plan_name")
+				}
+			}
 		}
 	}
-	docs, _ := db.Find("ev_maintenance_plan", bson.M{"station_id": stationID, "maintenance_type": maintType}, bson.D{{Key: "id", Value: 1}}, 0, 1)
-	if len(docs) == 0 {
-		docs, _ = db.Find("ev_maintenance_plan", bson.M{"station_id": stationID}, bson.D{{Key: "id", Value: 1}}, 0, 1)
+	var plans []bson.M
+	if stationID > 0 {
+		if st, err := db.FindOne("ev_maintenance_station", bson.M{"id": stationID}); err == nil {
+			plans = store.SubList(st, "plans")
+		}
 	}
-	if len(docs) == 0 {
-		return 0, 99, "常规维保"
+	bestByType := bson.M(nil)
+	bestAny := bson.M(nil)
+	for _, p := range plans {
+		pid := store.Int64(p, "id")
+		if bestAny == nil || pid < store.Int64(bestAny, "id") {
+			bestAny = p
+		}
+		if store.Int64(p, "maintenance_type") == int64(maintType) {
+			if bestByType == nil || pid < store.Int64(bestByType, "id") {
+				bestByType = p
+			}
+		}
 	}
-	return store.Int64(docs[0], "id"), store.Float(docs[0], "price"), store.Str(docs[0], "plan_name")
+	if bestByType != nil {
+		return store.Int64(bestByType, "id"), store.Float(bestByType, "price"), store.Str(bestByType, "plan_name")
+	}
+	if bestAny != nil {
+		return store.Int64(bestAny, "id"), store.Float(bestAny, "price"), store.Str(bestAny, "plan_name")
+	}
+	return 0, 99, "常规维保"
 }
 
 func AdvanceMaint(db *store.DB, uid, appointID int64, toStatus int, admin bool) error {
@@ -93,7 +125,14 @@ func PayMaint(db *store.DB, uid, appointID int64) (map[string]any, error) {
 	}
 	now := timefmt.Now()
 	carID := store.Int64(doc, "car_id")
-	_, _ = db.Set("ev_maintenance_appointment", bson.M{"id": appointID, "status": 2}, bson.M{"status": 3, "payment_method": "BALANCE", "payment_time": now})
+	ratingID, _ := db.NextID("ev_brake_rating")
+	brakeRating := bson.M{
+		"id": ratingID, "user_id": uid, "car_id": carID, "ride_id": -appointID,
+		"score": 5, "comment": "维保后刹车复检合格", "create_time": now,
+	}
+	_, _ = db.Set("ev_maintenance_appointment", bson.M{"id": appointID, "status": 2}, bson.M{
+		"status": 3, "payment_method": "BALANCE", "payment_time": now, "brake_rating": brakeRating,
+	})
 	_, _ = db.SetMany("ev_tire_pressure", bson.M{"car_id": carID, "warning_level": bson.M{"$gt": 0}}, bson.M{"warning_level": 0})
 	bats, _ := db.Find("ev_battery", bson.M{"vehicle_id": carID}, nil, 0, 0)
 	for _, bat := range bats {
@@ -107,9 +146,6 @@ func PayMaint(db *store.DB, uid, appointID int64) (map[string]any, error) {
 		}
 		_, _ = db.Set("ev_battery", bson.M{"battery_id": store.Int64(bat, "battery_id")}, bson.M{"health": health, "status": status})
 	}
-	_, _ = db.InsertAuto("ev_brake_rating", "id", bson.M{
-		"user_id": uid, "car_id": carID, "ride_id": -appointID, "score": 5, "comment": "维保后刹车复检合格", "create_time": now,
-	})
 	SyncVehicleOpsStatus(db, carID)
 	bal, _ := WalletBalance(db, uid)
 	return map[string]any{"id": appointID, "status": 3, "statusLabel": MaintStatusLabel(3), "balance": bal, "amount": price}, nil

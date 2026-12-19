@@ -3,6 +3,7 @@ package admin
 import (
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"time"
@@ -170,5 +171,175 @@ func imagesField(raw string) any {
 	if raw == "" {
 		return []string{}
 	}
-	return raw
+	var arr []string
+	if err := json.Unmarshal([]byte(raw), &arr); err == nil {
+		if arr == nil {
+			arr = []string{}
+		}
+		return arr
+	}
+	var generic []any
+	if err := json.Unmarshal([]byte(raw), &generic); err == nil {
+		out := make([]any, 0, len(generic))
+		for _, item := range generic {
+			if item != nil {
+				out = append(out, item)
+			}
+		}
+		return out
+	}
+	return []string{raw}
+}
+
+func imagesJSON(doc bson.M) string {
+	if doc == nil {
+		return "[]"
+	}
+	if arr := store.Strings(doc, "images"); len(arr) > 0 {
+		if b, err := json.Marshal(arr); err == nil {
+			return string(b)
+		}
+	}
+	if raw, ok := doc["images"].(string); ok && strings.TrimSpace(raw) != "" {
+		return raw
+	}
+	return "[]"
+}
+
+// ---- 文档模型 v6 快照构建辅助 ----
+
+func (a *Admin) userSnap(uid int64) bson.M {
+	if uid <= 0 {
+		return nil
+	}
+	u := a.one("sys_user", bson.M{"user_id": uid})
+	if u == nil {
+		return nil
+	}
+	return bson.M{
+		"user_id": uid, "nick_name": ds(u, "nick_name"), "phonenumber": ds(u, "phonenumber"),
+	}
+}
+
+func (a *Admin) carSnap(carID int64, withBattery bool) bson.M {
+	if carID <= 0 {
+		return nil
+	}
+	v := a.one("ev_vehicle", bson.M{"car_id": carID})
+	if v == nil {
+		return nil
+	}
+	out := bson.M{
+		"car_id": carID, "car_name": ds(v, "car_name"), "license_tag": ds(v, "license_tag"),
+		"car_models": ds(v, "car_models"), "plate_city": ds(v, "plate_city"), "plate_nature": di(v, "plate_nature"),
+	}
+	if withBattery {
+		out["battery_capacity"] = df(v, "battery_capacity")
+	}
+	return out
+}
+
+func (a *Admin) carBriefSnap(carID int64) bson.M {
+	if carID <= 0 {
+		return nil
+	}
+	v := a.one("ev_vehicle", bson.M{"car_id": carID})
+	if v == nil {
+		return nil
+	}
+	return bson.M{"car_id": carID, "car_name": ds(v, "car_name"), "license_tag": ds(v, "license_tag")}
+}
+
+func (a *Admin) stationSnap(stationID int64) bson.M {
+	if stationID <= 0 {
+		return nil
+	}
+	st := a.one("ev_station", bson.M{"station_id": stationID})
+	if st == nil {
+		return nil
+	}
+	return bson.M{
+		"station_id": stationID, "station_name": ds(st, "station_name"),
+		"electricity_price": df(st, "electricity_price"),
+	}
+}
+
+func (a *Admin) stationBriefSnap(stationID int64) bson.M {
+	if stationID <= 0 {
+		return nil
+	}
+	st := a.one("ev_station", bson.M{"station_id": stationID})
+	if st == nil {
+		return nil
+	}
+	return bson.M{"station_id": stationID, "station_name": ds(st, "station_name")}
+}
+
+func (a *Admin) pileSnap(pileID int64) bson.M {
+	if pileID <= 0 {
+		return nil
+	}
+	_, pile, err := store.FindPile(a.DB, pileID)
+	if err != nil || pile == nil {
+		return nil
+	}
+	return bson.M{
+		"pile_id": pileID, "pile_name": ds(pile, "pile_name"), "pile_no": ds(pile, "pile_no"),
+		"rate": di(pile, "rate"), "capacity": df(pile, "capacity"),
+	}
+}
+
+func (a *Admin) batterySnap(batteryID int64) bson.M {
+	if batteryID <= 0 {
+		return nil
+	}
+	b := a.one("ev_battery", bson.M{"battery_id": batteryID})
+	if b == nil {
+		return nil
+	}
+	return bson.M{
+		"battery_id": batteryID, "battery_no": ds(b, "battery_no"),
+		"soc": di(b, "soc"), "health": df(b, "health"),
+	}
+}
+
+func (a *Admin) maintStationSnap(stationID int64) bson.M {
+	if stationID <= 0 {
+		return nil
+	}
+	st := a.one("ev_maintenance_station", bson.M{"id": stationID})
+	if st == nil {
+		return nil
+	}
+	return bson.M{"id": stationID, "service_station_name": ds(st, "service_station_name")}
+}
+
+func (a *Admin) maintPlanSnap(planID int64) bson.M {
+	if planID <= 0 {
+		return nil
+	}
+	st := a.one("ev_maintenance_station", bson.M{"plans.id": planID})
+	if st == nil {
+		return nil
+	}
+	for _, p := range store.SubList(st, "plans") {
+		if di(p, "id") == planID {
+			return bson.M{
+				"id": planID, "plan_name": ds(p, "plan_name"), "maintenance_type": di(p, "maintenance_type"),
+				"price": df(p, "price"), "duration": di(p, "duration"),
+			}
+		}
+	}
+	return nil
+}
+
+func (a *Admin) pileNoOf(pileID int64) string {
+	if pileID <= 0 {
+		return ""
+	}
+	_, pile, err := store.FindPile(a.DB, pileID)
+	if err != nil || pile == nil {
+		return ""
+	}
+	return ds(pile, "pile_no")
 }

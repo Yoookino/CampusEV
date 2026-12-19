@@ -8,6 +8,7 @@ import (
 	"campus-ev/internal/timefmt"
 	"encoding/json"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -104,7 +105,10 @@ func (a *API) SwapVehicles(w http.ResponseWriter, r *http.Request) {
 	nowRows := []map[string]any{}
 	for _, doc := range docs {
 		id := store.Int64(doc, "car_id")
-		soc := int(store.Int64(doc, "battery_soc"))
+		soc := int(store.SubInt(doc, "health", "battery_soc"))
+		if store.Sub(doc, "health") == nil {
+			soc = int(store.Int64(doc, "battery_soc"))
+		}
 		_, liveSOC, _ := biz.EnsureVehicleBattery(a.DB, id)
 		if liveSOC > 0 {
 			soc = liveSOC
@@ -158,9 +162,13 @@ func (a *API) SwapRecords(w http.ResponseWriter, r *http.Request) {
 	}
 	list := []map[string]any{}
 	for _, s := range docs {
-		car, _ := a.one("ev_vehicle", bson.M{"car_id": store.Int64(s, "vehicle_id")})
-		cabName := ""
-		if store.Has(s, "cabinet_id") {
+		car := store.Sub(s, "car")
+		if car == nil {
+			car, _ = a.one("ev_vehicle", bson.M{"car_id": store.Int64(s, "vehicle_id")})
+		}
+		cab := store.Sub(s, "cabinet")
+		cabName := store.Str(cab, "name")
+		if cabName == "" && store.Has(s, "cabinet_id") {
 			cabName = store.NameOf(a.DB, "ev_swap_cabinet", "id", store.Int64(s, "cabinet_id"), "name")
 		}
 		pay := store.Str(s, "payment_method")
@@ -219,12 +227,16 @@ func (a *API) BrakeRating(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	carID := store.Int64(ride, "car_id")
-	_, err := a.DB.InsertAuto("ev_brake_rating", "id", bson.M{
-		"user_id": uid, "car_id": carID, "ride_id": body.RideID, "score": body.Score,
+	id, _ := a.DB.NextID("ev_brake_rating")
+	updated, err := a.DB.UpdateReturningOpts("ev_ride_order", bson.M{
+		"ride_id": body.RideID, "user_id": uid, "status": bson.M{"$in": []int{2, 3}},
+		"brake_rating": bson.M{"$exists": false},
+	}, bson.M{"$set": bson.M{"brake_rating": bson.M{
+		"id": id, "user_id": uid, "car_id": carID, "ride_id": body.RideID, "score": body.Score,
 		"comment": strings.TrimSpace(body.Comment), "create_time": timefmt.Now(),
-	})
-	if err != nil {
-		response.BizErr(w, "评价失败")
+	}}}, nil)
+	if err != nil || updated == nil {
+		response.BizErr(w, "该订单已评价")
 		return
 	}
 	biz.SyncVehicleOpsStatus(a.DB, carID)
@@ -239,23 +251,46 @@ func (a *API) MaintPlans(w http.ResponseWriter, r *http.Request) {
 	filter := bson.M{}
 	if stationID := r.URL.Query().Get("stationId"); stationID != "" {
 		if v, err := strconv.ParseInt(stationID, 10, 64); err == nil {
-			filter["station_id"] = v
+			filter["id"] = v
 		}
 	}
-	docs, err := a.DB.Find("ev_maintenance_plan", filter, bson.D{{Key: "station_id", Value: 1}, {Key: "id", Value: 1}}, 0, 0)
+	docs, err := a.DB.Find("ev_maintenance_station", filter, bson.D{{Key: "id", Value: 1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
+	type planRow struct {
+		stationID int64
+		id        int64
+		doc       bson.M
+	}
+	rows := []planRow{}
+	for _, st := range docs {
+		stID := store.Int64(st, "id")
+		for _, p := range store.SubList(st, "plans") {
+			sid := store.Int64(p, "station_id")
+			if sid == 0 {
+				sid = stID
+			}
+			rows = append(rows, planRow{stationID: sid, id: store.Int64(p, "id"), doc: p})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].stationID != rows[j].stationID {
+			return rows[i].stationID < rows[j].stationID
+		}
+		return rows[i].id < rows[j].id
+	})
 	list := []map[string]any{}
-	for _, doc := range docs {
+	for _, row := range rows {
+		doc := row.doc
 		mt := int(store.Int64(doc, "maintenance_type"))
 		typeLabel := "常规保养"
 		if mt == 1 {
 			typeLabel = "车辆维修"
 		}
 		list = append(list, map[string]any{
-			"id": store.Int64(doc, "id"), "stationId": store.Int64(doc, "station_id"), "planName": store.Str(doc, "plan_name"),
+			"id": store.Int64(doc, "id"), "stationId": row.stationID, "planName": store.Str(doc, "plan_name"),
 			"maintenanceType": mt, "maintenanceTypeLabel": typeLabel, "price": store.Float(doc, "price"), "duration": store.Int64(doc, "duration"),
 		})
 	}

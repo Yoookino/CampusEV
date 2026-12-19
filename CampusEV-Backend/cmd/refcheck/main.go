@@ -43,6 +43,22 @@ func main() {
 		fail(fmt.Errorf("仍被引用的用户应禁止删除，err=%v left=%d", err, left))
 	}
 	fmt.Println("PASS 仍被引用的用户不能删除:", err)
+
+	// 嵌入关系：充电桩在站点文档 piles 数组里，引用不存在的桩应被拒绝。
+	st, e := database.FindOne("ev_station", bson.M{})
+	if e == nil {
+		stID := store.Int64(st, "station_id")
+		beforeCo, _ := database.Count("ev_charging_order", bson.M{"order_id": int64(-92002)})
+		err = database.Insert("ev_charging_order", bson.M{
+			"_id": int64(-92002), "order_id": int64(-92002), "order_no": "PILE-BAD",
+			"user_id": int64(1), "car_id": int64(1), "station_id": stID, "pile_id": int64(999999), "order_type": 1,
+		})
+		afterCo, _ := database.Count("ev_charging_order", bson.M{"order_id": int64(-92002)})
+		if err == nil || afterCo != beforeCo {
+			fail(fmt.Errorf("站点下不存在的嵌入充电桩应被拒绝，err=%v count=%d", err, afterCo))
+		}
+		fmt.Println("PASS 跨文档引用嵌入充电桩校验:", err)
+	}
 }
 
 func fail(err error) {

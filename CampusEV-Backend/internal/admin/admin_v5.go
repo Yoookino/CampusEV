@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 func (a *Admin) registerV5(mux *http.ServeMux) {
@@ -149,10 +151,31 @@ func (a *Admin) BrakeRatingList(w http.ResponseWriter, r *http.Request) {
 	d.Nav = "brake"
 	d.ListURL = "/admin/brake-ratings"
 	d.Headers = []string{"ID", "用户", "车牌", "订单", "评分", "备注", "时间"}
-	for _, doc := range a.docs("ev_brake_rating", bson.M{}, bson.D{{Key: "id", Value: -1}}, 200) {
+	var ratings []bson.M
+	pipe := mongo.Pipeline{
+		{{Key: "$match", Value: bson.M{"brake_rating": bson.M{"$exists": true}}}},
+		{{Key: "$project", Value: bson.M{
+			"_id": 0, "id": "$brake_rating.id", "user_id": "$brake_rating.user_id", "car_id": "$brake_rating.car_id",
+			"ride_id": "$brake_rating.ride_id", "score": "$brake_rating.score",
+			"comment": "$brake_rating.comment", "create_time": "$brake_rating.create_time",
+		}}},
+	}
+	for _, coll := range []string{"ev_ride_order", "ev_maintenance_appointment"} {
+		rows, err := a.DB.Aggregate(coll, pipe)
+		if err == nil {
+			ratings = append(ratings, rows...)
+		}
+	}
+	sort.Slice(ratings, func(i, j int) bool { return di(ratings[i], "id") > di(ratings[j], "id") })
+	if len(ratings) > 200 {
+		ratings = ratings[:200]
+	}
+	for _, doc := range ratings {
+		phone := a.phoneOf(di(doc, "user_id"))
+		plate := a.plateOf(di(doc, "car_id"))
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				h(strconv.FormatInt(di(doc, "id"), 10)), h(a.phoneOf(di(doc, "user_id"))), h(a.plateOf(di(doc, "car_id"))),
+				h(strconv.FormatInt(di(doc, "id"), 10)), h(phone), h(plate),
 				h(strconv.FormatInt(di(doc, "ride_id"), 10)), h(strconv.FormatInt(di(doc, "score"), 10)),
 				h(ds(doc, "comment")), h(docTime(doc, "create_time")),
 			},

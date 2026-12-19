@@ -2,6 +2,7 @@ package admin
 
 import (
 	"campus-ev/internal/labels"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"fmt"
 	"html/template"
@@ -32,9 +33,24 @@ func (a *Admin) ChargingOrders(w http.ResponseWriter, r *http.Request) {
 		filter["order_type"] = formInt(stF, 0)
 	}
 	for _, doc := range a.docs("ev_charging_order", filter, bson.D{{Key: "order_id", Value: -1}}, 200) {
-		phone := a.phoneOf(di(doc, "user_id"))
+		phone := store.SubStr(doc, "user", "phonenumber")
+		if phone == "" {
+			phone = a.phoneOf(di(doc, "user_id"))
+		}
 		if !matchQ(d.Q, ds(doc, "order_no"), phone) {
 			continue
+		}
+		plate := store.SubStr(doc, "car", "license_tag")
+		if plate == "" {
+			plate = a.plateOf(di(doc, "car_id"))
+		}
+		stationName := store.SubStr(doc, "station", "station_name")
+		if stationName == "" {
+			stationName = a.nameOf("ev_station", "station_id", di(doc, "station_id"), "station_name")
+		}
+		pileNo := store.SubStr(doc, "pile", "pile_no")
+		if pileNo == "" {
+			pileNo = a.pileNoOf(di(doc, "pile_id"))
 		}
 		id := di(doc, "order_id")
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/charging-orders/detail?id=%d">详情</a>`, id)
@@ -42,8 +58,8 @@ func (a *Admin) ChargingOrders(w http.ResponseWriter, r *http.Request) {
 		acts += deleteConfirmForm("/admin/charging-orders/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				h(strconv.FormatInt(id, 10)), h(ds(doc, "order_no")), h(phone), h(a.plateOf(di(doc, "car_id"))),
-				h(a.nameOf("ev_station", "station_id", di(doc, "station_id"), "station_name") + "/" + a.nameOf("ev_pile", "pile_id", di(doc, "pile_id"), "pile_no")),
+				h(strconv.FormatInt(id, 10)), h(ds(doc, "order_no")), h(phone), h(plate),
+				h(stationName + "/" + pileNo),
 				h(fmt.Sprintf("%.2f", df(doc, "charged_quantity"))), h(fmt.Sprintf("%.2f", df(doc, "charging_duration"))),
 				h(fmt.Sprintf("%.2f", df(doc, "total_amount"))), h(labels.ChargingOrderType(int(di(doc, "order_type")))),
 				h(a.lockExpire("charging", id)), h(docTime(doc, "create_time")),
@@ -165,18 +181,26 @@ func (a *Admin) ChargingOrderSave(w http.ResponseWriter, r *http.Request) {
 	if orderNo == "" {
 		orderNo = fmt.Sprintf("CO%d", time.Now().UnixNano())
 	}
+	uid := formInt64(r.FormValue("user_id")).Int64
+	carID := formInt64(r.FormValue("car_id")).Int64
+	stationID := formInt64(r.FormValue("station_id")).Int64
+	pileID := formInt64(r.FormValue("pile_id")).Int64
 	doc := bson.M{
-		"order_no": orderNo, "user_id": formInt64(r.FormValue("user_id")).Int64, "car_id": formInt64(r.FormValue("car_id")).Int64,
-		"station_id": formInt64(r.FormValue("station_id")).Int64, "pile_id": formInt64(r.FormValue("pile_id")).Int64,
-		"order_type": formInt(r.FormValue("order_type"), 1),
+		"order_no": orderNo, "user_id": uid, "car_id": carID,
+		"station_id": stationID, "pile_id": pileID,
+		"order_type":       formInt(r.FormValue("order_type"), 1),
 		"charged_quantity": formFloat(r.FormValue("charged_quantity"), 0), "charging_duration": formFloat(r.FormValue("charging_duration"), 0),
 		"estimated_remaining_duration": formFloat(r.FormValue("estimated_remaining_duration"), 0),
-		"electricity_cost": formFloat(r.FormValue("electricity_cost"), 0), "service_fee": formFloat(r.FormValue("service_fee"), 0),
+		"electricity_cost":             formFloat(r.FormValue("electricity_cost"), 0), "service_fee": formFloat(r.FormValue("service_fee"), 0),
 		"total_amount": formFloat(r.FormValue("total_amount"), 0), "payment_amount": formFloat(r.FormValue("payment_amount"), 0),
 		"payment_method": r.FormValue("payment_method"),
-		"begin_time": formTime(r.FormValue("begin_time")), "end_time": formTime(r.FormValue("end_time")),
+		"begin_time":     formTime(r.FormValue("begin_time")), "end_time": formTime(r.FormValue("end_time")),
 		"payment_time": formTime(r.FormValue("payment_time")), "cancel_time": formTime(r.FormValue("cancel_time")),
 		"cancel_reason": r.FormValue("cancel_reason"),
+		"user":          a.userSnap(uid),
+		"car":           a.carSnap(carID, true),
+		"station":       a.stationSnap(stationID),
+		"pile":          a.pileSnap(pileID),
 	}
 	var err error
 	if id == "" {
@@ -228,10 +252,28 @@ func (a *Admin) RideOrders(w http.ResponseWriter, r *http.Request) {
 		filter["status"] = formInt(stF, 0)
 	}
 	for _, doc := range a.docs("ev_ride_order", filter, bson.D{{Key: "ride_id", Value: -1}}, 200) {
-		phone := a.phoneOf(di(doc, "user_id"))
-		lic := a.plateOf(di(doc, "car_id"))
+		phone := store.SubStr(doc, "user", "phonenumber")
+		if phone == "" {
+			phone = a.phoneOf(di(doc, "user_id"))
+		}
+		lic := store.SubStr(doc, "car", "license_tag")
+		if lic == "" {
+			lic = a.plateOf(di(doc, "car_id"))
+		}
 		if !matchQ(d.Q, ds(doc, "ride_no"), phone, lic) {
 			continue
+		}
+		campusName := store.SubStr(doc, "campus", "name")
+		if campusName == "" {
+			campusName = a.nameOf("ev_campus", "id", di(doc, "campus_id"), "name")
+		}
+		startName := store.SubStr(doc, "start_station", "station_name")
+		if startName == "" {
+			startName = a.nameOf("ev_station", "station_id", di(doc, "start_station_id"), "station_name")
+		}
+		endName := store.SubStr(doc, "end_station", "station_name")
+		if endName == "" {
+			endName = a.nameOf("ev_station", "station_id", di(doc, "end_station_id"), "station_name")
 		}
 		id := di(doc, "ride_id")
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/ride-orders/detail?id=%d">详情</a>`, id)
@@ -240,9 +282,7 @@ func (a *Admin) RideOrders(w http.ResponseWriter, r *http.Request) {
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
 				h(strconv.FormatInt(id, 10)), h(ds(doc, "ride_no")), h(phone), h(lic),
-				h(a.nameOf("ev_campus", "id", di(doc, "campus_id"), "name")),
-				h(a.nameOf("ev_station", "station_id", di(doc, "start_station_id"), "station_name")),
-				h(a.nameOf("ev_station", "station_id", di(doc, "end_station_id"), "station_name")),
+				h(campusName), h(startName), h(endName),
 				h(fmt.Sprintf("%.2f", df(doc, "duration_min"))), h(fmt.Sprintf("%.2f", df(doc, "distance_km"))),
 				h(fmt.Sprintf("%.2f", df(doc, "amount"))), h(labels.RideStatus(int(di(doc, "status")))),
 				h(labels.FeeModeLabel(ds(doc, "fee_mode"))), h(ds(doc, "payment_method")),
@@ -359,16 +399,30 @@ func (a *Admin) RideOrderSave(w http.ResponseWriter, r *http.Request) {
 	if rideNo == "" {
 		rideNo = fmt.Sprintf("RD%d", time.Now().UnixNano())
 	}
+	uid := formInt64(r.FormValue("user_id")).Int64
+	carID := formInt64(r.FormValue("car_id")).Int64
+	campusID := int64(formInt(r.FormValue("campus_id"), 1))
+	campusName := a.nameOf("ev_campus", "id", campusID, "name")
+	var startSnap, endSnap any
+	if ss := formInt64(r.FormValue("start_station_id")); ss.Valid && ss.Int64 > 0 {
+		startSnap = a.stationBriefSnap(ss.Int64)
+	}
+	if es := formInt64(r.FormValue("end_station_id")); es.Valid && es.Int64 > 0 {
+		endSnap = a.stationBriefSnap(es.Int64)
+	}
 	doc := bson.M{
-		"ride_no": rideNo, "user_id": formInt64(r.FormValue("user_id")).Int64, "car_id": formInt64(r.FormValue("car_id")).Int64,
-		"campus_id": formInt(r.FormValue("campus_id"), 1), "start_station_id": formNull(r.FormValue("start_station_id")),
+		"ride_no": rideNo, "user_id": uid, "car_id": carID,
+		"campus_id": campusID, "start_station_id": formNull(r.FormValue("start_station_id")),
 		"end_station_id": formNull(r.FormValue("end_station_id")),
-		"start_time": formTime(r.FormValue("start_time")), "end_time": formTime(r.FormValue("end_time")),
+		"start_time":     formTime(r.FormValue("start_time")), "end_time": formTime(r.FormValue("end_time")),
 		"duration_min": formFloat(r.FormValue("duration_min"), 0), "distance_km": formFloat(r.FormValue("distance_km"), 0),
 		"amount": formFloat(r.FormValue("amount"), 0), "status": formInt(r.FormValue("status"), 1),
 		"fee_mode": r.FormValue("fee_mode"), "payment_method": r.FormValue("payment_method"),
 		"payment_time": formTime(r.FormValue("payment_time")), "user_pass_id": formNull(r.FormValue("user_pass_id")),
 		"cancel_time": formTime(r.FormValue("cancel_time")), "cancel_reason": r.FormValue("cancel_reason"),
+		"user": a.userSnap(uid), "car": a.carSnap(carID, false),
+		"campus":        bson.M{"id": campusID, "name": campusName},
+		"start_station": startSnap, "end_station": endSnap,
 	}
 	var err error
 	if id == "" {
