@@ -2,15 +2,18 @@ package admin
 
 import (
 	"campus-ev/internal/biz"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"fmt"
 	"html/template"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 func (a *Admin) Maintenance(w http.ResponseWriter, r *http.Request) {
@@ -33,10 +36,23 @@ func (a *Admin) Maintenance(w http.ResponseWriter, r *http.Request) {
 		filter["status"] = formInt(stF, 0)
 	}
 	for _, doc := range a.docs("ev_maintenance_appointment", filter, bson.D{{Key: "id", Value: -1}}, 200) {
-		phone := a.phoneOf(di(doc, "user_id"))
-		lic := a.plateOf(di(doc, "car_id"))
+		phone := store.SubStr(doc, "user", "phonenumber")
+		if phone == "" {
+			phone = a.phoneOf(di(doc, "user_id"))
+		}
+		lic := store.SubStr(doc, "car", "license_tag")
+		if lic == "" {
+			lic = a.plateOf(di(doc, "car_id"))
+		}
 		if !matchQ(d.Q, ds(doc, "appoint_no"), phone, lic) {
 			continue
+		}
+		sname := store.SubStr(doc, "station", "service_station_name")
+		if sname == "" {
+			sname = ds(doc, "station_name")
+		}
+		if sname == "" {
+			sname = a.nameOf("ev_maintenance_station", "id", di(doc, "station_id"), "service_station_name")
 		}
 		id := di(doc, "id")
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/maintenance/edit?id=%d">编辑</a>`, id)
@@ -45,7 +61,7 @@ func (a *Admin) Maintenance(w http.ResponseWriter, r *http.Request) {
 			<select name="status">%s</select><button class="btn btn-sm">改状态</button></form>`, id, maintStatusSelectHTML())
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				h(strconv.FormatInt(id, 10)), h(ds(doc, "appoint_no")), h(phone), h(lic), h(ds(doc, "station_name")),
+				h(strconv.FormatInt(id, 10)), h(ds(doc, "appoint_no")), h(phone), h(lic), h(sname),
 				h(ds(doc, "customer_name")), h(ds(doc, "customer_phone")), h(docTime(doc, "maintenance_time")),
 				h(maintStatusLabel(int(di(doc, "status")))), h(fmt.Sprintf("%.2f", df(doc, "total_price"))),
 			},
@@ -113,12 +129,39 @@ func (a *Admin) MaintAppointSave(w http.ResponseWriter, r *http.Request) {
 	if no == "" {
 		no = fmt.Sprintf("MA%d", time.Now().UnixNano())
 	}
+	uid := formInt64(r.FormValue("user_id")).Int64
+	carID := formInt64(r.FormValue("car_id")).Int64
+	stationID := formInt64(r.FormValue("station_id")).Int64
+	formStationName := r.FormValue("station_name")
+	stationSnap := a.maintStationSnap(stationID)
+	snapName := formStationName
+	if stationSnap != nil && ds(stationSnap, "service_station_name") != "" {
+		snapName = ds(stationSnap, "service_station_name")
+	}
+	if stationSnap == nil && snapName != "" {
+		stationSnap = bson.M{"id": stationID, "service_station_name": snapName}
+	}
+	flatStationName := formStationName
+	if flatStationName == "" {
+		flatStationName = snapName
+	}
+	var planSnap any
+	var planID any
+	if pid := formInt64(r.FormValue("plan_id")); pid.Valid && pid.Int64 > 0 {
+		planSnap = a.maintPlanSnap(pid.Int64)
+		planID = pid.Int64
+	}
 	doc := bson.M{
-		"appoint_no": no, "user_id": formInt64(r.FormValue("user_id")).Int64, "car_id": formInt64(r.FormValue("car_id")).Int64,
-		"station_id": formInt64(r.FormValue("station_id")).Int64, "station_name": r.FormValue("station_name"),
+		"appoint_no": no, "user_id": uid, "car_id": carID,
+		"station_id": stationID, "station_name": flatStationName,
 		"customer_name": r.FormValue("customer_name"), "customer_phone": r.FormValue("customer_phone"),
 		"maintenance_time": formTime(r.FormValue("maintenance_time")), "status": formInt(r.FormValue("status"), 0),
 		"total_price": formFloat(r.FormValue("total_price"), 0),
+		"user":        a.userSnap(uid), "car": a.carBriefSnap(carID),
+		"station": stationSnap, "plan": planSnap,
+	}
+	if planID != nil {
+		doc["plan_id"] = planID
 	}
 	var err error
 	if r.FormValue("id") == "" {
@@ -186,7 +229,7 @@ func (a *Admin) MaintStationList(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/maintenance-stations/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/maintenance-stations/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "service_station_name")), h(ds(doc, "city")), h(ds(doc, "address")), h(ds(doc, "phone"))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "service_station_name")), h(ds(doc, "city")), h(ds(doc, "address")), h(ds(doc, "phone"))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -233,6 +276,7 @@ func (a *Admin) MaintStationSave(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if r.FormValue("id") == "" {
 		doc["create_time"] = timefmt.Now()
+		doc["plans"] = []bson.M{}
 		_, err = a.DB.InsertAuto("ev_maintenance_station", "id", doc)
 	} else {
 		_, err = a.DB.Set("ev_maintenance_station", bson.M{"id": id64(r.FormValue("id"))}, doc)
@@ -249,7 +293,10 @@ func (a *Admin) MaintStationDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_maintenance_station", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_maintenance_station", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/maintenance-stations", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/maintenance-stations", "已删除", true)
 }
 
@@ -264,7 +311,23 @@ func (a *Admin) MaintPlanList(w http.ResponseWriter, r *http.Request) {
 	d.ListURL = "/admin/maintenance-plans"
 	d.NewURL = "/admin/maintenance-plans/new"
 	d.Headers = []string{"ID", "服务站", "方案名", "类型", "价格", "时长(天)"}
-	for _, doc := range a.docs("ev_maintenance_plan", bson.M{}, bson.D{{Key: "id", Value: -1}}, 200) {
+	type planRow struct {
+		plan        bson.M
+		stationName string
+	}
+	var all []planRow
+	for _, st := range a.docs("ev_maintenance_station", bson.M{}, bson.D{{Key: "id", Value: 1}}, 0) {
+		sname := ds(st, "service_station_name")
+		for _, p := range store.SubList(st, "plans") {
+			all = append(all, planRow{plan: p, stationName: sname})
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return di(all[i].plan, "id") > di(all[j].plan, "id") })
+	if len(all) > 200 {
+		all = all[:200]
+	}
+	for _, row := range all {
+		doc := row.plan
 		id := di(doc, "id")
 		tlabel := "常规保养"
 		if di(doc, "maintenance_type") == 1 {
@@ -274,7 +337,7 @@ func (a *Admin) MaintPlanList(w http.ResponseWriter, r *http.Request) {
 		acts += deleteConfirmForm("/admin/maintenance-plans/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				h(strconv.FormatInt(id, 10)), h(a.nameOf("ev_maintenance_station", "id", di(doc, "station_id"), "service_station_name")),
+				h(strconv.FormatInt(id, 10)), h(row.stationName),
 				h(ds(doc, "plan_name")), h(tlabel), h(fmt.Sprintf("%.2f", df(doc, "price"))), h(strconv.FormatInt(di(doc, "duration"), 10)),
 			},
 			Actions: template.HTML(acts),
@@ -288,13 +351,22 @@ func (a *Admin) MaintPlanForm(w http.ResponseWriter, r *http.Request) {
 	id := formInt(r.URL.Query().Get("id"), 0)
 	vals := map[string]string{"maintenance_type": "0", "duration": "1"}
 	if id > 0 {
-		if doc := a.one("ev_maintenance_plan", bson.M{"id": int64(id)}); doc != nil {
-			vals["station_id"] = strconv.FormatInt(di(doc, "station_id"), 10)
-			vals["plan_name"] = ds(doc, "plan_name")
-			vals["maintenance_type"] = strconv.FormatInt(di(doc, "maintenance_type"), 10)
-			vals["price"] = fmt.Sprintf("%.2f", df(doc, "price"))
-			vals["duration"] = strconv.FormatInt(di(doc, "duration"), 10)
-			vals["id"] = strconv.Itoa(id)
+		if st := a.one("ev_maintenance_station", bson.M{"plans.id": int64(id)}); st != nil {
+			for _, doc := range store.SubList(st, "plans") {
+				if di(doc, "id") != int64(id) {
+					continue
+				}
+				vals["station_id"] = strconv.FormatInt(di(st, "id"), 10)
+				if vals["station_id"] == "0" {
+					vals["station_id"] = strconv.FormatInt(di(doc, "station_id"), 10)
+				}
+				vals["plan_name"] = ds(doc, "plan_name")
+				vals["maintenance_type"] = strconv.FormatInt(di(doc, "maintenance_type"), 10)
+				vals["price"] = fmt.Sprintf("%.2f", df(doc, "price"))
+				vals["duration"] = strconv.FormatInt(di(doc, "duration"), 10)
+				vals["id"] = strconv.Itoa(id)
+				break
+			}
 		}
 	}
 	title := "新增方案"
@@ -316,17 +388,74 @@ func (a *Admin) MaintPlanSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
+	target := formInt64(r.FormValue("station_id")).Int64
 	doc := bson.M{
-		"station_id": formInt64(r.FormValue("station_id")).Int64, "plan_name": r.FormValue("plan_name"),
+		"station_id": target, "plan_name": r.FormValue("plan_name"),
 		"maintenance_type": formInt(r.FormValue("maintenance_type"), 0), "price": formFloat(r.FormValue("price"), 0),
 		"duration": formInt(r.FormValue("duration"), 1),
 	}
+	if a.one("ev_maintenance_station", bson.M{"id": target}) == nil {
+		redirectList(w, r, "/admin/maintenance-plans", "保存失败：服务站不存在", false)
+		return
+	}
 	var err error
 	if r.FormValue("id") == "" {
+		pid, e := a.DB.NextID("ev_maintenance_plan")
+		if e != nil {
+			redirectList(w, r, "/admin/maintenance-plans", "保存失败："+e.Error(), false)
+			return
+		}
+		doc["id"] = pid
 		doc["create_time"] = timefmt.Now()
-		_, err = a.DB.InsertAuto("ev_maintenance_plan", "id", doc)
+		_, err = a.DB.C("ev_maintenance_station").UpdateOne(a.DB.Ctx(), bson.M{"id": target},
+			bson.M{"$push": bson.M{"plans": doc}})
 	} else {
-		_, err = a.DB.Set("ev_maintenance_plan", bson.M{"id": id64(r.FormValue("id"))}, doc)
+		pid := id64(r.FormValue("id"))
+		st := a.one("ev_maintenance_station", bson.M{"plans.id": pid})
+		if st == nil {
+			redirectList(w, r, "/admin/maintenance-plans", "保存失败：方案不存在", false)
+			return
+		}
+		oldStation := di(st, "id")
+		if oldStation == target {
+			set := bson.M{}
+			for k, v := range doc {
+				if k == "id" || k == "create_time" || k == "station_id" {
+					continue
+				}
+				set["plans.$[p]."+k] = v
+			}
+			set["plans.$[p].station_id"] = target
+			_, err = a.DB.C("ev_maintenance_station").UpdateOne(a.DB.Ctx(),
+				bson.M{"id": target, "plans.id": pid},
+				bson.M{"$set": set},
+				options.Update().SetArrayFilters(options.ArrayFilters{Filters: []any{bson.M{"p.id": pid}}}))
+		} else {
+			if a.count("ev_maintenance_appointment", bson.M{"plan_id": pid}) > 0 {
+				redirectList(w, r, "/admin/maintenance-plans", "该维保方案仍被预约引用，无法移动", false)
+				return
+			}
+			var oldPlan bson.M
+			for _, p := range store.SubList(st, "plans") {
+				if di(p, "id") == pid {
+					oldPlan = p
+					break
+				}
+			}
+			if _, err = a.DB.C("ev_maintenance_station").UpdateOne(a.DB.Ctx(), bson.M{"id": oldStation},
+				bson.M{"$pull": bson.M{"plans": bson.M{"id": pid}}}); err != nil {
+				redirectList(w, r, "/admin/maintenance-plans", "保存失败："+err.Error(), false)
+				return
+			}
+			doc["id"] = pid
+			if oldPlan != nil && store.Has(oldPlan, "create_time") {
+				doc["create_time"] = oldPlan["create_time"]
+			} else {
+				doc["create_time"] = timefmt.Now()
+			}
+			_, err = a.DB.C("ev_maintenance_station").UpdateOne(a.DB.Ctx(), bson.M{"id": target},
+				bson.M{"$push": bson.M{"plans": doc}})
+		}
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/maintenance-plans", "保存失败："+err.Error(), false)
@@ -340,6 +469,15 @@ func (a *Admin) MaintPlanDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_maintenance_plan", bson.M{"id": id64(r.FormValue("id"))})
+	pid := id64(r.FormValue("id"))
+	if a.count("ev_maintenance_appointment", bson.M{"plan_id": pid}) > 0 {
+		redirectList(w, r, "/admin/maintenance-plans", "该维保方案仍被预约引用，无法删除", false)
+		return
+	}
+	if _, err := a.DB.C("ev_maintenance_station").UpdateOne(a.DB.Ctx(), bson.M{"plans.id": pid},
+		bson.M{"$pull": bson.M{"plans": bson.M{"id": pid}}}); err != nil {
+		redirectList(w, r, "/admin/maintenance-plans", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/maintenance-plans", "已删除", true)
 }

@@ -6,6 +6,7 @@ import (
 	"html"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -170,10 +171,24 @@ func (a *Admin) selectStations() []SelectOption {
 }
 
 func (a *Admin) selectPiles() []SelectOption {
+	type pileOpt struct {
+		id    int64
+		label string
+	}
+	var items []pileOpt
+	for _, st := range a.docs("ev_station", bson.M{}, bson.D{{Key: "station_id", Value: 1}}, 0) {
+		sn := ds(st, "station_name")
+		for _, p := range store.SubList(st, "piles") {
+			items = append(items, pileOpt{id: di(p, "pile_id"), label: sn + " / " + ds(p, "pile_no")})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].id > items[j].id })
+	if len(items) > 500 {
+		items = items[:500]
+	}
 	opts := []SelectOption{{"", "—"}}
-	for _, doc := range a.docs("ev_pile", bson.M{}, bson.D{{Key: "pile_id", Value: -1}}, 500) {
-		sn := a.nameOf("ev_station", "station_id", di(doc, "station_id"), "station_name")
-		opts = append(opts, SelectOption{strconv.FormatInt(di(doc, "pile_id"), 10), sn + " / " + ds(doc, "pile_no")})
+	for _, it := range items {
+		opts = append(opts, SelectOption{strconv.FormatInt(it.id, 10), it.label})
 	}
 	return opts
 }

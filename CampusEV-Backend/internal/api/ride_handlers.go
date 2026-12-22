@@ -83,7 +83,7 @@ func (a *API) RideNearby(w http.ResponseWriter, r *http.Request) {
 		for k, v := range a.vehicleV2Map(doc, uid) {
 			m[k] = v
 		}
-		for k, v := range a.vehicleHealthMap(carID) {
+		for k, v := range a.vehicleHealthMapFromDoc(doc) {
 			m[k] = v
 		}
 		list = append(list, m)
@@ -167,7 +167,9 @@ func (a *API) RideStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	n, err := a.DB.Set("ev_vehicle", bson.M{"car_id": body.CarID, "status": 1}, bson.M{"status": 2, "current_station_id": nil})
+	n, err := a.DB.Set("ev_vehicle", bson.M{"car_id": body.CarID, "status": 1}, bson.M{
+		"status": 2, "current_station_id": nil, "station": nil,
+	})
 	if err != nil || n == 0 {
 		response.BizErr(w, "车辆不可用")
 		return
@@ -175,10 +177,26 @@ func (a *API) RideStart(w http.ResponseWriter, r *http.Request) {
 	lim, _ := biz.EffectiveSpeedLimit(a.DB, uid, campusID)
 	rno := fmt.Sprintf("RD%d%d", uid, now.UnixNano())
 	bt := timefmt.Now()
+	user, _ := a.one("sys_user", bson.M{"user_id": uid})
+	campusName := store.SubStr(user, "campus", "name")
+	if campusName == "" {
+		campusName = store.NameOf(a.DB, "ev_campus", "id", campusID, "name")
+	}
 	rid, err := a.DB.InsertAuto("ev_ride_order", "ride_id", bson.M{
 		"ride_no": rno, "user_id": uid, "car_id": body.CarID, "campus_id": campusID,
 		"start_station_id": body.StationID, "start_time": bt, "status": 1, "fee_mode": feeMode,
 		"user_pass_id": userPass, "create_time": bt,
+		"user": bson.M{
+			"user_id": uid, "nick_name": store.Str(user, "nick_name"), "phonenumber": store.Str(user, "phonenumber"),
+		},
+		"car": bson.M{
+			"car_id": store.Int64(car, "car_id"), "car_name": store.Str(car, "car_name"),
+			"license_tag": store.Str(car, "license_tag"), "plate_city": store.Str(car, "plate_city"),
+			"plate_nature": store.Int64(car, "plate_nature"), "car_models": store.Str(car, "car_models"),
+		},
+		"campus":        bson.M{"id": campusID, "name": campusName},
+		"start_station": bson.M{"station_id": body.StationID, "station_name": store.Str(st, "station_name")},
+		"end_station":   nil,
 	})
 	if err != nil {
 		_, _ = a.DB.Set("ev_vehicle", bson.M{"car_id": body.CarID}, bson.M{"status": 1})
@@ -216,8 +234,14 @@ func (a *API) buildActiveRide(uid int64) (map[string]any, error) {
 		return nil, store.ErrNoDocuments
 	}
 	ride := docs[0]
-	car, _ := a.one("ev_vehicle", bson.M{"car_id": store.Int64(ride, "car_id")})
-	stName := store.NameOf(a.DB, "ev_station", "station_id", store.Int64(ride, "start_station_id"), "station_name")
+	car := store.Sub(ride, "car")
+	if car == nil {
+		car, _ = a.one("ev_vehicle", bson.M{"car_id": store.Int64(ride, "car_id")})
+	}
+	stName := store.SubStr(ride, "start_station", "station_name")
+	if stName == "" {
+		stName = store.NameOf(a.DB, "ev_station", "station_id", store.Int64(ride, "start_station_id"), "station_name")
+	}
 	start, hasStart := store.TimeVal(ride, "start_time")
 	mins := 0.0
 	dur := store.Float(ride, "duration_min")
@@ -298,23 +322,23 @@ func (a *API) RideEnd(w http.ResponseWriter, r *http.Request) {
 	paid := false
 	actualFeeMode := feeMode
 	nowT := time.Now()
+	passID := int64(0)
 	if feeMode == "RENT" && biz.UserEffectiveMonthlyRent(a.DB, uid, carID, nowT) {
 		amount = 0
 		payMethod = "RENT"
 		finalStatus = 3
 		paid = true
 	} else if feeMode == "CARD" && store.Has(ride, "user_pass_id") {
-		pass, okPass := a.one("ev_user_pass", bson.M{"id": store.Int64(ride, "user_pass_id")})
-		exp, hasExp := store.TimeVal(pass, "expire_time")
-		rem := int(store.Int64(pass, "remaining_count"))
-		if okPass && store.Int64(pass, "status") == 1 && rem > 0 && hasExp && exp.After(nowT) {
-			rem--
-			newSt := 1
-			if rem == 0 {
-				newSt = 2
-			}
-			_, _ = a.DB.Set("ev_user_pass", bson.M{"id": store.Int64(pass, "id")}, bson.M{"remaining_count": rem, "status": newSt})
-			_, _ = a.DB.InsertAuto("ev_pass_usage", "id", bson.M{"user_id": uid, "user_pass_id": store.Int64(pass, "id"), "ride_id": body.RideID, "used_at": now})
+		pid := store.Int64(ride, "user_pass_id")
+		upd, err := a.DB.UpdateReturningOpts("ev_user_pass",
+			bson.M{"id": pid, "user_id": uid, "status": 1, "remaining_count": bson.M{"$gt": 0}, "expire_time": bson.M{"$gt": nowT}},
+			[]bson.M{
+				{"$set": bson.M{"remaining_count": bson.M{"$subtract": []any{"$remaining_count", 1}}}},
+				{"$set": bson.M{"status": bson.M{"$cond": []any{bson.M{"$eq": []any{"$remaining_count", 0}}, 2, 1}}}},
+				{"$set": bson.M{"usages": bson.M{"$slice": []any{bson.M{"$concatArrays": []any{bson.M{"$ifNull": []any{"$usages", []any{}}}, []any{bson.M{"ride_id": body.RideID, "used_at": now}}}}, -100}}}},
+			}, nil)
+		if err == nil && upd != nil {
+			passID = pid
 			amount = 0
 			payMethod = "CARD"
 			finalStatus = 3
@@ -338,6 +362,10 @@ func (a *API) RideEnd(w http.ResponseWriter, r *http.Request) {
 	fields := bson.M{
 		"status": finalStatus, "end_station_id": body.StationID, "end_time": now,
 		"duration_min": mins, "distance_km": dist, "amount": amount, "payment_method": payMethod, "fee_mode": actualFeeMode,
+		"end_station": bson.M{"station_id": body.StationID, "station_name": store.Str(st, "station_name")},
+	}
+	if passID > 0 {
+		fields["pass_usage"] = bson.M{"user_pass_id": passID, "used_at": now}
 	}
 	if finalStatus == 3 {
 		fields["payment_time"] = now
@@ -345,9 +373,15 @@ func (a *API) RideEnd(w http.ResponseWriter, r *http.Request) {
 		fields["payment_time"] = nil
 	}
 	_, _ = a.DB.Set("ev_ride_order", bson.M{"ride_id": body.RideID}, fields)
+	lon := store.Float(st, "longitude")
+	lat := store.Float(st, "latitude")
 	_, _ = a.DB.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{
 		"status": 1, "current_station_id": body.StationID,
-		"longitude": store.Float(st, "longitude"), "latitude": store.Float(st, "latitude"), "update_time": now,
+		"station": bson.M{
+			"station_id": body.StationID, "station_name": store.Str(st, "station_name"),
+			"longitude": lon, "latitude": lat,
+		},
+		"longitude": lon, "latitude": lat, "update_time": now,
 	})
 	biz.SyncVehicleOpsStatus(a.DB, carID)
 	if finalStatus == 2 {
@@ -424,8 +458,9 @@ func (a *API) RideOrders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	list := []map[string]any{}
+	locks := a.activeLockMap(uid)
 	for _, ride := range docs {
-		car, _ := a.one("ev_vehicle", bson.M{"car_id": store.Int64(ride, "car_id")})
+		car := store.Sub(ride, "car")
 		nature := int(store.Int64(car, "plate_nature"))
 		status := int(store.Int64(ride, "status"))
 		payM := store.Str(ride, "payment_method")
@@ -434,18 +469,18 @@ func (a *API) RideOrders(w http.ResponseWriter, r *http.Request) {
 			"rideId": store.Int64(ride, "ride_id"), "rideNo": store.Str(ride, "ride_no"), "carId": store.Int64(ride, "car_id"),
 			"carName": store.Str(car, "car_name"), "licenseTag": store.Str(car, "license_tag"),
 			"plateCity": store.Str(car, "plate_city"), "plateNature": nature, "plateNatureLabel": labels.PlateNature(nature),
-			"startStationId": store.Int64(ride, "start_station_id"),
-			"startStationName": store.NameOf(a.DB, "ev_station", "station_id", store.Int64(ride, "start_station_id"), "station_name"),
-			"endStationId": store.Int64(ride, "end_station_id"),
-			"endStationName": store.NameOf(a.DB, "ev_station", "station_id", store.Int64(ride, "end_station_id"), "station_name"),
-			"startTime": fmtDocTime(ride, "start_time"), "endTime": fmtDocTime(ride, "end_time"),
+			"startStationId":   store.Int64(ride, "start_station_id"),
+			"startStationName": store.SubStr(ride, "start_station", "station_name"),
+			"endStationId":     store.Int64(ride, "end_station_id"),
+			"endStationName":   store.SubStr(ride, "end_station", "station_name"),
+			"startTime":        fmtDocTime(ride, "start_time"), "endTime": fmtDocTime(ride, "end_time"),
 			"durationMin": store.Float(ride, "duration_min"), "distanceKm": store.Float(ride, "distance_km"), "amount": store.Float(ride, "amount"),
 			"status": status, "statusLabel": labels.RideStatus(status), "createTime": fmtDocTime(ride, "create_time"),
 			"paymentMethod": payM, "paymentMethodLabel": labels.PaymentMethodLabel(payM),
 			"feeMode": feeM, "feeModeLabel": labels.FeeModeLabel(feeM),
-			"brakeRated": biz.RideBrakeRated(a.DB, store.Int64(ride, "ride_id")),
+			"brakeRated": store.Has(ride, "brake_rating"),
 		}
-		if locked, exp := biz.LockFieldsForOrder(a.DB, "ride", store.Int64(ride, "ride_id")); locked {
+		if exp, ok := locks[lockKey("ride", store.Int64(ride, "ride_id"))]; ok {
 			item["locked"] = true
 			item["lockExpireTime"] = exp
 		} else {

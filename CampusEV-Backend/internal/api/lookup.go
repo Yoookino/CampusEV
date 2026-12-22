@@ -4,6 +4,7 @@ import (
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,6 +56,36 @@ func imagePaths(doc bson.M, brand string) []string {
 		return nil
 	}
 	return imgs
+}
+
+func snap(doc bson.M, key string) bson.M {
+	return store.Sub(doc, key)
+}
+
+func snapName(doc bson.M, key string) string {
+	return store.SubStr(doc, key, "name")
+}
+
+// activeLockMap 一次查询预加载用户所有生效中的订单锁，返回 "order_type:order_id" -> 过期时间字符串。
+func (a *API) activeLockMap(uid int64) map[string]string {
+	out := map[string]string{}
+	docs, err := a.DB.Find("ev_order_lock", bson.M{"user_id": uid, "status": 1}, nil, 0, 0)
+	if err != nil {
+		return out
+	}
+	for _, d := range docs {
+		exp, ok := store.TimeVal(d, "expire_at")
+		if !ok {
+			continue
+		}
+		key := store.Str(d, "order_type") + ":" + strconv.FormatInt(store.Int64(d, "order_id"), 10)
+		out[key] = timefmt.Format(exp)
+	}
+	return out
+}
+
+func lockKey(orderType string, orderID int64) string {
+	return orderType + ":" + strconv.FormatInt(orderID, 10)
 }
 
 func compactPlate(s string) string {

@@ -3,16 +3,19 @@ package admin
 import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"fmt"
 	"html/template"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 func (a *Admin) FaultReportForm(w http.ResponseWriter, r *http.Request) {
@@ -28,7 +31,7 @@ func (a *Admin) FaultReportForm(w http.ResponseWriter, r *http.Request) {
 			vals["status"] = strconv.FormatInt(di(doc, "status"), 10)
 			vals["handle_remark"] = ds(doc, "handle_remark")
 			vals["handler"] = ds(doc, "handler")
-			vals["images"] = imageJSON(doc)
+			vals["images"] = imagesJSON(doc)
 			vals["order_id"] = idStr(doc, "order_id")
 			vals["id"] = strconv.Itoa(id)
 		}
@@ -58,20 +61,36 @@ func (a *Admin) FaultReportSave(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = r.ParseForm()
 	now := timefmt.Now()
+	carID := formInt64(r.FormValue("car_id")).Int64
+	uid := formInt64(r.FormValue("user_id")).Int64
+	status := formInt(r.FormValue("status"), 0)
+	handler := r.FormValue("handler")
 	doc := bson.M{
-		"car_id": formInt64(r.FormValue("car_id")).Int64, "user_id": formInt64(r.FormValue("user_id")).Int64,
+		"car_id": carID, "user_id": uid,
 		"order_id": formNull(r.FormValue("order_id")), "fault_type": formInt(r.FormValue("fault_type"), 1),
 		"description": r.FormValue("description"), "location_text": r.FormValue("location_text"),
-		"status": formInt(r.FormValue("status"), 0), "handle_remark": r.FormValue("handle_remark"),
-		"handler": r.FormValue("handler"), "images": r.FormValue("images"), "update_time": now,
+		"status": status, "handle_remark": r.FormValue("handle_remark"),
+		"handler": handler, "images": imagesField(r.FormValue("images")), "update_time": now,
+		"car": a.carBriefSnap(carID), "user": a.userSnap(uid),
 	}
 	var err error
 	if r.FormValue("id") == "" {
 		doc["report_no"] = fmt.Sprintf("FR%d", time.Now().UnixNano())
 		doc["create_time"] = now
+		doc["timeline"] = []bson.M{{
+			"status": status, "handler": handler, "remark": r.FormValue("handle_remark"), "time": now,
+		}}
 		_, err = a.DB.InsertAuto("ev_fault_report", "id", doc)
 	} else {
-		_, err = a.DB.Set("ev_fault_report", bson.M{"id": id64(r.FormValue("id"))}, doc)
+		_, err = a.DB.C("ev_fault_report").UpdateOne(a.DB.Ctx(), bson.M{"id": id64(r.FormValue("id"))}, bson.M{
+			"$set": doc,
+			"$push": bson.M{"timeline": bson.M{
+				"$each": []bson.M{{
+					"status": status, "handler": handler, "remark": r.FormValue("handle_remark"), "time": now,
+				}},
+				"$slice": -50,
+			}},
+		})
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/fault-reports", "保存失败："+err.Error(), false)
@@ -90,7 +109,10 @@ func (a *Admin) FaultReportDelete(w http.ResponseWriter, r *http.Request) {
 	if doc := a.one("ev_fault_report", bson.M{"id": id64(r.FormValue("id"))}); doc != nil {
 		carID = di(doc, "car_id")
 	}
-	_, _ = a.DB.DeleteOne("ev_fault_report", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_fault_report", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/fault-reports", "删除失败："+err.Error(), false)
+		return
+	}
 	if carID > 0 {
 		biz.SyncVehicleOpsStatus(a.DB, carID)
 	}
@@ -144,7 +166,7 @@ func (a *Admin) CreditRulesList(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/credit/rules/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/credit/rules/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "code")), h(ds(doc, "name")), h(labels.CreditCategory(int(di(doc, "category")))), h(strconv.FormatInt(di(doc, "points"), 10)), h(strconv.FormatInt(di(doc, "enabled"), 10))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "code")), h(ds(doc, "name")), h(labels.CreditCategory(int(di(doc, "category")))), h(strconv.FormatInt(di(doc, "points"), 10)), h(strconv.FormatInt(di(doc, "enabled"), 10))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -209,7 +231,10 @@ func (a *Admin) CreditRuleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_credit_rule", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_credit_rule", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/credit/rules", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/credit/rules", "已删除", true)
 }
 
@@ -229,7 +254,7 @@ func (a *Admin) CreditVideosList(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/credit/videos/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/credit/video/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "title")), h(strconv.FormatInt(di(doc, "duration_sec"), 10)), h(strconv.FormatInt(di(doc, "points"), 10)), h(strconv.FormatInt(di(doc, "enabled"), 10)), h(strconv.FormatInt(di(doc, "sort"), 10))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "title")), h(strconv.FormatInt(di(doc, "duration_sec"), 10)), h(strconv.FormatInt(di(doc, "points"), 10)), h(strconv.FormatInt(di(doc, "enabled"), 10)), h(strconv.FormatInt(di(doc, "sort"), 10))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -352,7 +377,10 @@ func (a *Admin) RFIDPassDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_rfid_pass", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_rfid_pass", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/rfid", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/rfid", "已删除", true)
 }
 
@@ -367,15 +395,41 @@ func (a *Admin) PrivateVehicleList(w http.ResponseWriter, r *http.Request) {
 	d.ListURL = "/admin/private-vehicles"
 	d.NewURL = "/admin/private-vehicles/new"
 	d.Headers = []string{"ID", "用户", "车牌", "品牌", "型号", "颜色", "VIN", "通行证"}
-	for _, doc := range a.docs("ev_private_vehicle", bson.M{}, bson.D{{Key: "id", Value: -1}}, 200) {
-		id := di(doc, "id")
+	type pvRow struct {
+		id   int64
+		pass bson.M
+		pv   bson.M
+	}
+	var all []pvRow
+	for _, doc := range a.docs("ev_rfid_pass", bson.M{"private_vehicle": bson.M{"$exists": true}}, bson.D{{Key: "id", Value: -1}}, 0) {
+		pv := store.Sub(doc, "private_vehicle")
+		if pv == nil {
+			continue
+		}
+		all = append(all, pvRow{id: store.SubInt(doc, "private_vehicle", "id"), pass: doc, pv: pv})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].id > all[j].id })
+	if len(all) > 200 {
+		all = all[:200]
+	}
+	for _, row := range all {
+		doc := row.pv
+		id := row.id
+		uid := di(row.pass, "user_id")
+		if uid == 0 {
+			uid = di(doc, "user_id")
+		}
+		phone := a.phoneOf(uid)
+		if phone == "" {
+			phone = ds(row.pass, "phonenumber")
+		}
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/private-vehicles/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/private-vehicles/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				h(strconv.FormatInt(id, 10)), h(a.phoneOf(di(doc, "user_id"))), h(ds(doc, "plate_city") + ds(doc, "plate_no")),
+				h(strconv.FormatInt(id, 10)), h(phone), h(ds(doc, "plate_city") + ds(doc, "plate_no")),
 				h(ds(doc, "brand")), h(ds(doc, "model")), h(ds(doc, "color")), h(ds(doc, "vin")),
-				h(a.nameOf("ev_rfid_pass", "id", di(doc, "rfid_pass_id"), "pass_no")),
+				h(ds(row.pass, "pass_no")),
 			},
 			Actions: template.HTML(acts),
 		})
@@ -388,16 +442,23 @@ func (a *Admin) PrivateVehicleForm(w http.ResponseWriter, r *http.Request) {
 	id := formInt(r.URL.Query().Get("id"), 0)
 	vals := map[string]string{"plate_city": "福州"}
 	if id > 0 {
-		if doc := a.one("ev_private_vehicle", bson.M{"id": int64(id)}); doc != nil {
-			vals["user_id"] = strconv.FormatInt(di(doc, "user_id"), 10)
-			vals["plate_city"] = ds(doc, "plate_city")
-			vals["plate_no"] = ds(doc, "plate_no")
-			vals["brand"] = ds(doc, "brand")
-			vals["model"] = ds(doc, "model")
-			vals["color"] = ds(doc, "color")
-			vals["vin"] = ds(doc, "vin")
-			vals["rfid_pass_id"] = strconv.FormatInt(di(doc, "rfid_pass_id"), 10)
-			vals["id"] = strconv.Itoa(id)
+		if pass := a.one("ev_rfid_pass", bson.M{"private_vehicle.id": int64(id)}); pass != nil {
+			doc := store.Sub(pass, "private_vehicle")
+			if doc != nil {
+				vals["user_id"] = strconv.FormatInt(di(doc, "user_id"), 10)
+				vals["plate_city"] = ds(doc, "plate_city")
+				vals["plate_no"] = ds(doc, "plate_no")
+				vals["brand"] = ds(doc, "brand")
+				vals["model"] = ds(doc, "model")
+				vals["color"] = ds(doc, "color")
+				vals["vin"] = ds(doc, "vin")
+				passID := di(doc, "rfid_pass_id")
+				if passID == 0 {
+					passID = di(pass, "id")
+				}
+				vals["rfid_pass_id"] = strconv.FormatInt(passID, 10)
+				vals["id"] = strconv.Itoa(id)
+			}
 		}
 	}
 	title := "新增私人车"
@@ -426,21 +487,103 @@ func (a *Admin) PrivateVehicleSave(w http.ResponseWriter, r *http.Request) {
 		redirectList(w, r, "/admin/private-vehicles", "车牌与品牌必填", false)
 		return
 	}
-	doc := bson.M{
-		"user_id": formInt64(r.FormValue("user_id")).Int64, "plate_city": r.FormValue("plate_city"), "plate_no": r.FormValue("plate_no"),
-		"brand": r.FormValue("brand"), "model": r.FormValue("model"), "color": r.FormValue("color"), "vin": r.FormValue("vin"),
-		"rfid_pass_id": formInt64(r.FormValue("rfid_pass_id")).Int64,
-	}
-	var err error
+	uid := formInt64(r.FormValue("user_id")).Int64
+	plateCity := r.FormValue("plate_city")
+	plateNo := r.FormValue("plate_no")
+	brand := r.FormValue("brand")
+	model := r.FormValue("model")
+	color := r.FormValue("color")
+	vin := r.FormValue("vin")
+	passID := formInt64(r.FormValue("rfid_pass_id")).Int64
 	if r.FormValue("id") == "" {
-		doc["status"] = 1
-		doc["create_time"] = timefmt.Now()
-		_, err = a.DB.InsertAuto("ev_private_vehicle", "id", doc)
-	} else {
-		_, err = a.DB.Set("ev_private_vehicle", bson.M{"id": id64(r.FormValue("id"))}, doc)
+		id, err := a.DB.NextID("ev_private_vehicle")
+		if err != nil {
+			redirectList(w, r, "/admin/private-vehicles", "保存失败："+err.Error(), false)
+			return
+		}
+		pv := bson.M{
+			"id": id, "user_id": uid, "plate_city": plateCity, "plate_no": plateNo,
+			"brand": brand, "model": model, "color": color, "vin": vin,
+			"rfid_pass_id": passID, "status": 1, "create_time": timefmt.Now(),
+		}
+		res, err := a.DB.C("ev_rfid_pass").UpdateOne(a.DB.Ctx(),
+			bson.M{"id": passID, "user_id": uid, "private_vehicle": bson.M{"$exists": false}},
+			bson.M{"$set": bson.M{"private_vehicle": pv}})
+		if err != nil {
+			redirectList(w, r, "/admin/private-vehicles", "保存失败："+err.Error(), false)
+			return
+		}
+		if res.MatchedCount == 0 {
+			redirectList(w, r, "/admin/private-vehicles", "通行证不存在或已绑定", false)
+			return
+		}
+		redirectList(w, r, "/admin/private-vehicles", "保存成功", true)
+		return
 	}
+	if a.one("sys_user", bson.M{"user_id": uid}) == nil {
+		redirectList(w, r, "/admin/private-vehicles", "保存失败：用户不存在", false)
+		return
+	}
+	id := id64(r.FormValue("id"))
+	oldPass := a.one("ev_rfid_pass", bson.M{"private_vehicle.id": id})
+	if oldPass == nil {
+		redirectList(w, r, "/admin/private-vehicles", "保存失败：记录不存在", false)
+		return
+	}
+	oldPassID := di(oldPass, "id")
+	oldPv := store.Sub(oldPass, "private_vehicle")
+	if passID == 0 {
+		passID = oldPassID
+	}
+	if passID != oldPassID {
+		pv := bson.M{
+			"id": id, "user_id": uid, "plate_city": plateCity, "plate_no": plateNo,
+			"brand": brand, "model": model, "color": color, "vin": vin,
+			"rfid_pass_id": passID, "status": int64(1), "create_time": timefmt.Now(),
+		}
+		if oldPv != nil {
+			if store.Has(oldPv, "status") {
+				pv["status"] = di(oldPv, "status")
+			}
+			if store.Has(oldPv, "create_time") {
+				pv["create_time"] = oldPv["create_time"]
+			}
+		}
+		res, err := a.DB.C("ev_rfid_pass").UpdateOne(a.DB.Ctx(),
+			bson.M{"id": passID, "private_vehicle": bson.M{"$exists": false}},
+			bson.M{"$set": bson.M{"private_vehicle": pv, "user_id": uid}})
+		if err != nil {
+			redirectList(w, r, "/admin/private-vehicles", "保存失败："+err.Error(), false)
+			return
+		}
+		if res.MatchedCount == 0 {
+			redirectList(w, r, "/admin/private-vehicles", "通行证已绑定车辆", false)
+			return
+		}
+		if _, err = a.DB.C("ev_rfid_pass").UpdateOne(a.DB.Ctx(),
+			bson.M{"id": oldPassID},
+			bson.M{"$unset": bson.M{"private_vehicle": ""}}); err != nil {
+			redirectList(w, r, "/admin/private-vehicles", "保存失败："+err.Error(), false)
+			return
+		}
+		redirectList(w, r, "/admin/private-vehicles", "保存成功", true)
+		return
+	}
+	res, err := a.DB.C("ev_rfid_pass").UpdateOne(a.DB.Ctx(),
+		bson.M{"private_vehicle.id": id},
+		bson.M{"$set": bson.M{
+			"user_id":                 uid,
+			"private_vehicle.user_id": uid, "private_vehicle.plate_city": plateCity,
+			"private_vehicle.plate_no": plateNo, "private_vehicle.brand": brand,
+			"private_vehicle.model": model, "private_vehicle.color": color, "private_vehicle.vin": vin,
+			"private_vehicle.rfid_pass_id": passID,
+		}})
 	if err != nil {
 		redirectList(w, r, "/admin/private-vehicles", "保存失败："+err.Error(), false)
+		return
+	}
+	if res.MatchedCount == 0 {
+		redirectList(w, r, "/admin/private-vehicles", "保存失败：记录不存在", false)
 		return
 	}
 	redirectList(w, r, "/admin/private-vehicles", "保存成功", true)
@@ -451,7 +594,17 @@ func (a *Admin) PrivateVehicleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_private_vehicle", bson.M{"id": id64(r.FormValue("id"))})
+	res, err := a.DB.C("ev_rfid_pass").UpdateOne(a.DB.Ctx(),
+		bson.M{"private_vehicle.id": id64(r.FormValue("id"))},
+		bson.M{"$unset": bson.M{"private_vehicle": ""}})
+	if err != nil {
+		redirectList(w, r, "/admin/private-vehicles", "删除失败："+err.Error(), false)
+		return
+	}
+	if res.MatchedCount == 0 {
+		redirectList(w, r, "/admin/private-vehicles", "记录不存在", false)
+		return
+	}
 	redirectList(w, r, "/admin/private-vehicles", "已删除", true)
 }
 
@@ -492,7 +645,18 @@ func (a *Admin) CampusDelete(w http.ResponseWriter, r *http.Request) {
 		redirectList(w, r, "/admin/campuses", "该校区仍有车辆/站点/用户，无法删除", false)
 		return
 	}
-	_, _ = a.DB.DeleteOne("ev_campus", bson.M{"id": id})
+	if cfg := a.one("ev_config", bson.M{"_id": "speed_periods"}); cfg != nil {
+		for _, p := range store.SubList(cfg, "periods") {
+			if di(p, "campus_id") == id {
+				redirectList(w, r, "/admin/campuses", "该校区仍有限速时段，无法删除", false)
+				return
+			}
+		}
+	}
+	if _, err := a.DB.DeleteOne("ev_campus", bson.M{"id": id}); err != nil {
+		redirectList(w, r, "/admin/campuses", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/campuses", "已删除", true)
 }
 
@@ -500,15 +664,21 @@ func (a *Admin) SpeedPeriodForm(w http.ResponseWriter, r *http.Request) {
 	id := formInt(r.URL.Query().Get("id"), 0)
 	vals := map[string]string{"days_of_week": "1,2,3,4,5", "max_speed": "20", "enabled": "1"}
 	if id > 0 {
-		if doc := a.one("ev_speed_period", bson.M{"id": int64(id)}); doc != nil {
-			vals["name"] = ds(doc, "name")
-			vals["days_of_week"] = ds(doc, "days_of_week")
-			vals["max_speed"] = strconv.FormatInt(di(doc, "max_speed"), 10)
-			vals["enabled"] = strconv.FormatInt(di(doc, "enabled"), 10)
-			vals["campus_id"] = idStr(doc, "campus_id")
-			vals["start_time"] = docClock(doc, "start_time")
-			vals["end_time"] = docClock(doc, "end_time")
-			vals["id"] = strconv.Itoa(id)
+		if cfg := a.one("ev_config", bson.M{"_id": "speed_periods"}); cfg != nil {
+			for _, doc := range store.SubList(cfg, "periods") {
+				if di(doc, "id") != int64(id) {
+					continue
+				}
+				vals["name"] = ds(doc, "name")
+				vals["days_of_week"] = ds(doc, "days_of_week")
+				vals["max_speed"] = strconv.FormatInt(di(doc, "max_speed"), 10)
+				vals["enabled"] = strconv.FormatInt(di(doc, "enabled"), 10)
+				vals["campus_id"] = idStr(doc, "campus_id")
+				vals["start_time"] = docClock(doc, "start_time")
+				vals["end_time"] = docClock(doc, "end_time")
+				vals["id"] = strconv.Itoa(id)
+				break
+			}
 		}
 	}
 	campusOpts := []SelectOption{{"", "全部校区"}}
@@ -584,29 +754,45 @@ func (a *Admin) WalletAdjust(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unlock()
 	err := a.DB.WithTxn(func(ctx mongo.SessionContext) error {
-		var wallet bson.M
-		if e := a.DB.C("ev_wallet").FindOne(ctx, bson.M{"user_id": uid.Int64}).Decode(&wallet); e != nil {
+		now := time.Now().In(time.Local)
+		col := a.DB.C("sys_user")
+		if _, e := col.UpdateOne(ctx,
+			bson.M{"user_id": uid.Int64, "wallet": bson.M{"$exists": false}},
+			bson.M{"$set": bson.M{"wallet": bson.M{"balance": 0.0, "updated_at": now}}}); e != nil {
 			return e
 		}
-		before := df(wallet, "balance")
-		after := biz.Round2(before + amount)
-		if after < 0 {
-			return fmt.Errorf("余额不足，无法扣减")
+		filter := bson.M{"user_id": uid.Int64}
+		if amount < 0 {
+			filter["wallet.balance"] = bson.M{"$gte": -amount}
 		}
-		now := time.Now().In(time.Local)
+		var afterDoc bson.M
+		e := col.FindOneAndUpdate(ctx, filter,
+			bson.M{
+				"$inc": bson.M{"wallet.balance": amount},
+				"$set": bson.M{"wallet.updated_at": now},
+			},
+			options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&afterDoc)
+		if e != nil {
+			if e == mongo.ErrNoDocuments {
+				if amount < 0 {
+					return fmt.Errorf("余额不足，无法扣减")
+				}
+				return fmt.Errorf("用户不存在")
+			}
+			return e
+		}
+		after := biz.Round2(store.SubFloat(afterDoc, "wallet", "balance"))
+		before := biz.Round2(after - amount)
 		id, e := a.DB.NextID("ev_wallet_txn")
 		if e != nil {
 			return e
 		}
-		if _, e = a.DB.C("ev_wallet_txn").InsertOne(ctx, bson.M{
+		txn := bson.M{
 			"_id": id, "id": id, "txn_no": fmt.Sprintf("WA%d", now.UnixNano()), "user_id": uid.Int64, "txn_type": 4,
 			"amount": amount, "balance_before": before, "balance_after": after, "channel": "ADMIN",
 			"remark": r.FormValue("remark"), "create_time": now,
-		}); e != nil {
-			return e
 		}
-		_, e = a.DB.C("ev_wallet").UpdateOne(ctx, bson.M{"user_id": uid.Int64}, bson.M{"$set": bson.M{"balance": after, "updated_at": now}})
-		return e
+		return a.DB.InsertCtx(ctx, "ev_wallet_txn", txn)
 	})
 	if err != nil {
 		redirectList(w, r, "/admin/wallet", "调整失败："+err.Error(), false)
@@ -620,7 +806,17 @@ func (a *Admin) RealnameDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_realname", bson.M{"id": id64(r.FormValue("id"))})
+	res, err := a.DB.C("sys_user").UpdateOne(a.DB.Ctx(),
+		bson.M{"realname.id": id64(r.FormValue("id"))},
+		bson.M{"$unset": bson.M{"realname": ""}})
+	if err != nil {
+		redirectList(w, r, "/admin/realname", "删除失败："+err.Error(), false)
+		return
+	}
+	if res.MatchedCount == 0 {
+		redirectList(w, r, "/admin/realname", "记录不存在", false)
+		return
+	}
 	redirectList(w, r, "/admin/realname", "已删除", true)
 }
 
@@ -629,7 +825,17 @@ func (a *Admin) LicenseDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_driver_license", bson.M{"id": id64(r.FormValue("id"))})
+	res, err := a.DB.C("sys_user").UpdateOne(a.DB.Ctx(),
+		bson.M{"driver_license.id": id64(r.FormValue("id"))},
+		bson.M{"$unset": bson.M{"driver_license": ""}})
+	if err != nil {
+		redirectList(w, r, "/admin/license", "删除失败："+err.Error(), false)
+		return
+	}
+	if res.MatchedCount == 0 {
+		redirectList(w, r, "/admin/license", "记录不存在", false)
+		return
+	}
 	redirectList(w, r, "/admin/license", "已删除", true)
 }
 
@@ -649,7 +855,7 @@ func (a *Admin) CityList(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/cities/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/cities/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells: []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "code")), h(ds(doc, "name")), h(ds(doc, "province"))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "code")), h(ds(doc, "name")), h(ds(doc, "province"))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -704,7 +910,10 @@ func (a *Admin) CityDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_city", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_city", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/cities", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/cities", "已删除", true)
 }
 
@@ -779,6 +988,9 @@ func (a *Admin) WeatherSave(w http.ResponseWriter, r *http.Request) {
 	}
 	var err error
 	if r.FormValue("id") == "" {
+		if t, e := time.ParseInLocation("2006-01-02", date, time.Local); e == nil {
+			doc["expire_at"] = t.AddDate(0, 0, 365)
+		}
 		_, err = a.DB.InsertAuto("ev_weather", "id", doc)
 	} else {
 		_, err = a.DB.Set("ev_weather", bson.M{"id": id64(r.FormValue("id"))}, doc)
@@ -795,7 +1007,10 @@ func (a *Admin) WeatherDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_weather", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_weather", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/weather", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/weather", "已删除", true)
 }
 
@@ -869,6 +1084,7 @@ func (a *Admin) HomePileSave(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if r.FormValue("id") == "" {
 		doc["create_time"] = timefmt.Now()
+		doc["shares"] = []bson.M{}
 		_, err = a.DB.InsertAuto("ev_home_pile", "id", doc)
 	} else {
 		_, err = a.DB.Set("ev_home_pile", bson.M{"id": id64(r.FormValue("id"))}, doc)
@@ -885,6 +1101,9 @@ func (a *Admin) HomePileDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, _ = a.DB.DeleteOne("ev_home_pile", bson.M{"id": id64(r.FormValue("id"))})
+	if _, err := a.DB.DeleteOne("ev_home_pile", bson.M{"id": id64(r.FormValue("id"))}); err != nil {
+		redirectList(w, r, "/admin/home-piles", "删除失败："+err.Error(), false)
+		return
+	}
 	redirectList(w, r, "/admin/home-piles", "已删除", true)
 }

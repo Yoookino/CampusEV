@@ -40,15 +40,16 @@ func (a *API) RealnameMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	biz.ProcessPendingAutoReviews(a.DB, uid)
-	doc, found := a.one("ev_realname", bson.M{"user_id": uid})
-	if !found {
+	user, _ := a.one("sys_user", bson.M{"user_id": uid})
+	doc := store.Sub(user, "realname")
+	if doc == nil {
 		response.OK(w, "", nil)
 		return
 	}
 	status := int(store.Int64(doc, "status"))
 	response.OK(w, "", map[string]any{
 		"id": store.Int64(doc, "id"), "idType": store.Int64(doc, "id_type"), "realName": store.Str(doc, "real_name"),
-		"idNumber": biz.MaskIDNumber(store.Str(doc, "id_number")),
+		"idNumber":   biz.MaskIDNumber(store.Str(doc, "id_number")),
 		"idFrontImg": store.Str(doc, "id_front_img"), "idBackImg": store.Str(doc, "id_back_img"),
 		"studentNo": store.Str(doc, "student_no"), "schoolId": store.Int64(doc, "school_id"), "campusId": store.Int64(doc, "campus_id"),
 		"studentCardImg": store.Str(doc, "student_card_img"), "status": biz.RealNameAPIStatus(a.DB, uid),
@@ -85,7 +86,9 @@ func (a *API) RealnameSubmit(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "请填写必填信息")
 		return
 	}
-	existing, has := a.one("ev_realname", bson.M{"user_id": uid})
+	user, _ := a.one("sys_user", bson.M{"user_id": uid})
+	existing := store.Sub(user, "realname")
+	has := existing != nil
 	if has {
 		status := store.Int64(existing, "status")
 		if status == 1 {
@@ -97,33 +100,39 @@ func (a *API) RealnameSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if a.count("ev_realname", bson.M{
-		"user_id": bson.M{"$ne": uid}, "status": bson.M{"$ne": 2},
-		"$or":     []bson.M{{"id_number": body.IDNumber}, {"student_no": body.StudentNo}},
+	if a.count("sys_user", bson.M{
+		"user_id": bson.M{"$ne": uid}, "realname.status": bson.M{"$ne": 2},
+		"$or": []bson.M{{"realname.id_number": body.IDNumber}, {"realname.student_no": body.StudentNo}},
 	}) > 0 {
 		response.BizErr(w, "该证件或学号已被其他账号绑定")
 		return
 	}
 	now := time.Now().In(time.Local)
-	fields := bson.M{
-		"id_type": body.IDType, "real_name": body.RealName, "id_number": body.IDNumber,
+	var id int64
+	var createTime time.Time = now
+	if has && store.Has(existing, "id") {
+		id = store.Int64(existing, "id")
+	}
+	if id == 0 {
+		id, _ = a.DB.NextID("ev_realname")
+	}
+	if has {
+		if ct, ok := store.TimeVal(existing, "create_time"); ok {
+			createTime = ct
+		}
+	}
+	subdoc := bson.M{
+		"id": id, "id_type": body.IDType, "real_name": body.RealName, "id_number": body.IDNumber,
 		"id_front_img": body.IDFrontImg, "id_back_img": body.IDBackImg, "student_no": body.StudentNo,
 		"school_id": body.SchoolID, "campus_id": body.CampusID, "student_card_img": body.StudentCardImg,
-		"status": 0, "reject_reason": "", "create_time": now, "update_time": now,
+		"status": 0, "reject_reason": "", "reviewer": "", "reviewed_at": nil,
+		"create_time": createTime, "update_time": now,
 	}
-	if !has {
-		fields["user_id"] = uid
-		id, err := a.DB.InsertAuto("ev_realname", "id", fields)
-		if err != nil {
-			response.BizErr(w, "提交失败")
-			return
-		}
-		response.OK(w, "", map[string]any{"id": id, "status": 0})
+	if _, err := a.DB.Set("sys_user", bson.M{"user_id": uid}, bson.M{"realname": subdoc}); err != nil {
+		response.BizErr(w, "提交失败")
 		return
 	}
-	_, _ = a.DB.Set("ev_realname", bson.M{"user_id": uid}, fields)
-	doc, _ := a.one("ev_realname", bson.M{"user_id": uid})
-	response.OK(w, "", map[string]any{"id": store.Int64(doc, "id"), "status": 0})
+	response.OK(w, "", map[string]any{"id": id, "status": 0})
 }
 
 func (a *API) LicenseMe(w http.ResponseWriter, r *http.Request) {
@@ -132,12 +141,12 @@ func (a *API) LicenseMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	biz.ProcessPendingAutoReviews(a.DB, uid)
-	docs, err := a.DB.Find("ev_driver_license", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 1)
-	if err != nil || len(docs) == 0 {
+	user, _ := a.one("sys_user", bson.M{"user_id": uid})
+	doc := store.Sub(user, "driver_license")
+	if doc == nil {
 		response.OK(w, "", nil)
 		return
 	}
-	doc := docs[0]
 	status := int(store.Int64(doc, "status"))
 	response.OK(w, "", map[string]any{
 		"id": store.Int64(doc, "id"), "licenseNo": store.Str(doc, "license_no"), "licenseClass": store.Str(doc, "license_class"),
@@ -184,8 +193,8 @@ func (a *API) LicenseSubmit(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "有效期无效")
 		return
 	}
-	docs, _ := a.DB.Find("ev_driver_license", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 1)
-	if len(docs) > 0 && store.Int64(docs[0], "status") == 0 {
+	user, _ := a.one("sys_user", bson.M{"user_id": uid})
+	if dl := store.Sub(user, "driver_license"); dl != nil && store.Int64(dl, "status") == 0 {
 		response.BizErr(w, "审核中，请稍候")
 		return
 	}
@@ -198,12 +207,18 @@ func (a *API) LicenseSubmit(w http.ResponseWriter, r *http.Request) {
 			vf = body.ValidFrom
 		}
 	}
-	id, err := a.DB.InsertAuto("ev_driver_license", "id", bson.M{
-		"user_id": uid, "license_no": body.LicenseNo, "license_class": class,
-		"valid_from": vf, "valid_until": vu, "image_path": body.ImagePath, "status": 0,
-		"create_time": now, "update_time": now,
-	})
+	id, err := a.DB.NextID("ev_driver_license")
 	if err != nil {
+		response.BizErr(w, "提交失败")
+		return
+	}
+	subdoc := bson.M{
+		"id": id, "license_no": body.LicenseNo, "license_class": class,
+		"valid_from": vf, "valid_until": vu, "image_path": body.ImagePath, "status": 0,
+		"reject_reason": "", "reviewer": "", "reviewed_at": nil,
+		"create_time": now, "update_time": now,
+	}
+	if _, err := a.DB.Set("sys_user", bson.M{"user_id": uid}, bson.M{"driver_license": subdoc}); err != nil {
 		response.BizErr(w, "提交失败")
 		return
 	}

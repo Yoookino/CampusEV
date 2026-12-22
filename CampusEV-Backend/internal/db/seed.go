@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"sort"
 	"time"
 
 	"campus-ev/internal/biz"
@@ -11,6 +12,7 @@ import (
 	"campus-ev/internal/store"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo/options"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -20,18 +22,27 @@ func Seed(db *store.DB) error {
 		return err
 	}
 	if n > 0 {
-		return seedSupplement(db)
+		if err := seedSupplement(db); err != nil {
+			return err
+		}
+	} else {
+		if err := seedAll(db); err != nil {
+			return err
+		}
+		if err := backfillMedia(db); err != nil {
+			return err
+		}
+		if err := seedV5(db); err != nil {
+			return err
+		}
+		if err := padCourseData(db); err != nil {
+			return err
+		}
 	}
-	if err := seedAll(db); err != nil {
+	if err := repairRefs(db); err != nil {
 		return err
 	}
-	if err := backfillMedia(db); err != nil {
-		return err
-	}
-	if err := seedV5(db); err != nil {
-		return err
-	}
-	return padCourseData(db)
+	return db.AuditRefs()
 }
 
 func seedSupplement(db *store.DB) error {
@@ -68,22 +79,56 @@ func bumpSeq(db *store.DB, coll, key string) error {
 	return db.EnsureSeq(coll, max)
 }
 
+func usageCount(db *store.DB) int64 {
+	docs, err := db.Find("ev_user_pass", bson.M{}, nil, 0, 0)
+	if err != nil {
+		return 0
+	}
+	var n int64
+	for _, d := range docs {
+		n += int64(len(store.SubList(d, "usages")))
+	}
+	return n
+}
+
 func syncCounters(db *store.DB) error {
 	pairs := [][2]string{
 		{"ev_school", "id"}, {"ev_campus", "id"}, {"sys_user", "user_id"}, {"ev_admin", "id"},
-		{"ev_station", "station_id"}, {"ev_pile", "pile_id"}, {"ev_vehicle", "car_id"},
+		{"ev_station", "station_id"}, {"ev_vehicle", "car_id"},
 		{"ev_swap_cabinet", "id"}, {"ev_battery", "battery_id"}, {"ev_battery_swap", "swap_id"},
-		{"ev_brake_rating", "id"}, {"ev_charging_order", "order_id"}, {"ev_ride_order", "ride_id"},
-		{"ev_wallet_txn", "id"}, {"ev_pass_product", "id"}, {"ev_user_pass", "id"}, {"ev_pass_usage", "id"},
+		{"ev_charging_order", "order_id"}, {"ev_ride_order", "ride_id"},
+		{"ev_wallet_txn", "id"}, {"ev_pass_product", "id"}, {"ev_user_pass", "id"},
 		{"ev_credit_log", "id"}, {"ev_credit_rule", "id"}, {"ev_learning_video", "id"}, {"ev_learning_record", "id"},
-		{"ev_realname", "id"}, {"ev_driver_license", "id"}, {"ev_rfid_pass", "id"}, {"ev_private_vehicle", "id"},
-		{"ev_rfid_access_log", "id"}, {"ev_speed_period", "id"}, {"ev_car_mileage", "mileage_id"},
-		{"ev_maintenance_station", "id"}, {"ev_maintenance_plan", "id"}, {"ev_maintenance_appointment", "id"},
+		{"ev_rfid_pass", "id"}, {"ev_rfid_access_log", "id"}, {"ev_car_mileage", "mileage_id"},
+		{"ev_maintenance_station", "id"}, {"ev_maintenance_appointment", "id"},
 		{"ev_tire_pressure", "id"}, {"ev_weather", "id"}, {"ev_city", "id"}, {"ev_sms_code", "id"},
-		{"ev_home_pile", "id"}, {"ev_home_pile_share", "id"}, {"ev_order_lock", "id"}, {"ev_fault_report", "id"},
+		{"ev_home_pile", "id"}, {"ev_order_lock", "id"}, {"ev_fault_report", "id"},
 	}
 	for _, p := range pairs {
 		if err := bumpSeq(db, p[0], p[1]); err != nil {
+			return err
+		}
+	}
+	brakeMax := maxSubDocID(db, "ev_ride_order", "brake_rating")
+	if m := maxSubDocID(db, "ev_maintenance_appointment", "brake_rating"); m > brakeMax {
+		brakeMax = m
+	}
+	embedded := []struct {
+		counter string
+		max     int64
+	}{
+		{"ev_pile", maxArrayID(db, "ev_station", "piles", "pile_id")},
+		{"ev_private_vehicle", maxSubDocID(db, "ev_rfid_pass", "private_vehicle")},
+		{"ev_realname", maxSubDocID(db, "sys_user", "realname")},
+		{"ev_driver_license", maxSubDocID(db, "sys_user", "driver_license")},
+		{"ev_brake_rating", brakeMax},
+		{"ev_speed_period", maxArrayID(db, "ev_config", "periods", "id")},
+		{"ev_maintenance_plan", maxArrayID(db, "ev_maintenance_station", "plans", "id")},
+		{"ev_home_pile_share", maxArrayID(db, "ev_home_pile", "shares", "id")},
+		{"ev_pass_usage", usageCount(db)},
+	}
+	for _, e := range embedded {
+		if err := db.EnsureSeq(e.counter, e.max); err != nil {
 			return err
 		}
 	}
@@ -121,7 +166,11 @@ func backfillActiveChargeCars(db *store.DB) error {
 		if next == 0 {
 			continue
 		}
-		_, _ = db.Set("ev_charging_order", bson.M{"order_id": store.Int64(order, "order_id"), "order_type": 1}, bson.M{"car_id": next})
+		fields := bson.M{"car_id": next}
+		if carDoc, err := db.FindOne("ev_vehicle", bson.M{"car_id": next}); err == nil {
+			fields["car"] = snapCarCharge(carDoc)
+		}
+		_, _ = db.Set("ev_charging_order", bson.M{"order_id": store.Int64(order, "order_id"), "order_type": 1}, fields)
 		_, _ = db.Set("ev_vehicle", bson.M{"car_id": next}, bson.M{"status": 3})
 		still, _ := db.Count("ev_charging_order", bson.M{"car_id": carID, "order_type": 1})
 		if still == 0 {
@@ -132,13 +181,26 @@ func backfillActiveChargeCars(db *store.DB) error {
 }
 
 func backfillEBikeScale(db *store.DB) error {
-	piles, _ := db.Find("ev_pile", bson.M{"capacity": bson.M{"$gte": 3}}, nil, 0, 0)
-	for _, p := range piles {
-		cap := 0.24
-		if store.Int64(p, "rate") == 1 {
-			cap = 0.48
+	stations, err := db.Find("ev_station", bson.M{}, nil, 0, 0)
+	if err != nil {
+		return err
+	}
+	for _, st := range stations {
+		piles := store.SubList(st, "piles")
+		changed := false
+		for _, p := range piles {
+			if store.Float(p, "capacity") >= 3 {
+				cap := 0.24
+				if store.Int64(p, "rate") == 1 {
+					cap = 0.48
+				}
+				p["capacity"] = cap
+				changed = true
+			}
 		}
-		_, _ = db.Set("ev_pile", bson.M{"pile_id": store.Int64(p, "pile_id")}, bson.M{"capacity": cap})
+		if changed {
+			_, _ = db.Set("ev_station", bson.M{"station_id": store.Int64(st, "station_id")}, bson.M{"piles": piles})
+		}
 	}
 	_, _ = db.SetMany("ev_home_pile", bson.M{"power": bson.M{"$gte": 3}}, bson.M{"power": 0.24})
 
@@ -149,7 +211,7 @@ func backfillEBikeScale(db *store.DB) error {
 	for _, r := range orders {
 		var rate int
 		var capacity, battery, price float64
-		if pile, err := db.FindOne("ev_pile", bson.M{"pile_id": store.Int64(r, "pile_id")}); err == nil {
+		if _, pile, err := store.FindPile(db, store.Int64(r, "pile_id")); err == nil {
 			rate = int(store.Int64(pile, "rate"))
 			capacity = store.Float(pile, "capacity")
 		}
@@ -242,12 +304,15 @@ func seedAll(db *store.DB) error {
 		{"阳光学院（校本部）", "福州市马尾区登龙路99号", 119.447887, 26.005046},
 		{"阳光学院（滨海校区）", "福州市长乐区古槐镇屿头村金滨路999号", 119.563298, 25.898735},
 	}
+	campusDocs := map[int64]bson.M{}
 	for i, c := range campuses {
-		if err := insertID(db, "ev_campus", "id", int64(i+1), bson.M{
+		id := int64(i + 1)
+		if err := insertID(db, "ev_campus", "id", id, bson.M{
 			"school_id": int64(1), "name": c.name, "address": c.addr, "longitude": c.lon, "latitude": c.lat, "create_time": now,
 		}); err != nil {
 			return err
 		}
+		campusDocs[id] = bson.M{"id": id, "name": c.name}
 	}
 
 	type userSpec struct {
@@ -268,17 +333,17 @@ func seedAll(db *store.DB) error {
 	}
 
 	phoneToUID := make(map[string]int64, len(users))
+	userDocs := make(map[int64]bson.M, len(users))
 	var txnID int64
 	var creditLogID int64
 	var realnameID int64
 	for i, u := range users {
 		uid := int64(i + 1)
-		if err := insertID(db, "sys_user", "user_id", uid, bson.M{
+		doc := bson.M{
 			"user_name": u.phone, "nick_name": u.nick, "phonenumber": u.phone, "password": u.pwd,
 			"avatar": media.SeedPath("avatar-default.jpg"), "email": "", "sex": "0", "status": "0",
 			"school_id": int64(1), "campus_id": u.campusID, "create_time": now,
-		}); err != nil {
-			return err
+			"campus": campusDocs[u.campusID],
 		}
 		phoneToUID[u.phone] = uid
 
@@ -287,9 +352,30 @@ func seedAll(db *store.DB) error {
 			balance = 200.0
 		}
 		balance = float64(int(balance*100+0.5)) / 100
-		if err := db.Insert("ev_wallet", bson.M{"_id": uid, "user_id": uid, "balance": balance, "updated_at": now}); err != nil {
+		doc["wallet"] = bson.M{"balance": balance, "updated_at": now}
+
+		score := 100
+		if u.phone == "13800000001" {
+			score = 55
+		} else if u.phone == "13800000003" {
+			score = 35
+		}
+		doc["credit"] = bson.M{"score": score, "academic_year": academicYear, "updated_at": now}
+
+		if u.phone == "13800000003" {
+			realnameID++
+			doc["realname"] = bson.M{
+				"id": realnameID, "id_type": 1, "real_name": u.nick, "id_number": "350102200001011235", "student_no": "20260003",
+				"school_id": int64(1), "campus_id": int64(2), "status": 1, "reviewer": "种子数据",
+				"reviewed_at": now, "create_time": now, "update_time": now,
+				"id_front_img": "", "id_back_img": "", "student_card_img": "", "reject_reason": "",
+			}
+		}
+		if err := insertID(db, "sys_user", "user_id", uid, doc); err != nil {
 			return err
 		}
+		userDocs[uid] = bson.M{"user_id": uid, "nick_name": u.nick, "phonenumber": u.phone}
+
 		txnID++
 		if err := insertID(db, "ev_wallet_txn", "id", txnID, bson.M{
 			"txn_no": fmt.Sprintf("TXNINIT%d", uid), "user_id": uid, "txn_type": 1, "amount": balance,
@@ -299,15 +385,6 @@ func seedAll(db *store.DB) error {
 			return err
 		}
 
-		score := 100
-		if u.phone == "13800000001" {
-			score = 55
-		} else if u.phone == "13800000003" {
-			score = 35
-		}
-		if err := db.Insert("ev_credit_account", bson.M{"_id": uid, "user_id": uid, "score": score, "academic_year": academicYear, "updated_at": now}); err != nil {
-			return err
-		}
 		if u.phone == "13800000001" {
 			creditLogID++
 			if err := insertID(db, "ev_credit_log", "id", creditLogID, bson.M{
@@ -325,16 +402,8 @@ func seedAll(db *store.DB) error {
 			}); err != nil {
 				return err
 			}
-			realnameID++
-			if err := insertID(db, "ev_realname", "id", realnameID, bson.M{
-				"user_id": uid, "id_type": 1, "real_name": u.nick, "id_number": "350102200001011235", "student_no": "20260003",
-				"school_id": int64(1), "campus_id": int64(2), "status": 1, "reviewer": "种子数据",
-				"reviewed_at": now, "create_time": now, "update_time": now,
-				"id_front_img": "", "id_back_img": "", "student_card_img": "", "reject_reason": "",
-			}); err != nil {
-				return err
-			}
 		}
+		userDocs[uid] = bson.M{"user_id": uid, "nick_name": u.nick, "phonenumber": u.phone}
 	}
 
 	if err := insertID(db, "ev_admin", "id", 1, bson.M{"username": "admin", "password": string(adminHash), "nickname": "系统管理员", "create_time": now}); err != nil {
@@ -406,24 +475,32 @@ func seedAll(db *store.DB) error {
 		}
 	}
 
-	if err := insertID(db, "ev_speed_period", "id", 1, bson.M{
-		"campus_id": nil, "name": "下课时段（上午）", "days_of_week": "1,2,3,4,5",
-		"start_time": "11:40:00", "end_time": "12:10:00", "max_speed": 20, "enabled": 1, "create_time": now,
-	}); err != nil {
-		return err
+	periods := []bson.M{
+		{
+			"id": int64(1), "campus_id": nil, "name": "下课时段（上午）", "days_of_week": "1,2,3,4,5",
+			"start_time": "11:40:00", "end_time": "12:10:00", "max_speed": 20, "enabled": 1, "create_time": now,
+		},
+		{
+			"id": int64(2), "campus_id": nil, "name": "下课时段（傍晚）", "days_of_week": "1,2,3,4,5",
+			"start_time": "17:20:00", "end_time": "17:50:00", "max_speed": 20, "enabled": 1, "create_time": now,
+		},
 	}
-	if err := insertID(db, "ev_speed_period", "id", 2, bson.M{
-		"campus_id": nil, "name": "下课时段（傍晚）", "days_of_week": "1,2,3,4,5",
-		"start_time": "17:20:00", "end_time": "17:50:00", "max_speed": 20, "enabled": 1, "create_time": now,
-	}); err != nil {
+	if _, err := db.C("ev_config").UpdateOne(db.Ctx(), bson.M{"_id": "speed_periods"},
+		bson.M{"$set": bson.M{"periods": periods}}, options.Update().SetUpsert(true)); err != nil {
 		return err
 	}
 
 	uid1 := phoneToUID["13812340721"]
 	uidZhang := phoneToUID["13800000001"]
+	uid2 := phoneToUID["13800000001"]
 	if err := insertID(db, "ev_rfid_pass", "id", 1, bson.M{
 		"pass_no": "E2A1B3C4D5", "user_id": uid1, "status": 1, "remark": "",
 		"issued_at": now, "create_time": now, "update_time": now,
+		"private_vehicle": bson.M{
+			"id": int64(1), "user_id": uid1, "plate_city": "福州", "plate_no": "A10001",
+			"brand": "雅迪", "model": "冠能 T7", "color": "白", "vin": "VINSEED0001",
+			"rfid_pass_id": int64(1), "status": 1, "create_time": now,
+		},
 	}); err != nil {
 		return err
 	}
@@ -440,6 +517,11 @@ func seedAll(db *store.DB) error {
 	if err := insertID(db, "ev_rfid_pass", "id", 2, bson.M{
 		"pass_no": "A1B2C3D4", "user_id": uidZhang, "status": 0, "remark": "待审核申请",
 		"issued_at": nil, "create_time": now, "update_time": now,
+		"private_vehicle": bson.M{
+			"id": int64(2), "user_id": uidZhang, "plate_city": "福州", "plate_no": "A10002",
+			"brand": "爱玛", "model": "爱玛 N110", "color": "黑", "vin": "VINSEED0002",
+			"rfid_pass_id": int64(2), "status": 0, "create_time": now,
+		},
 	}); err != nil {
 		return err
 	}
@@ -456,24 +538,21 @@ func seedAll(db *store.DB) error {
 	}
 	stationIDs := make([]int64, 0, 4)
 	stationCampus := make([]int64, 0, 4)
-	for i, s := range stations {
-		id := int64(i + 1)
-		if err := insertID(db, "ev_station", "station_id", id, bson.M{
-			"station_name": s.name, "address": s.addr, "longitude": s.lon, "latitude": s.lat,
-			"electricity_price": s.price, "pic_path": media.StationImage(s.name), "status": "0",
-			"campus_id": s.campusID, "covered": 0, "create_time": now,
-		}); err != nil {
-			return err
-		}
-		stationIDs = append(stationIDs, id)
-		stationCampus = append(stationCampus, s.campusID)
-	}
-
+	stationDocs := map[int64]bson.M{}
+	pileDocs := map[int64]bson.M{}
 	states := []int{3, 3, 3, 2, 2, 2, 2, 5, 5, 1}
 	pileCounts := []int{12, 10, 10, 10}
 	pileIdx := 0
 	var pileID int64
-	for si, sid := range stationIDs {
+	for si, s := range stations {
+		sid := int64(si + 1)
+		doc := bson.M{
+			"station_name": s.name, "address": s.addr, "longitude": s.lon, "latitude": s.lat,
+			"electricity_price": s.price, "pic_path": media.StationImage(s.name), "status": "0",
+			"campus_id": s.campusID, "covered": 0, "create_time": now,
+			"campus": campusDocs[s.campusID],
+		}
+		piles := make([]bson.M, 0, pileCounts[si])
 		for j := 1; j <= pileCounts[si]; j++ {
 			pileIdx++
 			pileID++
@@ -490,14 +569,22 @@ func seedAll(db *store.DB) error {
 			if j%4 == 0 {
 				volt = 2
 			}
-			if err := insertID(db, "ev_pile", "pile_id", pileID, bson.M{
-				"station_id": sid, "pile_name": fmt.Sprintf("%d号充电桩", j), "pile_no": fmt.Sprintf("CD-%c%03d", 'A'+si, j),
-				"pile_type": ptype, "pile_state": st, "voltage": volt, "rate": rate, "capacity": biz.PilePowerKW(rate, 0),
-				"addr": stations[si].addr, "franchisees": "校园能源", "license_tag": "", "create_time": now,
-			}); err != nil {
-				return err
+			p := bson.M{
+				"pile_id": pileID, "station_id": sid, "pile_name": fmt.Sprintf("%d号充电桩", j),
+				"pile_no": fmt.Sprintf("CD-%c%03d", 'A'+si, j), "pile_type": ptype, "pile_state": st,
+				"voltage": volt, "rate": rate, "capacity": biz.PilePowerKW(rate, 0),
+				"addr": s.addr, "franchisees": "校园能源", "license_tag": "", "create_time": now,
 			}
+			piles = append(piles, p)
+			pileDocs[pileID] = p
 		}
+		doc["piles"] = piles
+		if err := insertID(db, "ev_station", "station_id", sid, doc); err != nil {
+			return err
+		}
+		stationDocs[sid] = doc
+		stationIDs = append(stationIDs, sid)
+		stationCampus = append(stationCampus, s.campusID)
 	}
 
 	brands := []struct{ brand, model string }{
@@ -517,6 +604,7 @@ func seedAll(db *store.DB) error {
 	}
 
 	carIDs := make([]int64, 0, 60)
+	carDocs := map[int64]bson.M{}
 	for i := 1; i <= 60; i++ {
 		b := brands[i%len(brands)]
 		campusID := int64(1)
@@ -588,22 +676,36 @@ func seedAll(db *store.DB) error {
 			lon += float64(i%5-2) * 0.00042
 			lat += float64(i%7-3) * 0.00031
 		}
+		var stationSnap any
+		if curStation != nil {
+			stationSnap = snapStationVehicle(stationDocs[curStation.(int64)])
+		}
+		health := bson.M{
+			"score": 80, "label": "良好", "tire_score": 90, "battery_score": 80,
+			"brake_score": 80, "battery_soc": 80, "battery_health": 100, "battery_status": 0,
+			"tire_warning": 0, "brake_count": 0, "offline": false, "offline_reason": "",
+			"updated_at": now,
+		}
 		cid := int64(i)
-		if err := insertID(db, "ev_vehicle", "car_id", cid, bson.M{
+		doc := bson.M{
 			"car_name": b.brand, "car_models": b.model, "license_tag": licenseTag, "frame_number": fmt.Sprintf("FN%08d", i),
 			"total_power": 400 + rng.Intn(800), "total_torque": 80 + rng.Intn(40), "battery_capacity": 1.0 + float64(rng.Intn(10))/10,
 			"battery_brand": "宁德", "consume_electricity": 1.2, "standard_total_mileage": 60 + rng.Intn(60),
 			"drive_type": "后轮驱动", "conductor": 1700 + rng.Intn(200), "wheelbase": 1200 + rng.Intn(100),
 			"curb_weight": 55 + rng.Intn(15), "trunk_volume": 20, "the_brand_of_the_vehicle": b.brand,
 			"unique_identification_of_the_vehicle": fmt.Sprintf("UID-%d", i),
-			"image_paths": []string{media.BrandImage(b.brand)}, "status": status, "current_station_id": curStation,
+			"image_paths":                          []string{media.BrandImage(b.brand)}, "status": status, "current_station_id": curStation,
 			"longitude": lon, "latitude": lat, "campus_id": campusID, "plate_city": "福州", "plate_nature": plateNature,
 			"monthly_rent_price": rentPrice, "condition_label": condLabel, "owner_user_id": owner, "remark": "",
-			"rent_user_id": nil, "rent_expire_time": nil, "health_score": 80, "health_label": "良好",
-			"brake_score": 80, "battery_soc": 80, "create_time": now, "update_time": now,
-		}); err != nil {
+			"rent_user_id": nil, "rent_expire_time": nil,
+			"campus": campusDocs[campusID], "station": stationSnap, "health": health,
+			"create_time": now, "update_time": now,
+		}
+		doc["search_terms"] = store.VehicleSearchTerms(doc)
+		if err := insertID(db, "ev_vehicle", "car_id", cid, doc); err != nil {
 			return err
 		}
+		carDocs[cid] = doc
 		carIDs = append(carIDs, cid)
 	}
 
@@ -623,6 +725,7 @@ func seedAll(db *store.DB) error {
 		}
 	}
 
+	batteryDocs := map[int64]bson.M{}
 	for i := 1; i <= 30; i++ {
 		st := 1 + i%4
 		var vid, sid any
@@ -632,31 +735,50 @@ func seedAll(db *store.DB) error {
 		if st == 3 {
 			sid = stationIDs[i%4]
 		}
-		if err := insertID(db, "ev_battery", "battery_id", int64(i), bson.M{
+		doc := bson.M{
 			"battery_no": fmt.Sprintf("BAT-%04d", i), "capacity": 1.5, "soc": 40 + rng.Intn(60), "health": 100,
 			"status": st, "vehicle_id": vid, "station_id": sid, "cabinet_id": nil,
-		}); err != nil {
+		}
+		if err := insertID(db, "ev_battery", "battery_id", int64(i), doc); err != nil {
 			return err
 		}
+		batteryDocs[int64(i)] = doc
 	}
 
-	uid2 := phoneToUID["13800000001"]
 	for i := 1; i <= 20; i++ {
 		uid := uid1
 		if i%2 == 0 {
 			uid = uid2
 		}
+		car := carIDs[i%len(carIDs)]
+		sid := stationIDs[i%4]
+		oldB := batteryDocs[int64(i)]
+		newB := batteryDocs[int64(i+1)]
 		if err := insertID(db, "ev_battery_swap", "swap_id", int64(i), bson.M{
-			"swap_no": fmt.Sprintf("SW%06d", i), "user_id": uid, "vehicle_id": carIDs[i%len(carIDs)],
-			"old_battery_id": int64(i), "new_battery_id": int64(i + 1), "station_id": stationIDs[i%4],
+			"swap_no": fmt.Sprintf("SW%06d", i), "user_id": uid, "vehicle_id": car,
+			"old_battery_id": int64(i), "new_battery_id": int64(i + 1), "station_id": sid,
 			"cabinet_id": nil, "amount": 0.0, "payment_method": "", "status": 1,
-			"swap_time": now.Add(-time.Duration(i) * 24 * time.Hour),
+			"swap_time":   now.Add(-time.Duration(i) * 24 * time.Hour),
+			"user":        snapUser(userDocs[uid]),
+			"car":         snapCarBrief(carDocs[car]),
+			"station":     snapStationBrief(stationDocs[sid]),
+			"cabinet":     nil,
+			"old_battery": snapBattery(oldB),
+			"new_battery": snapBattery(newB),
 		}); err != nil {
 			return err
 		}
 	}
 
-	idlePiles, _ := db.Find("ev_pile", bson.M{"pile_state": 3}, bson.D{{Key: "pile_id", Value: 1}}, 0, 5)
+	var idlePiles []bson.M
+	for _, p := range pileDocs {
+		if store.Int64(p, "pile_state") == 3 {
+			idlePiles = append(idlePiles, p)
+		}
+	}
+	sort.Slice(idlePiles, func(i, j int) bool {
+		return store.Int64(idlePiles[i], "pile_id") < store.Int64(idlePiles[j], "pile_id")
+	})
 	var orderID int64
 	for k := 0; k < 2 && k < len(idlePiles); k++ {
 		pp := idlePiles[k]
@@ -672,19 +794,30 @@ func seedAll(db *store.DB) error {
 				break
 			}
 		}
+		carDoc := carDocs[car]
+		if carDoc == nil {
+			carDoc, _ = db.FindOne("ev_vehicle", bson.M{"car_id": car})
+		}
+		pid := store.Int64(pp, "pile_id")
+		sid := store.Int64(pp, "station_id")
 		bt := now.Add(-30 * time.Minute)
 		orderID++
 		if err := insertID(db, "ev_charging_order", "order_id", orderID, bson.M{
 			"order_no": fmt.Sprintf("CO%s%03d", now.Format("20060102"), k+1), "user_id": uidPick, "car_id": car,
-			"station_id": store.Int64(pp, "station_id"), "pile_id": store.Int64(pp, "pile_id"), "order_type": 1,
+			"station_id": sid, "pile_id": pid, "order_type": 1,
 			"charged_quantity": 0.0, "charging_duration": 0.0, "estimated_remaining_duration": 0.0,
 			"electricity_cost": 0.0, "service_fee": 0.0, "total_amount": 0.0, "payment_amount": 0.0,
 			"payment_method": "", "begin_time": bt, "end_time": nil, "payment_time": nil, "cancel_time": nil,
 			"cancel_reason": "", "create_time": bt,
+			"user":    snapUser(userDocs[uidPick]),
+			"car":     snapCarCharge(carDoc),
+			"station": snapStationCharge(stationDocs[sid]),
+			"pile":    snapPile(pp),
 		}); err != nil {
 			return err
 		}
-		_, _ = db.Set("ev_pile", bson.M{"pile_id": store.Int64(pp, "pile_id")}, bson.M{"pile_state": 2})
+		_, _ = store.SetPileState(db, pid, 2)
+		pp["pile_state"] = 2
 		_, _ = db.Set("ev_vehicle", bson.M{"car_id": car}, bson.M{"status": 3})
 	}
 
@@ -693,10 +826,10 @@ func seedAll(db *store.DB) error {
 		if i < 3 {
 			ot = 2
 		}
-		pile, err := db.FindOne("ev_pile", bson.M{"pile_id": int64(i%42 + 1)})
-		var pid, sid int64 = 1, stationIDs[0]
-		if err == nil {
-			pid = store.Int64(pile, "pile_id")
+		pid := int64(i%42 + 1)
+		pile := pileDocs[pid]
+		var sid int64 = stationIDs[0]
+		if pile != nil {
 			sid = store.Int64(pile, "station_id")
 		}
 		car := carIDs[i%len(carIDs)]
@@ -711,13 +844,13 @@ func seedAll(db *store.DB) error {
 			rate = int(store.Int64(pile, "rate"))
 			capacity = store.Float(pile, "capacity")
 		}
-		if carDoc, err := db.FindOne("ev_vehicle", bson.M{"car_id": car}); err == nil {
+		if carDoc := carDocs[car]; carDoc != nil {
 			battery = store.Float(carDoc, "battery_capacity")
 		}
 		qty := biz.SessionKWh(dur, biz.PilePowerKW(rate, capacity), battery)
-		price := 1.2
-		if st, err := db.FindOne("ev_station", bson.M{"station_id": sid}); err == nil {
-			price = store.Float(st, "electricity_price")
+		price := store.Float(stationDocs[sid], "electricity_price")
+		if price == 0 {
+			price = 1.2
 		}
 		elec := qty * price
 		svc := qty * 0.2
@@ -739,6 +872,10 @@ func seedAll(db *store.DB) error {
 			"electricity_cost": elec, "service_fee": svc, "total_amount": total, "payment_amount": payAmt,
 			"payment_method": payM, "begin_time": bt, "end_time": et, "payment_time": payT, "cancel_time": nil,
 			"cancel_reason": "", "create_time": bt,
+			"user":    snapUser(userDocs[uid]),
+			"car":     snapCarCharge(carDocs[car]),
+			"station": snapStationCharge(stationDocs[sid]),
+			"pile":    snapPile(pile),
 		}); err != nil {
 			return err
 		}
@@ -820,12 +957,21 @@ func seedAll(db *store.DB) error {
 		if st == 3 && end != nil {
 			payT = end
 		}
+		var endSnap any
+		if endSt != nil {
+			endSnap = snapStationBrief(stationDocs[endSt.(int64)])
+		}
 		if err := insertID(db, "ev_ride_order", "ride_id", int64(i+1), bson.M{
 			"ride_no": fmt.Sprintf("RD%06d", i), "user_id": uid, "car_id": car, "campus_id": campusID,
 			"start_station_id": stt, "end_station_id": endSt, "start_time": start, "end_time": end,
 			"duration_min": dur, "distance_km": dist, "amount": amt, "status": st, "fee_mode": feeMode,
 			"payment_method": payMethod, "user_pass_id": nil, "payment_time": payT, "cancel_time": nil,
 			"cancel_reason": "", "create_time": start,
+			"user":          snapUser(userDocs[uid]),
+			"car":           snapCarRide(carDocs[car]),
+			"campus":        campusDocs[campusID],
+			"start_station": snapStationBrief(stationDocs[stt]),
+			"end_station":   endSnap,
 		}); err != nil {
 			return err
 		}
@@ -838,38 +984,44 @@ func seedAll(db *store.DB) error {
 		{"校本部快修站", "福州", "马尾区东门内", "0591-55550001"},
 	}
 	maintIDs := make([]int64, 0, 4)
+	maintDocs := map[int64]bson.M{}
+	var planID int64
 	for i, m := range maintStations {
 		id := int64(i + 1)
-		if err := insertID(db, "ev_maintenance_station", "id", id, bson.M{
-			"service_station_name": m.name, "city": m.city, "address": m.addr, "phone": m.phone, "create_time": now,
-		}); err != nil {
-			return err
-		}
-		maintIDs = append(maintIDs, id)
-	}
-	var planID int64
-	for i, mid := range maintIDs {
+		plans := make([]bson.M, 0, 2)
 		for j := 1; j <= 2; j++ {
 			mt := 0
 			if j == 2 {
 				mt = 1
 			}
 			planID++
-			if err := insertID(db, "ev_maintenance_plan", "id", planID, bson.M{
-				"station_id": mid, "plan_name": fmt.Sprintf("方案%d-%d", i+1, j), "maintenance_type": mt,
+			plans = append(plans, bson.M{
+				"id": planID, "station_id": id, "plan_name": fmt.Sprintf("方案%d-%d", i+1, j), "maintenance_type": mt,
 				"price": float64(99 + j*50), "duration": 1 + j, "create_time": now,
-			}); err != nil {
-				return err
-			}
+			})
 		}
+		doc := bson.M{
+			"service_station_name": m.name, "city": m.city, "address": m.addr, "phone": m.phone, "create_time": now,
+			"plans": plans,
+		}
+		if err := insertID(db, "ev_maintenance_station", "id", id, doc); err != nil {
+			return err
+		}
+		maintDocs[id] = doc
+		maintIDs = append(maintIDs, id)
 	}
 	for i := 0; i < 6; i++ {
+		sid := maintIDs[i%4]
 		if err := insertID(db, "ev_maintenance_appointment", "id", int64(i+1), bson.M{
-			"appoint_no": fmt.Sprintf("MA%04d", i), "user_id": uid1, "car_id": carIDs[i], "station_id": maintIDs[i%4],
+			"appoint_no": fmt.Sprintf("MA%04d", i), "user_id": uid1, "car_id": carIDs[i], "station_id": sid,
 			"station_name": maintStations[i%4].name, "customer_name": "张伟", "customer_phone": "13800000001",
 			"maintenance_time": now.Add(time.Duration(i+3) * 24 * time.Hour), "status": i % 4,
 			"total_price": float64(99 + i*20), "plan_id": nil, "payment_method": "", "payment_time": nil,
 			"repair_note": "", "create_time": now,
+			"user":    snapUser(userDocs[uid1]),
+			"car":     snapCarBrief(carDocs[carIDs[i]]),
+			"station": snapMaintStation(maintDocs[sid]),
+			"plan":    nil,
 		}); err != nil {
 			return err
 		}
@@ -904,33 +1056,45 @@ func seedAll(db *store.DB) error {
 		if err := insertID(db, "ev_weather", "id", int64(d+1), bson.M{
 			"city": "福州", "weather_date": dt.Format("2006-01-02"), "weather": weathers[d],
 			"temperature": fmt.Sprintf("%d~%d℃", 12+d, 22+d), "wind": "东南风3级", "humidity": "70%",
+			"expire_at": dt.AddDate(1, 0, 0),
 		}); err != nil {
 			return err
 		}
 	}
 
 	operCar := carIDs[0]
+	create1 := now.Add(-48 * time.Hour)
 	if err := insertID(db, "ev_fault_report", "id", 1, bson.M{
 		"report_no": "FR_SEED_1", "user_id": uid1, "car_id": operCar, "source": "scan", "fault_type": 1,
-		"description": "刹车异响", "images": "[]", "location_text": "东门附近", "status": 2,
+		"description": "刹车异响", "images": []string{}, "location_text": "东门附近", "status": 2,
 		"handler": "管理员", "handle_remark": "已更换刹车片", "order_id": nil,
-		"create_time": now.Add(-48 * time.Hour), "update_time": now.Add(-24 * time.Hour),
+		"car": snapCarBrief(carDocs[operCar]), "user": snapUser(userDocs[uid1]),
+		"timeline":    []bson.M{{"status": 0, "handler": "", "remark": "提交故障上报", "time": create1}},
+		"create_time": create1, "update_time": now.Add(-24 * time.Hour),
 	}); err != nil {
 		return err
 	}
+	create2 := now.Add(-12 * time.Hour)
+	u3 := phoneToUID["13800000003"]
 	if err := insertID(db, "ev_fault_report", "id", 2, bson.M{
-		"report_no": "FR_SEED_2", "user_id": phoneToUID["13800000003"], "car_id": carIDs[1], "source": "card",
-		"fault_type": 3, "description": "前轮胎压偏低", "images": "[]", "location_text": "", "status": 0,
+		"report_no": "FR_SEED_2", "user_id": u3, "car_id": carIDs[1], "source": "card",
+		"fault_type": 3, "description": "前轮胎压偏低", "images": []string{}, "location_text": "", "status": 0,
 		"handler": "", "handle_remark": "", "order_id": nil,
-		"create_time": now.Add(-12 * time.Hour), "update_time": now.Add(-12 * time.Hour),
+		"car": snapCarBrief(carDocs[carIDs[1]]), "user": snapUser(userDocs[u3]),
+		"timeline":    []bson.M{{"status": 0, "handler": "", "remark": "提交故障上报", "time": create2}},
+		"create_time": create2, "update_time": create2,
 	}); err != nil {
 		return err
 	}
+	create3 := now.Add(-6 * time.Hour)
+	u2 := phoneToUID["13800000002"]
 	if err := insertID(db, "ev_fault_report", "id", 3, bson.M{
-		"report_no": "FR_SEED_3", "user_id": phoneToUID["13800000002"], "car_id": carIDs[2], "source": "scan",
-		"fault_type": 4, "description": "电池续航下降明显", "images": "[]", "location_text": "", "status": 1,
+		"report_no": "FR_SEED_3", "user_id": u2, "car_id": carIDs[2], "source": "scan",
+		"fault_type": 4, "description": "电池续航下降明显", "images": []string{}, "location_text": "", "status": 1,
 		"handler": "", "handle_remark": "处理中", "order_id": nil,
-		"create_time": now.Add(-6 * time.Hour), "update_time": now.Add(-3 * time.Hour),
+		"car": snapCarBrief(carDocs[carIDs[2]]), "user": snapUser(userDocs[u2]),
+		"timeline":    []bson.M{{"status": 0, "handler": "", "remark": "提交故障上报", "time": create3}},
+		"create_time": create3, "update_time": now.Add(-3 * time.Hour),
 	}); err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"fmt"
 	"html/template"
@@ -37,7 +38,7 @@ func (a *Admin) VehiclesList(w http.ResponseWriter, r *http.Request) {
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
 				h(strconv.FormatInt(id, 10)), h(ds(doc, "car_name")), h(ds(doc, "car_models")), h(licShow), h(labelsPlateNature(nature)),
-				h(a.nameOf("ev_campus", "id", di(doc, "campus_id"), "name")), h(owner), h(fmt.Sprintf("%.2f", df(doc, "monthly_rent_price"))),
+				h(a.vehicleCampusName(doc)), h(owner), h(fmt.Sprintf("%.2f", df(doc, "monthly_rent_price"))),
 				h(ds(doc, "condition_label")), h(vehicleStatusLabel(int(di(doc, "status")))),
 			},
 			Actions: template.HTML(acts),
@@ -55,6 +56,13 @@ func labelsPlateNature(n int) string {
 		return "私人"
 	}
 	return "营运"
+}
+
+func (a *Admin) vehicleCampusName(doc bson.M) string {
+	if name := store.SubStr(doc, "campus", "name"); name != "" {
+		return name
+	}
+	return a.nameOf("ev_campus", "id", di(doc, "campus_id"), "name")
 }
 
 func (a *Admin) vehicleFormFields(id int) []FormField {
@@ -93,6 +101,11 @@ func (a *Admin) vehicleFormFields(id int) []FormField {
 			v["remark"] = ds(doc, "remark")
 			v["owner_user_id"] = idStr(doc, "owner_user_id")
 			v["current_station_id"] = idStr(doc, "current_station_id")
+			if v["current_station_id"] == "" {
+				if sid := store.SubInt(doc, "station", "station_id"); sid > 0 {
+					v["current_station_id"] = strconv.FormatInt(sid, 10)
+				}
+			}
 			v["image_paths"] = imageJSON(doc)
 			v["id"] = strconv.Itoa(id)
 		}
@@ -161,15 +174,24 @@ func (a *Admin) VehicleSave(w http.ResponseWriter, r *http.Request) {
 	station := formInt64(r.FormValue("current_station_id"))
 	lon := formFloat(r.FormValue("longitude"), 0)
 	lat := formFloat(r.FormValue("latitude"), 0)
-	if station.Valid && lon == 0 && lat == 0 {
+	var stationSnap any
+	if station.Valid && station.Int64 > 0 {
 		if st := a.one("ev_station", bson.M{"station_id": station.Int64}); st != nil {
-			lon, lat = df(st, "longitude"), df(st, "latitude")
+			if lon == 0 && lat == 0 {
+				lon, lat = df(st, "longitude"), df(st, "latitude")
+			}
+			stationSnap = bson.M{
+				"station_id": station.Int64, "station_name": ds(st, "station_name"),
+				"longitude": df(st, "longitude"), "latitude": df(st, "latitude"),
+			}
 		}
 	}
+	campusID := int64(formInt(r.FormValue("campus_id"), 1))
+	campusName := a.nameOf("ev_campus", "id", campusID, "name")
 	now := timefmt.Now()
 	doc := bson.M{
 		"car_name": carName, "car_models": r.FormValue("car_models"), "license_tag": lic, "plate_city": r.FormValue("plate_city"),
-		"plate_nature": formInt(r.FormValue("plate_nature"), 1), "campus_id": formInt(r.FormValue("campus_id"), 1),
+		"plate_nature": formInt(r.FormValue("plate_nature"), 1), "campus_id": campusID,
 		"frame_number": r.FormValue("frame_number"), "unique_identification_of_the_vehicle": r.FormValue("unique_identification_of_the_vehicle"),
 		"the_brand_of_the_vehicle": r.FormValue("the_brand_of_the_vehicle"), "total_power": formInt(r.FormValue("total_power"), 0),
 		"total_torque": formInt(r.FormValue("total_torque"), 0), "battery_capacity": formFloat(r.FormValue("battery_capacity"), 1),
@@ -180,10 +202,18 @@ func (a *Admin) VehicleSave(w http.ResponseWriter, r *http.Request) {
 		"condition_label": r.FormValue("condition_label"), "monthly_rent_price": rent, "status": formInt(r.FormValue("status"), 1),
 		"owner_user_id": formNull(r.FormValue("owner_user_id")), "current_station_id": formNull(r.FormValue("current_station_id")),
 		"longitude": lon, "latitude": lat, "image_paths": r.FormValue("image_paths"), "remark": r.FormValue("remark"), "update_time": now,
+		"campus":  bson.M{"id": campusID, "name": campusName},
+		"station": stationSnap,
 	}
+	doc["search_terms"] = store.VehicleSearchTerms(doc)
 	var err error
 	if id == "" {
 		doc["create_time"] = now
+		doc["health"] = bson.M{
+			"score": 80, "label": "良好", "tire_score": 90, "battery_score": 80,
+			"brake_score": 80, "battery_soc": 80, "battery_health": 100, "battery_status": 0,
+			"tire_warning": 0, "brake_count": 0, "offline": false, "offline_reason": "", "updated_at": now,
+		}
 		_, err = a.DB.InsertAuto("ev_vehicle", "car_id", doc)
 	} else {
 		_, err = a.DB.Set("ev_vehicle", bson.M{"car_id": id64(id)}, doc)
