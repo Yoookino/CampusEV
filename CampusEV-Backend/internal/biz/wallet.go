@@ -166,7 +166,7 @@ func WalletRechargeTxKeyed(ctx context.Context, db *store.DB, uid int64, amount 
 		txn["idempotency_key"] = idemKey
 		txn["ref_type"] = "RECHARGE"
 	}
-	if err = db.InsertCtx(ctx, "ev_wallet_txn", txn); err != nil {
+	if err = db.InsertForUserCtx(ctx, "ev_wallet_txn", uid, txn); err != nil {
 		return 0, "", err
 	}
 	if err = hitWalletFailpoint("after_txn"); err != nil {
@@ -228,7 +228,7 @@ func WalletDeductTx(ctx context.Context, db *store.DB, uid int64, amount float64
 		"amount": -fen, "balance_before": beforeFen, "balance_after": afterFen,
 		"channel": "SYSTEM", "ref_type": refType, "ref_id": refID, "remark": remark, "create_time": now,
 	}
-	if err = db.InsertCtx(ctx, "ev_wallet_txn", txn); err != nil {
+	if err = db.InsertForUserCtx(ctx, "ev_wallet_txn", uid, txn); err != nil {
 		return err
 	}
 	return hitWalletFailpoint("after_txn")
@@ -307,7 +307,7 @@ func WalletAdjustTx(ctx context.Context, db *store.DB, uid int64, amountYuan flo
 		"amount": fen, "balance_before": beforeFen, "balance_after": afterFen, "channel": "ADMIN",
 		"remark": remark, "create_time": now,
 	}
-	if err = db.InsertCtx(ctx, "ev_wallet_txn", txn); err != nil {
+	if err = db.InsertForUserCtx(ctx, "ev_wallet_txn", uid, txn); err != nil {
 		return err
 	}
 	return hitWalletFailpoint("after_txn")

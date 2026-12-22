@@ -68,7 +68,7 @@ func (a *API) PassBuy(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "余额不足，请先充值")
 		return
 	}
-	pid, err := a.DB.InsertAuto("ev_user_pass", "id", bson.M{
+	pid, err := a.DB.InsertAutoForUser("ev_user_pass", "id", uid, bson.M{
 		"user_id": uid, "product_id": body.ProductID, "name": name, "kind": 1,
 		"total_count": totalCnt, "remaining_count": totalCnt, "start_time": now, "expire_time": expire, "status": 1, "create_time": now,
 		"usages": []bson.M{},
@@ -188,7 +188,7 @@ func (a *API) RentMonthly(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	passName := fmt.Sprintf("月租·%s", carName)
-	_, _ = a.DB.InsertAuto("ev_user_pass", "id", bson.M{
+	_, _ = a.DB.InsertAutoForUser("ev_user_pass", "id", uid, bson.M{
 		"user_id": uid, "product_id": nil, "name": passName, "kind": 2, "vehicle_id": body.VehicleID,
 		"total_count": 0, "remaining_count": 0, "start_time": now, "expire_time": expire, "status": 1, "create_time": now,
 		"usages": []bson.M{},

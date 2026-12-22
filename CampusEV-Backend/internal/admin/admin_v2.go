@@ -91,13 +91,14 @@ func (a *Admin) AdminRealnameReview(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = r.ParseForm()
 	id := id64(r.PathValue("id"))
-	now := timefmt.Now()
-	if u := a.one("sys_user", bson.M{"realname.id": id}); u != nil {
-		if r.FormValue("action") == "approve" {
-			_, _ = a.DB.Set("sys_user", bson.M{"user_id": di(u, "user_id")}, bson.M{"realname.status": 1, "realname.reviewer": "管理员", "realname.reviewed_at": now, "realname.update_time": now})
-		} else {
-			_, _ = a.DB.Set("sys_user", bson.M{"user_id": di(u, "user_id")}, bson.M{"realname.status": 2, "realname.reject_reason": r.FormValue("reason"), "realname.reviewer": "管理员", "realname.reviewed_at": now, "realname.update_time": now})
-		}
+	n, err := biz.ReviewRealname(a.DB, id, r.FormValue("action") == "approve", r.FormValue("reason"))
+	if err != nil {
+		redirectList(w, r, "/admin/realname", "审核失败："+err.Error(), false)
+		return
+	}
+	if n == 0 {
+		redirectList(w, r, "/admin/realname", "审核失败：记录已变化", false)
+		return
 	}
 	redirectList(w, r, "/admin/realname", "审核完成", true)
 }
@@ -142,13 +143,14 @@ func (a *Admin) AdminLicenseReview(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = r.ParseForm()
 	id := id64(r.PathValue("id"))
-	now := timefmt.Now()
-	if u := a.one("sys_user", bson.M{"driver_license.id": id}); u != nil {
-		if r.FormValue("action") == "approve" {
-			_, _ = a.DB.Set("sys_user", bson.M{"user_id": di(u, "user_id")}, bson.M{"driver_license.status": 1, "driver_license.reviewer": "管理员", "driver_license.reviewed_at": now, "driver_license.update_time": now})
-		} else {
-			_, _ = a.DB.Set("sys_user", bson.M{"user_id": di(u, "user_id")}, bson.M{"driver_license.status": 2, "driver_license.reviewer": "管理员", "driver_license.reviewed_at": now, "driver_license.update_time": now})
-		}
+	n, err := biz.ReviewLicense(a.DB, id, r.FormValue("action") == "approve")
+	if err != nil {
+		redirectList(w, r, "/admin/license", "审核失败："+err.Error(), false)
+		return
+	}
+	if n == 0 {
+		redirectList(w, r, "/admin/license", "审核失败：记录已变化", false)
+		return
 	}
 	redirectList(w, r, "/admin/license", "审核完成", true)
 }
@@ -320,24 +322,10 @@ func (a *Admin) AdminCreditDeduct(w http.ResponseWriter, r *http.Request) {
 	if rule := a.one("ev_credit_rule", bson.M{"id": rid}); rule != nil {
 		pts = di(rule, "points")
 	}
-	score, err := biz.EnsureCreditAccount(a.DB, uid)
-	if err != nil {
-		redirectList(w, r, "/admin/credit", "扣分失败：用户不存在", false)
+	if err := biz.DeductCredit(a.DB, uid, pts, r.FormValue("remark"), "管理员"); err != nil {
+		redirectList(w, r, "/admin/credit", "扣分失败："+err.Error(), false)
 		return
 	}
-	before := int64(score)
-	after := before - pts
-	if after < 0 {
-		after = 0
-	}
-	now := timefmt.Now()
-	_, _ = a.DB.Set("sys_user", bson.M{"user_id": uid}, bson.M{
-		"credit.score": after, "credit.academic_year": academicYearNow(), "credit.updated_at": now,
-	})
-	_, _ = a.DB.InsertAuto("ev_credit_log", "id", bson.M{
-		"user_id": uid, "change_amount": -pts, "before_score": before, "after_score": after,
-		"type": 1, "reason": r.FormValue("remark"), "operator": "管理员", "create_time": now,
-	})
 	redirectList(w, r, "/admin/credit", "扣分完成", true)
 }
 

@@ -26,6 +26,7 @@ go run ./cmd/server
 
 ```bash
 go run ./cmd/migrate stamp
+go run ./cmd/migrate up
 go run ./cmd/server
 ```
 

@@ -63,7 +63,7 @@ func main() {
 		if err := db.Stamp(database, opts); err != nil {
 			fail(err)
 		}
-		fmt.Println("已登记模式版本", db.RequiredSchemaVersion, "，未改业务数据")
+		fmt.Println("已登记模式版本 v6_schema，未改业务数据。后续版本请运行: go run ./cmd/migrate up")
 	case "backup":
 		if err := localguard.AllowWrite(cfg.MongoURI, cfg.MongoDB, config.WriteAuthorized()); err != nil {
 			fail(err)

@@ -9,7 +9,7 @@ import (
 )
 
 // RequiredSchemaVersion 是当前程序启动所需的模式版本。后续迁移版本完成后应更新此常量。
-const RequiredSchemaVersion = "v8_wallet_idempotency"
+const RequiredSchemaVersion = RealnameUniqueVersionID
 
 const (
 	schemaVersionKey = "schema_version"
@@ -65,7 +65,7 @@ func RequireSchemaVersion(database *store.DB) error {
 		return nil
 	}
 	if got == "" {
-		return fmt.Errorf("模式版本不足（当前未登记，需要 %s）。空库请运行: go run ./cmd/migrate up && go run ./cmd/seed 。已完成 V6 的现有库请运行: go run ./cmd/migrate stamp", RequiredSchemaVersion)
+		return fmt.Errorf("模式版本不足（当前未登记，需要 %s）。空库请运行: go run ./cmd/migrate up && go run ./cmd/seed 。已完成 V6 的现有库请先 stamp，再运行: go run ./cmd/migrate up", RequiredSchemaVersion)
 	}
 	return fmt.Errorf("模式版本不足（当前 %s，需要 %s）。请运行: go run ./cmd/migrate up", got, RequiredSchemaVersion)
 }

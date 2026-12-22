@@ -172,6 +172,9 @@ func TestMoneyCutoverStopWriteRollback(t *testing.T) {
 	if err := Down(ctx, database2, okOpts); err != nil {
 		t.Fatal(err)
 	}
+	if err := Down(ctx, database2, okOpts); err != nil {
+		t.Fatal(err)
+	}
 	user, _ = database2.FindOne("sys_user", bson.M{"user_id": int64(1)})
 	if _, ok := userWalletBalance(user).(float64); !ok {
 		t.Fatalf("恢复后余额应回到 double 元，得到 %T %v", userWalletBalance(user), userWalletBalance(user))

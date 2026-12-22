@@ -66,7 +66,7 @@ func (a *API) RFIDApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := biz.GenTxnTime()
-	id, err := a.DB.InsertAuto("ev_rfid_pass", "id", bson.M{
+	id, err := a.DB.InsertAutoForUser("ev_rfid_pass", "id", uid, bson.M{
 		"pass_no": no, "user_id": uid, "status": 0, "remark": body.Remark, "create_time": now, "update_time": now,
 	})
 	if err != nil {

@@ -31,7 +31,7 @@ func LockVehicleForOrder(db *store.DB, uid, vehicleID int64, orderType string, o
 		return errors.New("车辆已被锁定")
 	}
 	_ = unlock
-	_, err := db.InsertAuto("ev_order_lock", "id", bson.M{
+	_, err := db.InsertAutoForUser("ev_order_lock", "id", uid, bson.M{
 		"user_id": uid, "vehicle_id": vehicleID, "order_type": orderType, "order_id": orderID,
 		"locked_at": now, "expire_at": exp, "status": 1, "release_reason": "", "release_time": nil,
 	})

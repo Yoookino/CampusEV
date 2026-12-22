@@ -73,7 +73,7 @@ func DefaultBackupRoot() string {
 }
 
 func registeredVersions() []Version {
-	return []Version{v6SchemaVersion(), indexesVersion(), weatherExpireVersion(), passUsageVersion(), intLongVersion(), moneyVersion(), walletIdempotencyVersion()}
+	return []Version{v6SchemaVersion(), indexesVersion(), weatherExpireVersion(), passUsageVersion(), intLongVersion(), moneyVersion(), walletIdempotencyVersion(), RealnameUniqueVersion()}
 }
 
 func v6SchemaVersion() Version {

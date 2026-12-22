@@ -48,6 +48,7 @@ go run ./cmd/server
 
 ```bash
 go run ./cmd/migrate stamp
+go run ./cmd/migrate up
 ```
 
 默认地址为 `http://127.0.0.1:8088`。版本不足时进程会退出，并提示先运行迁移命令。启动后仍会异步同步当天天气，这是正常业务写入，只更新天气记录。
