@@ -39,20 +39,33 @@ func TestChargeFeeRoundingMatchesCurrentOrder(t *testing.T) {
 	}
 
 	rng := rand.New(rand.NewSource(20261222))
-	for i := 0; i < 5000; i++ {
+	const n = 20000
+	for i := 0; i < n; i++ {
 		qty := math.Round(rng.Float64()*80*100) / 100
 		price := math.Round((0.5+rng.Float64()*2)*1000) / 1000
+		beforeE, beforeS, beforeT := chargeFeeBeforeCutover(qty, price)
 		elec, svc, total := ChargeFee(qty, price)
-		wantE := math.Round(qty*price*100) / 100
-		wantS := math.Round(qty*0.2*100) / 100
-		wantT := math.Round((wantE+wantS)*100) / 100
-		if elec != wantE || svc != wantS || total != wantT {
-			t.Fatalf("随机对照失败 qty=%v price=%v 得到 %v/%v/%v 期望 %v/%v/%v", qty, price, elec, svc, total, wantE, wantS, wantT)
+		if elec != beforeE || svc != beforeS || total != beforeT {
+			t.Fatalf("随机对照失败 qty=%v price=%v 得到 %v/%v/%v 改造前 %v/%v/%v", qty, price, elec, svc, total, beforeE, beforeS, beforeT)
 		}
-		if YuanToFen(elec) != int64(math.Round(elec*100)) {
-			t.Fatalf("元转分与现有 round 不一致: %v", elec)
+		fromDec := PriceFloat(DecimalFromFloat(price))
+		decE, decS, decT := ChargeFee(qty, fromDec)
+		if decE != beforeE || decS != beforeS || decT != beforeT {
+			t.Fatalf("Decimal128 电价计费与改造前不一致 qty=%v price=%v 得到 %v/%v/%v 改造前 %v/%v/%v", qty, price, decE, decS, decT, beforeE, beforeS, beforeT)
+		}
+		ef, sf, tf := ChargeFeeFen(qty, price)
+		if FenToYuan(ef) != beforeE || FenToYuan(sf) != beforeS || FenToYuan(tf) != beforeT {
+			t.Fatalf("分值还原后与改造前不一致 qty=%v price=%v", qty, price)
 		}
 	}
+}
+
+// chargeFeeBeforeCutover 复现改造前 order_handlers 的计费顺序：float64 乘法后依次 round2。
+func chargeFeeBeforeCutover(qty, price float64) (elec, svc, total float64) {
+	elec = math.Round(qty*price*100) / 100
+	svc = math.Round(qty*0.2*100) / 100
+	total = math.Round((elec+svc)*100) / 100
+	return
 }
 
 func TestElectricityPriceKeepsThreeDecimals(t *testing.T) {
