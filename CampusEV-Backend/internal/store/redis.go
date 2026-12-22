@@ -1,9 +1,12 @@
 package store
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/bson"
 )
 
@@ -42,8 +45,35 @@ func (d *DB) ClearPaySession(kind string, orderID int64) {
 	_ = d.Redis.Del(d.Ctx(), d.RedisKey(fmt.Sprintf("pay:%s:%d", kind, orderID))).Err()
 }
 
+func randomLockToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+var unlockIfToken = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+  return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+// VehicleLock 用随机 token 做短互斥。释放时只删除 token 相同的键。
 func (d *DB) VehicleLock(vehicleID int64, ttl time.Duration) (func(), bool) {
-	return d.PayLock(fmt.Sprintf("lock:vehicle:%d", vehicleID), ttl)
+	if d == nil || d.Redis == nil {
+		return func() {}, true
+	}
+	token := randomLockToken()
+	key := d.RedisKey(fmt.Sprintf("lock:vehicle:%d", vehicleID))
+	ok, err := d.Redis.SetNX(d.Ctx(), key, token, ttl).Result()
+	if err != nil || !ok {
+		return func() {}, false
+	}
+	return func() {
+		_ = unlockIfToken.Run(d.Ctx(), d.Redis, []string{key}, token).Err()
+	}, true
 }
 
 func (d *DB) ReleaseVehicleLock(vehicleID int64) {

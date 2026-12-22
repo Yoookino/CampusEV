@@ -3,9 +3,12 @@ package biz
 import (
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
+	"context"
 	"fmt"
+	"log"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 func MaintStatusLabel(st int) string {
@@ -94,12 +97,21 @@ func AdvanceMaint(db *store.DB, uid, appointID int64, toStatus int, admin bool) 
 	if toStatus == 4 && status != 0 && status != 1 {
 		return fmt.Errorf("当前状态不可取消")
 	}
-	_, err = db.Set("ev_maintenance_appointment", bson.M{"id": appointID}, bson.M{"status": toStatus})
-	if err != nil {
-		return err
-	}
-	SyncVehicleOpsStatus(db, store.Int64(doc, "car_id"))
-	return nil
+	carID := store.Int64(doc, "car_id")
+	err = db.WithTxn(func(ctx mongo.SessionContext) error {
+		n, e := db.SetCtx(ctx, "ev_maintenance_appointment", bson.M{"id": appointID, "status": status}, bson.M{"status": toStatus})
+		if e != nil {
+			return e
+		}
+		if n == 0 {
+			return fmt.Errorf("预约已结束")
+		}
+		if e := hitTxnFailpoint("maint_advance"); e != nil {
+			return e
+		}
+		return SyncVehicleOpsStatusCtx(ctx, db, carID)
+	})
+	return err
 }
 
 func PayMaint(db *store.DB, uid, appointID int64) (map[string]any, error) {
@@ -110,31 +122,80 @@ func PayMaint(db *store.DB, uid, appointID int64) (map[string]any, error) {
 	if store.Int64(doc, "status") != 2 {
 		return nil, fmt.Errorf("当前预约无需支付")
 	}
-	price := Yuan(doc, "total_price")
-	if price < 0 {
-		price = 0
+	priceFen := Fen(doc, "total_price")
+	if priceFen < 0 {
+		priceFen = 0
 	}
-	if price > 0 {
-		bal, _ := WalletBalance(db, uid)
-		if bal < price {
-			return nil, fmt.Errorf("余额不足，请先充值")
-		}
-		if err := WalletDeduct(db, uid, price, "MAINT", appointID, "维保支付"); err != nil {
+	if priceFen > 0 {
+		bal, _ := WalletBalanceFen(db, uid)
+		if bal < priceFen {
 			return nil, fmt.Errorf("余额不足，请先充值")
 		}
 	}
 	now := timefmt.Now()
 	carID := store.Int64(doc, "car_id")
 	ratingID, _ := db.NextID("ev_brake_rating")
+	key := fmt.Sprintf("MAINT:%d", appointID)
+	err = db.WithTxn(func(ctx mongo.SessionContext) error {
+		return payMaintTx(ctx, db, uid, appointID, carID, ratingID, priceFen, now, key)
+	})
+	if err != nil && store.IsDup(err) {
+		paid, e := db.FindOne("ev_maintenance_appointment", bson.M{"id": appointID, "user_id": uid})
+		okPaid := e == nil && store.Int64(paid, "status") == 3
+		if priceFen > 0 {
+			if e := confirmDeductOutsideTxn(db, uid, priceFen, key, okPaid); e != nil {
+				return nil, fmt.Errorf("当前预约无需支付")
+			}
+		} else if !okPaid {
+			return nil, fmt.Errorf("当前预约无需支付")
+		}
+	} else if err != nil {
+		if err.Error() == "余额不足" {
+			return nil, fmt.Errorf("余额不足，请先充值")
+		}
+		return nil, err
+	}
+	if err := repairAfterMaintPay(db, carID); err != nil {
+		log.Printf("维保支付后修复失败 car=%d: %v", carID, err)
+	}
+	bal, _ := WalletBalance(db, uid)
+	return map[string]any{"id": appointID, "status": 3, "statusLabel": MaintStatusLabel(3), "balance": bal, "amount": FenToYuan(priceFen)}, nil
+}
+
+func payMaintTx(ctx context.Context, db *store.DB, uid, appointID, carID, ratingID, priceFen int64, now any, key string) error {
+	if err := db.GuardUserRef(ctx, uid); err != nil {
+		return err
+	}
 	brakeRating := bson.M{
 		"id": ratingID, "user_id": uid, "car_id": carID, "ride_id": -appointID,
 		"score": 5, "comment": "维保后刹车复检合格", "create_time": now,
 	}
-	_, _ = db.Set("ev_maintenance_appointment", bson.M{"id": appointID, "status": 2}, bson.M{
+	n, err := db.SetCtx(ctx, "ev_maintenance_appointment", bson.M{"id": appointID, "user_id": uid, "status": 2}, bson.M{
 		"status": 3, "payment_method": "BALANCE", "payment_time": now, "brake_rating": brakeRating,
 	})
-	_, _ = db.SetMany("ev_tire_pressure", bson.M{"car_id": carID, "warning_level": bson.M{"$gt": 0}}, bson.M{"warning_level": 0})
-	bats, _ := db.Find("ev_battery", bson.M{"vehicle_id": carID}, nil, 0, 0)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("当前预约无需支付")
+	}
+	if err := hitTxnFailpoint("maint_pay_status"); err != nil {
+		return err
+	}
+	if priceFen > 0 {
+		return WalletDeductFenTx(ctx, db, uid, priceFen, "MAINT", appointID, "维保支付", key)
+	}
+	return nil
+}
+
+func repairAfterMaintPay(db *store.DB, carID int64) error {
+	if _, err := db.SetMany("ev_tire_pressure", bson.M{"car_id": carID, "warning_level": bson.M{"$gt": 0}}, bson.M{"warning_level": 0}); err != nil {
+		return err
+	}
+	bats, err := db.Find("ev_battery", bson.M{"vehicle_id": carID}, nil, 0, 0)
+	if err != nil {
+		return err
+	}
 	for _, bat := range bats {
 		health := int(store.Int64(bat, "health")) + 8
 		if health > 100 {
@@ -144,9 +205,10 @@ func PayMaint(db *store.DB, uid, appointID int64) (map[string]any, error) {
 		if status == 4 {
 			status = 2
 		}
-		_, _ = db.Set("ev_battery", bson.M{"battery_id": store.Int64(bat, "battery_id")}, bson.M{"health": health, "status": status})
+		if _, err := db.Set("ev_battery", bson.M{"battery_id": store.Int64(bat, "battery_id")}, bson.M{"health": health, "status": status}); err != nil {
+			return err
+		}
 	}
 	SyncVehicleOpsStatus(db, carID)
-	bal, _ := WalletBalance(db, uid)
-	return map[string]any{"id": appointID, "status": 3, "statusLabel": MaintStatusLabel(3), "balance": bal, "amount": price}, nil
+	return nil
 }

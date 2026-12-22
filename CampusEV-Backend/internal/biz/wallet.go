@@ -29,14 +29,23 @@ func hitWalletFailpoint(step string) error {
 }
 
 func WalletBalance(db *store.DB, uid int64) (float64, error) {
-	doc, err := db.FindOne("sys_user", bson.M{"user_id": uid})
+	fen, err := WalletBalanceFen(db, uid)
+	return FenToYuan(fen), err
+}
+
+func WalletBalanceFen(db *store.DB, uid int64) (int64, error) {
+	return WalletBalanceFenCtx(db.Ctx(), db, uid)
+}
+
+func WalletBalanceFenCtx(ctx context.Context, db *store.DB, uid int64) (int64, error) {
+	doc, err := db.FindOneCtx(ctx, "sys_user", bson.M{"user_id": uid})
 	if err == store.ErrNoDocuments {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	return SubYuan(doc, "wallet", "balance"), nil
+	return SubFen(doc, "wallet", "balance"), nil
 }
 
 func EnsureWallet(db *store.DB, uid int64) error {
@@ -193,7 +202,29 @@ func WalletDeduct(db *store.DB, uid int64, amount float64, refType string, refID
 // WalletDeductTx 在调用方事务内条件扣减余额并插入流水。不开启事务，也不获取 Redis 支付锁。
 func WalletDeductTx(ctx context.Context, db *store.DB, uid int64, amount float64, refType string, refID int64, remark string) error {
 	amount = Round2(amount)
-	fen := YuanToFen(amount)
+	return WalletDeductFenTx(ctx, db, uid, YuanToFen(amount), refType, refID, remark, deductIdempotencyKey(refType, refID))
+}
+
+func deductIdempotencyKey(refType string, refID int64) string {
+	switch refType {
+	case "RIDE", "CHARGING", "SWAP", "PASS", "RENT", "MAINT":
+		return fmt.Sprintf("%s:%d", refType, refID)
+	default:
+		return ""
+	}
+}
+
+// WalletDeductFenTx 按整数分扣款。金额不再换回元。
+func WalletDeductFenTx(ctx context.Context, db *store.DB, uid int64, fen int64, refType string, refID int64, remark, idemKey string) error {
+	if fen < 0 {
+		return fmt.Errorf("扣款金额无效")
+	}
+	if fen == 0 {
+		return nil
+	}
+	if err := db.GuardUserRef(ctx, uid); err != nil {
+		return err
+	}
 	now := time.Now().In(time.Local)
 	var updated bson.M
 	err := db.C("sys_user").FindOneAndUpdate(ctx,
@@ -213,6 +244,9 @@ func WalletDeductTx(ctx context.Context, db *store.DB, uid int64, amount float64
 	if err = hitWalletFailpoint("after_balance"); err != nil {
 		return err
 	}
+	if err = hitTxnFailpoint("wallet_balance"); err != nil {
+		return err
+	}
 	afterFen := SubFen(updated, "wallet", "balance")
 	beforeFen := afterFen + fen
 	if err = hitWalletFailpoint("after_round"); err != nil {
@@ -228,10 +262,37 @@ func WalletDeductTx(ctx context.Context, db *store.DB, uid int64, amount float64
 		"amount": -fen, "balance_before": beforeFen, "balance_after": afterFen,
 		"channel": "SYSTEM", "ref_type": refType, "ref_id": refID, "remark": remark, "create_time": now,
 	}
+	if idemKey != "" {
+		txn["idempotency_key"] = idemKey
+	}
 	if err = db.InsertCtx(ctx, "ev_wallet_txn", txn); err != nil {
 		return err
 	}
-	return hitWalletFailpoint("after_txn")
+	if err = hitWalletFailpoint("after_txn"); err != nil {
+		return err
+	}
+	return hitTxnFailpoint("wallet_txn")
+}
+
+func confirmDeductOutsideTxn(db *store.DB, uid int64, fen int64, idemKey string, paid bool) error {
+	if !paid {
+		return fmt.Errorf("支付失败")
+	}
+	txn, err := db.FindOne("ev_wallet_txn", bson.M{"idempotency_key": idemKey})
+	if err != nil {
+		return fmt.Errorf("支付失败")
+	}
+	if store.Int64(txn, "user_id") != uid {
+		return fmt.Errorf("支付失败")
+	}
+	amt := Fen(txn, "amount")
+	if amt < 0 {
+		amt = -amt
+	}
+	if amt != fen {
+		return fmt.Errorf("支付失败")
+	}
+	return nil
 }
 
 func WalletTotals(db *store.DB, uid int64) (totalRecharge, totalSpend float64, err error) {

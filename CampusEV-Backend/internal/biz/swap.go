@@ -3,10 +3,12 @@ package biz
 import (
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
+	"context"
 	"fmt"
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 const SwapFee = 2.00
@@ -93,15 +95,15 @@ func PerformSwap(db *store.DB, uid, carID, cabinetID int64) (map[string]any, err
 	}
 	oldBat, _ := db.FindOne("ev_battery", bson.M{"battery_id": oldID})
 	newBat, _ := db.FindOne("ev_battery", bson.M{"battery_id": newID})
-	amount := SwapFee
+	amountFen := YuanToFen(SwapFee)
 	payMethod := "BALANCE"
 	if UserEffectiveMonthlyRent(db, uid, carID, time.Now()) {
-		amount = 0
+		amountFen = 0
 		payMethod = "RENT"
 	}
-	if amount > 0 {
-		bal, _ := WalletBalance(db, uid)
-		if bal < amount {
+	if amountFen > 0 {
+		bal, _ := WalletBalanceFen(db, uid)
+		if bal < amountFen {
 			return nil, fmt.Errorf("余额不足，请先充值")
 		}
 	}
@@ -110,18 +112,11 @@ func PerformSwap(db *store.DB, uid, carID, cabinetID int64) (map[string]any, err
 	if store.Has(cab, "station_id") {
 		station = store.Int64(cab, "station_id")
 	}
-	if _, err = db.Set("ev_battery", bson.M{"battery_id": oldID}, bson.M{"status": 3, "vehicle_id": nil, "cabinet_id": cabinetID, "station_id": station}); err != nil {
-		return nil, fmt.Errorf("换电失败")
-	}
-	if _, err = db.Set("ev_battery", bson.M{"battery_id": newID}, bson.M{"status": 2, "vehicle_id": carID, "cabinet_id": nil}); err != nil {
-		return nil, fmt.Errorf("换电失败")
-	}
 	soc := int(store.Int64(newBat, "soc"))
 	cap := store.Float(newBat, "capacity")
 	if cap <= 0 {
 		cap = store.Float(car, "battery_capacity")
 	}
-	_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{"health.battery_soc": soc, "battery_capacity": cap})
 	stID := int64(0)
 	if store.Has(cab, "station_id") {
 		stID = store.Int64(cab, "station_id")
@@ -133,42 +128,95 @@ func PerformSwap(db *store.DB, uid, carID, cabinetID int64) (map[string]any, err
 		}
 	}
 	userDoc, _ := db.FindOne("sys_user", bson.M{"user_id": uid})
-	userSnap := bson.M{
-		"user_id": uid, "nick_name": store.Str(userDoc, "nick_name"), "phonenumber": store.Str(userDoc, "phonenumber"),
-	}
-	carSnap := bson.M{
-		"car_id": carID, "car_name": store.Str(car, "car_name"), "license_tag": store.Str(car, "license_tag"),
-	}
-	stationSnap := bson.M{"station_id": stID, "station_name": stationName}
-	cabSnap := bson.M{"id": cabinetID, "name": store.Str(cab, "name"), "cabinet_no": store.Str(cab, "cabinet_no")}
-	oldSnap := bson.M{
-		"battery_id": oldID, "battery_no": store.Str(oldBat, "battery_no"),
-		"soc": store.Int64(oldBat, "soc"), "health": store.Int64(oldBat, "health"),
-	}
-	newSnap := bson.M{
-		"battery_id": newID, "battery_no": store.Str(newBat, "battery_no"),
-		"soc": store.Int64(newBat, "soc"), "health": store.Int64(newBat, "health"),
-	}
-	no := fmt.Sprintf("SW%d%d", uid, time.Now().UnixNano())
-	swapID, err := db.InsertAuto("ev_battery_swap", "swap_id", bson.M{
-		"swap_no": no, "user_id": uid, "vehicle_id": carID, "old_battery_id": oldID, "new_battery_id": newID,
-		"station_id": stID, "cabinet_id": cabinetID, "amount": YuanToFen(amount), "payment_method": payMethod, "status": 1, "swap_time": now,
-		"user": userSnap, "car": carSnap, "station": stationSnap, "cabinet": cabSnap,
-		"old_battery": oldSnap, "new_battery": newSnap,
-	})
+	swapID, err := db.NextID("ev_battery_swap")
 	if err != nil {
 		return nil, fmt.Errorf("换电记录写入失败")
 	}
-	if amount > 0 {
-		if err := WalletDeduct(db, uid, amount, "SWAP", swapID, "换电费用"); err != nil {
+	no := fmt.Sprintf("SW%d%d", uid, time.Now().UnixNano())
+	key := fmt.Sprintf("SWAP:%d", swapID)
+	err = db.WithTxn(func(ctx mongo.SessionContext) error {
+		return swapTx(ctx, db, uid, carID, cabinetID, oldID, newID, swapID, amountFen, payMethod, now, station, soc, cap, stID, stationName, no, key, userDoc, car, cab, oldBat, newBat)
+	})
+	if err != nil && store.IsDup(err) {
+		if e := confirmDeductOutsideTxn(db, uid, amountFen, key, amountFen == 0 || true); e != nil && amountFen > 0 {
+			return nil, fmt.Errorf("换电失败")
+		}
+		if amountFen > 0 {
+			if e := confirmDeductOutsideTxn(db, uid, amountFen, key, true); e != nil {
+				return nil, fmt.Errorf("换电失败")
+			}
+		}
+	} else if err != nil {
+		if err.Error() == "余额不足" {
 			return nil, fmt.Errorf("余额不足，请先充值")
 		}
+		return nil, err
 	}
 	SyncVehicleOpsStatus(db, carID)
 	bal, _ := WalletBalance(db, uid)
 	return map[string]any{
 		"swapId": swapID, "swapNo": no, "carId": carID, "cabinetId": cabinetID,
 		"oldBatteryId": oldID, "newBatteryId": newID, "batterySoc": soc,
-		"amount": amount, "paymentMethod": payMethod, "balance": bal,
+		"amount": FenToYuan(amountFen), "paymentMethod": payMethod, "balance": bal,
 	}, nil
+}
+
+func swapTx(ctx context.Context, db *store.DB, uid, carID, cabinetID, oldID, newID, swapID, amountFen int64, payMethod string, now any, station any, soc int, cap float64, stID int64, stationName, no, key string, userDoc, car, cab, oldBat, newBat bson.M) error {
+	if err := db.GuardUserRef(ctx, uid); err != nil {
+		return err
+	}
+	n, err := db.SetCtx(ctx, "ev_battery", bson.M{
+		"battery_id": newID, "cabinet_id": cabinetID, "vehicle_id": nil,
+		"status": bson.M{"$in": []int{1, 3}}, "soc": bson.M{"$gte": 80}, "health": bson.M{"$gte": 70},
+	}, bson.M{"status": 2, "vehicle_id": carID, "cabinet_id": nil})
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("换电柜暂无可用满电电池")
+	}
+	if err := hitTxnFailpoint("swap_new"); err != nil {
+		return err
+	}
+	n, err = db.SetCtx(ctx, "ev_battery", bson.M{"battery_id": oldID, "vehicle_id": carID}, bson.M{
+		"status": 3, "vehicle_id": nil, "cabinet_id": cabinetID, "station_id": station,
+	})
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("换电失败")
+	}
+	if err := hitTxnFailpoint("swap_old"); err != nil {
+		return err
+	}
+	n, err = db.SetCtx(ctx, "ev_vehicle", bson.M{"car_id": carID}, bson.M{"health.battery_soc": soc, "battery_capacity": cap})
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("车辆不存在")
+	}
+	if err := hitTxnFailpoint("swap_vehicle"); err != nil {
+		return err
+	}
+	if err := db.InsertCtx(ctx, "ev_battery_swap", bson.M{
+		"_id": swapID, "swap_id": swapID, "swap_no": no, "user_id": uid, "vehicle_id": carID, "old_battery_id": oldID, "new_battery_id": newID,
+		"station_id": stID, "cabinet_id": cabinetID, "amount": amountFen, "payment_method": payMethod, "status": 1, "swap_time": now,
+		"user":        bson.M{"user_id": uid, "nick_name": store.Str(userDoc, "nick_name"), "phonenumber": store.Str(userDoc, "phonenumber")},
+		"car":         bson.M{"car_id": carID, "car_name": store.Str(car, "car_name"), "license_tag": store.Str(car, "license_tag")},
+		"station":     bson.M{"station_id": stID, "station_name": stationName},
+		"cabinet":     bson.M{"id": cabinetID, "name": store.Str(cab, "name"), "cabinet_no": store.Str(cab, "cabinet_no")},
+		"old_battery": bson.M{"battery_id": oldID, "battery_no": store.Str(oldBat, "battery_no"), "soc": store.Int64(oldBat, "soc"), "health": store.Int64(oldBat, "health")},
+		"new_battery": bson.M{"battery_id": newID, "battery_no": store.Str(newBat, "battery_no"), "soc": store.Int64(newBat, "soc"), "health": store.Int64(newBat, "health")},
+	}); err != nil {
+		return err
+	}
+	if err := hitTxnFailpoint("swap_record"); err != nil {
+		return err
+	}
+	if amountFen > 0 {
+		return WalletDeductFenTx(ctx, db, uid, amountFen, "SWAP", swapID, "换电费用", key)
+	}
+	return nil
 }
