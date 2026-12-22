@@ -1,10 +1,12 @@
 package localguard
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/url"
 	"strings"
+	"time"
 
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
@@ -139,6 +141,54 @@ func CheckDiscoveredHosts(hosts []string) error {
 		}
 	}
 	return nil
+}
+
+// DialLoopback 只拨号到已确认的本机回环地址，避免解析结果与实际连接目标分离。
+func DialLoopback(ctx context.Context, network, address string) (net.Conn, error) {
+	if err := CheckLoopbackHost(address); err != nil {
+		return nil, err
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+		port = ""
+	}
+	host = strings.Trim(host, "[]")
+	target := address
+	if ip := net.ParseIP(host); ip != nil {
+		if port != "" {
+			target = net.JoinHostPort(ip.String(), port)
+		}
+	} else {
+		ips, lookErr := net.LookupIP(host)
+		if lookErr != nil {
+			return nil, lookErr
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("主机 %s 没有解析结果", host)
+		}
+		chosen := ips[0]
+		for _, ip := range ips {
+			if ip.IsLoopback() {
+				chosen = ip
+				break
+			}
+		}
+		if port != "" {
+			target = net.JoinHostPort(chosen.String(), port)
+		} else {
+			target = chosen.String()
+		}
+	}
+	d := net.Dialer{Timeout: 8 * time.Second}
+	return d.DialContext(ctx, network, target)
+}
+
+// LoopbackDialer 供 Mongo 驱动在每次连接时绑定本机目标。
+type LoopbackDialer struct{}
+
+func (LoopbackDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return DialLoopback(ctx, network, address)
 }
 
 // RedactURI 去掉连接串中的用户信息，避免日志带出密钥。

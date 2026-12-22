@@ -77,6 +77,9 @@ func OpenForServe(cfg config.Config) (*store.DB, error) {
 		database.Close()
 		return nil, err
 	}
+	if prefix := os.Getenv("EV_REDIS_KEY_PREFIX"); prefix != "" {
+		database.KeyPrefix = prefix
+	}
 	if err := db.RequireSchemaVersion(database); err != nil {
 		database.Close()
 		return nil, err

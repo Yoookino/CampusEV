@@ -197,10 +197,8 @@ func classifyAndGuardUp(db *store.DB, opts Options, customVersions bool) error {
 	if got != "" && got != RequiredSchemaVersion && !isRegisteredVersion(got, opts.Versions) {
 		return fmt.Errorf("当前模式版本 %s 无法由本程序处理，拒绝降级或覆盖", got)
 	}
-	if state, err := restoreState(db); err != nil {
+	if err := refuseIfRestoring(db, "迁移"); err != nil {
 		return err
-	} else if state != "" {
-		return fmt.Errorf("上次恢复未完成（%s），拒绝迁移。请重试 restore", state)
 	}
 	n, err := persistedAnomalyCount(db, "")
 	if err != nil {
@@ -241,6 +239,11 @@ func Up(ctx context.Context, db *store.DB, opts Options) error {
 	if err := ensureMetaCollections(db); err != nil {
 		return err
 	}
+	owner, err := acquireControlLock(db, "migrate", false)
+	if err != nil {
+		return err
+	}
+	defer releaseControlLock(db, owner)
 	for _, ver := range opts.Versions {
 		if err := runVersion(ctx, db, ver, opts); err != nil {
 			return err
@@ -265,7 +268,7 @@ func ensureMetaCollections(db *store.DB) error {
 	for _, n := range names {
 		have[n] = true
 	}
-	for _, name := range []string{migrationColl, anomalyColl, "ev_schema_flag"} {
+	for _, name := range []string{migrationColl, anomalyColl, "ev_schema_flag", controlColl} {
 		if have[name] {
 			continue
 		}
@@ -354,17 +357,24 @@ func runVersion(ctx context.Context, db *store.DB, ver Version, opts Options) er
 		run.LastID = rec["last_id"]
 		run.LastColl = store.Str(rec, "last_coll")
 		run.Processed = store.Int64(rec, "processed")
-		run.Anomalies = store.Int64(rec, "anomaly_count")
 		run.InFlightColl = store.Str(rec, "in_flight_coll")
 		run.InFlightIDs = asAnySlice(rec["in_flight_ids"])
 	}
-	if err := run.recoverInFlight(); err != nil {
+	nAnom, err := persistedAnomalyCount(db, ver.ID)
+	if err != nil {
+		return err
+	}
+	run.Anomalies = nAnom
+	if err := run.clearInFlight(); err != nil {
 		return err
 	}
 	if err := ver.Apply(ctx, db, run); err != nil {
 		_ = saveRecord(db, ver.ID, bson.M{
 			"version": ver.ID, "status": "running", "started_at": start["started_at"],
-			"backup_id": backupID, "error": err.Error(),
+			"backup_id": backupID, "processed": run.Processed, "last_id": run.LastID,
+			"last_coll": run.LastColl, "progress": run.Progress, "anomaly_count": run.Anomalies,
+			"in_flight_coll": run.InFlightColl, "in_flight_ids": run.InFlightIDs,
+			"error": err.Error(),
 		})
 		return err
 	}
@@ -372,7 +382,7 @@ func runVersion(ctx context.Context, db *store.DB, ver Version, opts Options) er
 	if err != nil {
 		return err
 	}
-	if run.Anomalies > 0 || n > 0 {
+	if n > 0 {
 		_ = saveRecord(db, ver.ID, bson.M{
 			"version": ver.ID, "status": "blocked", "started_at": start["started_at"],
 			"backup_id": backupID, "processed": run.Processed, "last_id": run.LastID,
@@ -380,7 +390,7 @@ func runVersion(ctx context.Context, db *store.DB, ver Version, opts Options) er
 		})
 		return fmt.Errorf("版本 %s 仍有 %d 条异常，未标记完成", ver.ID, n)
 	}
-	if err := acceptVersion(ctx, db, ver); err != nil {
+	if err := acceptVersion(ctx, db, ver, backupID, opts.BackupRoot); err != nil {
 		return err
 	}
 	return saveRecord(db, ver.ID, bson.M{
@@ -391,12 +401,25 @@ func runVersion(ctx context.Context, db *store.DB, ver Version, opts Options) er
 	})
 }
 
-func acceptVersion(ctx context.Context, db *store.DB, ver Version) error {
+func acceptVersion(ctx context.Context, db *store.DB, ver Version, backupID, backupRoot string) error {
 	legacy, err := listLegacyCounts(ctx, db)
 	if err != nil {
 		return err
 	}
-	_ = legacy
+	if backupID != "" {
+		loaded, err := ValidateBackup(backupRoot, backupID)
+		if err != nil {
+			return err
+		}
+		if len(loaded.Manifest.Legacy) != len(legacy) {
+			return fmt.Errorf("版本 %s 验收失败：legacy 集合数量与备份基线不一致", ver.ID)
+		}
+		for name, n := range loaded.Manifest.Legacy {
+			if legacy[name] != n {
+				return fmt.Errorf("版本 %s 验收失败：legacy 集合 %s 文档数变化", ver.ID, name)
+			}
+		}
+	}
 	if ver.ID == "v6_schema" && sameApply(ver, v6SchemaVersion()) {
 		names, err := db.MDB.ListCollectionNames(ctx, bson.M{"name": "sys_user"})
 		if err != nil {
@@ -474,29 +497,20 @@ func (r *Run) SaveProgress() error {
 	})
 }
 
-func (r *Run) recoverInFlight() error {
-	if r.InFlightColl == "" || len(r.InFlightIDs) == 0 {
+// ResumeCrashAfter 仅供测试：在续跑步骤后模拟进程退出。
+var ResumeCrashAfter string
+
+func resumeCrashIf(step string) {
+	if ResumeCrashAfter != "" && ResumeCrashAfter == step {
+		panic("resume-crash:" + step)
+	}
+}
+
+// clearInFlight 只清掉未完成批次标记，不回放旧文档。
+// 续跑依赖处理函数对仍符合迁移前条件的文档做条件更新，避免覆盖中断期间的无关修改。
+func (r *Run) clearInFlight() error {
+	if r.InFlightColl == "" && len(r.InFlightIDs) == 0 {
 		return nil
-	}
-	docs, err := loadBackupDocs(r.BackupRoot, r.BackupID, r.InFlightColl)
-	if err != nil {
-		return err
-	}
-	byID := map[string]bson.M{}
-	for _, doc := range docs {
-		byID[fmt.Sprint(doc["_id"])] = doc
-	}
-	for _, id := range r.InFlightIDs {
-		key := fmt.Sprint(id)
-		if orig, ok := byID[key]; ok {
-			if _, err := r.DB.C(r.InFlightColl).ReplaceOne(r.DB.Ctx(), bson.M{"_id": id}, orig, options.Replace().SetUpsert(true)); err != nil {
-				return err
-			}
-			continue
-		}
-		if _, err := r.DB.C(r.InFlightColl).DeleteOne(r.DB.Ctx(), bson.M{"_id": id}); err != nil {
-			return err
-		}
 	}
 	r.InFlightColl = ""
 	r.InFlightIDs = nil
@@ -540,6 +554,7 @@ func (r *Run) NextBatch(ctx context.Context, coll string, filter bson.M) ([]bson
 	if err := r.SaveProgress(); err != nil {
 		return nil, err
 	}
+	resumeCrashIf("next_batch")
 	return docs, nil
 }
 
@@ -568,6 +583,7 @@ func (r *Run) MarkBatch(docs []bson.M) error {
 	if err := r.SaveProgress(); err != nil {
 		return err
 	}
+	resumeCrashIf("marked")
 	if r.StopAfter > 0 && r.batchesRun >= r.StopAfter {
 		return ErrInterrupted
 	}
@@ -587,6 +603,9 @@ func Stamp(db *store.DB, opts Options) error {
 	if err != nil || store.Str(doc, "v") != "1" {
 		return fmt.Errorf("当前库尚未完成 V6（缺少 doc_model_v6=1），不能只登记版本。请运行: go run ./cmd/migrate up")
 	}
+	if err := refuseIfRestoring(db, "登记"); err != nil {
+		return err
+	}
 	got, err := CurrentSchemaVersion(db)
 	if err != nil {
 		return err
@@ -604,6 +623,11 @@ func Stamp(db *store.DB, opts Options) error {
 	if err := ensureMetaCollections(db); err != nil {
 		return err
 	}
+	ctrlOwner, err := acquireControlLock(db, "migrate", false)
+	if err != nil {
+		return err
+	}
+	defer releaseControlLock(db, ctrlOwner)
 	owner, err := acquireVersionLock(db, "v6_schema")
 	if err != nil {
 		return err

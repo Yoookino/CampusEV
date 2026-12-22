@@ -1,6 +1,15 @@
 package localguard
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
+
+func TestDialLoopbackRejectsRemote(t *testing.T) {
+	if _, err := DialLoopback(context.Background(), "tcp", "203.0.113.8:27017"); err == nil {
+		t.Fatal("非本机拨号应拒绝")
+	}
+}
 
 func TestRequireLocalRejectsRemoteAndMixedHosts(t *testing.T) {
 	if err := RequireLocalMongo("mongodb://203.0.113.8:27017"); err == nil {

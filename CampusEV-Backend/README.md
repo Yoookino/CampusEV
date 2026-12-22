@@ -189,7 +189,7 @@ docs/API.md       接口文档
 
 集成测试只连本机副本集和 Redis。先运行 `bash database/testdata/start-local.sh`。每个测试使用独立的 `campus_ev_it_*` 库，结束后丢弃。本地服务不可用时测试失败，不会跳过。
 
-冒烟脚本会读取本目录 `.env` 中的连接和密钥，但改用本次新建的 `campus_ev_it_smoke_*` 库和独立 Redis 库号，不删除 `campus_ev`，也不清空共享 Redis。测试结束后释放 8088 端口，并丢弃本次冒烟库。只在本地数据库执行。
+冒烟脚本会读取本目录 `.env` 中的连接和密钥，但改用本次新建的 `campus_ev_it_smoke_*` 库和本次随机前缀的 Redis 键，不删除 `campus_ev`，也不清空共享 Redis。脚本会先核对本机地址，不改共享账号。测试结束后释放 8088 端口，并只丢弃本次冒烟库和本次前缀下的键。只在本地数据库执行。
 
 ```bash
 bash database/testdata/start-local.sh

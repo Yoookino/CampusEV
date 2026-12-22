@@ -116,21 +116,13 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 			return nil, err
 		}
 		var mismatch int64
-		seen := map[int64]int{}
 		for _, doc := range docs {
 			if !store.Has(doc, key) || !store.Has(doc, "_id") {
 				mismatch++
 				continue
 			}
-			id := store.Int64(doc, key)
-			seen[id]++
-			if store.Int64(doc, "_id") != id {
+			if store.Int64(doc, "_id") != store.Int64(doc, key) {
 				mismatch++
-			}
-		}
-		for _, c := range seen {
-			if c > 1 {
-				mismatch += int64(c - 1)
 			}
 		}
 		rep.IDMismatches[coll] = mismatch

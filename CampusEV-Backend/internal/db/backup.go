@@ -19,16 +19,16 @@ import (
 )
 
 type collBackupMeta struct {
-	Name              string   `json:"name"`
-	Exists            bool     `json:"exists"`
-	Count             int64    `json:"count"`
-	File              string   `json:"file,omitempty"`
-	SHA256            string   `json:"sha256,omitempty"`
-	Options           bson.M   `json:"options,omitempty"`
-	Indexes           []bson.M `json:"indexes,omitempty"`
-	Validator         bson.M   `json:"validator,omitempty"`
-	ValidationLevel   string   `json:"validation_level,omitempty"`
-	ValidationAction  string   `json:"validation_action,omitempty"`
+	Name             string            `json:"name"`
+	Exists           bool              `json:"exists"`
+	Count            int64             `json:"count"`
+	File             string            `json:"file,omitempty"`
+	SHA256           string            `json:"sha256,omitempty"`
+	Options          json.RawMessage   `json:"options,omitempty"`
+	Indexes          []json.RawMessage `json:"indexes,omitempty"`
+	Validator        json.RawMessage   `json:"validator,omitempty"`
+	ValidationLevel  string            `json:"validation_level,omitempty"`
+	ValidationAction string            `json:"validation_action,omitempty"`
 }
 
 type backupManifest struct {
@@ -44,6 +44,15 @@ type backupManifest struct {
 
 // RestoreAbortAfter 仅供测试：恢复写入这么多个集合后注入失败。0 表示不注入。
 var RestoreAbortAfter int
+
+// RestoreCrashAfter 仅供测试：在指定步骤模拟进程退出，不走错误补偿。
+var RestoreCrashAfter string
+
+func crashIf(step string) {
+	if RestoreCrashAfter != "" && RestoreCrashAfter == step {
+		panic("restore-crash:" + step)
+	}
+}
 
 func isLegacyName(name string) bool {
 	return strings.HasPrefix(name, "legacy_")
@@ -75,7 +84,7 @@ func backupCollectionList(colls []string) []string {
 	seen := map[string]bool{}
 	out := make([]string, 0, len(colls)+3)
 	for _, coll := range colls {
-		if coll == "" || isLegacyName(coll) || seen[coll] {
+		if coll == "" || isLegacyName(coll) || isControlName(coll) || seen[coll] {
 			continue
 		}
 		seen[coll] = true
@@ -98,6 +107,31 @@ func collectionExists(ctx context.Context, db *store.DB, name string) (bool, err
 	return len(names) == 1, nil
 }
 
+func marshalExtJSON(v any) (json.RawMessage, error) {
+	raw, err := bson.MarshalExtJSON(v, true, false)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(raw), nil
+}
+
+func listIndexJSON(ctx context.Context, db *store.DB, name string) ([]json.RawMessage, error) {
+	cur, err := db.C(name).Indexes().List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []json.RawMessage
+	for cur.Next(ctx) {
+		ext, err := bson.MarshalExtJSON(cur.Current, true, false)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ext)
+	}
+	return out, cur.Err()
+}
+
 func readCollectionMeta(ctx context.Context, db *store.DB, name string) (collBackupMeta, []bson.M, error) {
 	meta := collBackupMeta{Name: name}
 	exists, err := collectionExists(ctx, db, name)
@@ -112,30 +146,34 @@ func readCollectionMeta(ctx context.Context, db *store.DB, name string) (collBac
 	if err != nil {
 		return meta, nil, err
 	}
-	if len(specs) == 1 {
-		if len(specs[0].Options) > 0 {
-			var opts bson.M
-			if err := bson.Unmarshal(specs[0].Options, &opts); err != nil {
+	if len(specs) == 1 && len(specs[0].Options) > 0 {
+		ext, err := bson.MarshalExtJSON(specs[0].Options, true, false)
+		if err != nil {
+			return meta, nil, err
+		}
+		meta.Options = ext
+		var opts bson.M
+		if err := bson.Unmarshal(specs[0].Options, &opts); err != nil {
+			return meta, nil, err
+		}
+		if v, ok := opts["validator"]; ok && v != nil {
+			raw, err := marshalExtJSON(v)
+			if err != nil {
 				return meta, nil, err
 			}
-			meta.Options = opts
-			if v, ok := opts["validator"].(bson.M); ok {
-				meta.Validator = v
-			}
-			if v, ok := opts["validationLevel"].(string); ok {
-				meta.ValidationLevel = v
-			}
-			if v, ok := opts["validationAction"].(string); ok {
-				meta.ValidationAction = v
+			if string(raw) != "{}" && string(raw) != "null" {
+				meta.Validator = raw
 			}
 		}
+		if v, ok := opts["validationLevel"].(string); ok {
+			meta.ValidationLevel = v
+		}
+		if v, ok := opts["validationAction"].(string); ok {
+			meta.ValidationAction = v
+		}
 	}
-	cur, err := db.C(name).Indexes().List(ctx)
+	indexes, err := listIndexJSON(ctx, db, name)
 	if err != nil {
-		return meta, nil, err
-	}
-	var indexes []bson.M
-	if err := cur.All(ctx, &indexes); err != nil {
 		return meta, nil, err
 	}
 	meta.Indexes = indexes
@@ -160,6 +198,9 @@ func readCollectionMeta(ctx context.Context, db *store.DB, name string) (collBac
 
 // BackupCollections 备份将要修改的非 legacy 集合，并保存索引、校验器和集合存在性。
 func BackupCollections(ctx context.Context, db *store.DB, colls []string, root, version string) (string, error) {
+	if err := refuseIfRestoring(db, "备份"); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(root, 0755); err != nil {
 		return "", err
 	}
@@ -220,7 +261,88 @@ type loadedBackup struct {
 	Docs     map[string][]bson.M
 }
 
-// ValidateBackup 在改库前核对清单、文件、校验和与文档数。
+func indexDocFromJSON(raw json.RawMessage) (bson.D, error) {
+	var doc bson.D
+	if err := bson.UnmarshalExtJSON(raw, true, &doc); err != nil {
+		var m bson.M
+		if err2 := json.Unmarshal(raw, &m); err2 != nil {
+			return nil, fmt.Errorf("索引定义无法解析: %w", err)
+		}
+		b, err2 := bson.Marshal(m)
+		if err2 != nil {
+			return nil, err2
+		}
+		if err2 := bson.Unmarshal(b, &doc); err2 != nil {
+			return nil, err2
+		}
+	}
+	return doc, nil
+}
+
+func indexField(doc bson.D, key string) (any, bool) {
+	for _, e := range doc {
+		if e.Key == key {
+			return e.Value, true
+		}
+	}
+	return nil, false
+}
+
+func indexNameOf(doc bson.D) string {
+	v, ok := indexField(doc, "name")
+	if !ok {
+		return ""
+	}
+	s, _ := v.(string)
+	return s
+}
+
+func indexKeysOf(doc bson.D) (bson.D, error) {
+	v, ok := indexField(doc, "key")
+	if !ok {
+		return nil, fmt.Errorf("索引缺少 key")
+	}
+	switch keys := v.(type) {
+	case bson.D:
+		return keys, nil
+	case bson.M:
+		return nil, fmt.Errorf("索引键丢失顺序")
+	default:
+		raw, err := bson.Marshal(bson.D{{Key: "key", Value: v}})
+		if err != nil {
+			return nil, err
+		}
+		var wrap struct {
+			Key bson.D `bson:"key"`
+		}
+		if err := bson.Unmarshal(raw, &wrap); err != nil {
+			return nil, fmt.Errorf("索引键无法按顺序还原: %w", err)
+		}
+		return wrap.Key, nil
+	}
+}
+
+func validateIndexRebuildable(raw json.RawMessage) error {
+	doc, err := indexDocFromJSON(raw)
+	if err != nil {
+		return err
+	}
+	name := indexNameOf(doc)
+	if name == "" {
+		return fmt.Errorf("索引缺少名称")
+	}
+	keys, err := indexKeysOf(doc)
+	if err != nil {
+		return err
+	}
+	if len(keys) == 0 {
+		return fmt.Errorf("索引 %s 缺少键", name)
+	}
+	_, err = indexModelFromDef(doc)
+	return err
+}
+
+// ValidateBackup 在改库前核对清单、文件、校验和、文档数和索引可重建性。
 func ValidateBackup(root, backupID string) (*loadedBackup, error) {
 	if root == "" {
 		root = defaultBackupRoot()
@@ -237,29 +359,74 @@ func ValidateBackup(root, backupID string) (*loadedBackup, error) {
 	if man.ID != "" && man.ID != backupID {
 		return nil, fmt.Errorf("备份清单编号不一致")
 	}
+	if len(man.Collections) == 0 {
+		return nil, fmt.Errorf("备份清单缺少集合列表")
+	}
 	if len(man.Items) == 0 {
 		return nil, fmt.Errorf("备份清单缺少集合元数据")
 	}
-	loaded := &loadedBackup{Manifest: man, Docs: map[string][]bson.M{}}
+	itemByName := map[string]collBackupMeta{}
 	for _, item := range man.Items {
+		if item.Name == "" {
+			return nil, fmt.Errorf("备份清单含空集合名")
+		}
 		if isLegacyName(item.Name) {
 			return nil, fmt.Errorf("备份清单不应包含 legacy 集合 %s", item.Name)
 		}
+		if isControlName(item.Name) {
+			return nil, fmt.Errorf("备份清单不应包含控制集合 %s", item.Name)
+		}
+		if _, dup := itemByName[item.Name]; dup {
+			return nil, fmt.Errorf("备份清单集合 %s 重复", item.Name)
+		}
+		itemByName[item.Name] = item
+	}
+	seenColl := map[string]bool{}
+	for _, name := range man.Collections {
+		if seenColl[name] {
+			return nil, fmt.Errorf("备份清单集合列表重复 %s", name)
+		}
+		seenColl[name] = true
+		if _, ok := itemByName[name]; !ok {
+			return nil, fmt.Errorf("备份清单缺少集合 %s 的元数据", name)
+		}
+	}
+	for name := range itemByName {
+		if !seenColl[name] {
+			return nil, fmt.Errorf("备份清单集合列表缺少 %s", name)
+		}
+	}
+	loaded := &loadedBackup{Manifest: man, Docs: map[string][]bson.M{}}
+	for _, name := range man.Collections {
+		item := itemByName[name]
+		if man.Counts != nil {
+			if n, ok := man.Counts[name]; ok && n != item.Count {
+				return nil, fmt.Errorf("集合 %s 计数与清单不一致", name)
+			}
+		}
+		for _, idx := range item.Indexes {
+			if err := validateIndexRebuildable(idx); err != nil {
+				return nil, fmt.Errorf("集合 %s 索引不可重建: %w", name, err)
+			}
+		}
 		if !item.Exists {
 			if item.Count != 0 {
-				return nil, fmt.Errorf("集合 %s 标记不存在但计数非零", item.Name)
+				return nil, fmt.Errorf("集合 %s 标记不存在但计数非零", name)
 			}
 			continue
 		}
 		if item.File == "" {
-			return nil, fmt.Errorf("集合 %s 缺少数据文件", item.Name)
+			return nil, fmt.Errorf("集合 %s 缺少数据文件", name)
+		}
+		if item.SHA256 == "" {
+			return nil, fmt.Errorf("集合 %s 缺少校验和", name)
 		}
 		body, err := os.ReadFile(filepath.Join(dir, item.File))
 		if err != nil {
 			return nil, fmt.Errorf("备份缺少文件 %s: %w", item.File, err)
 		}
 		sum := sha256.Sum256(body)
-		if item.SHA256 != "" && item.SHA256 != hex.EncodeToString(sum[:]) {
+		if item.SHA256 != hex.EncodeToString(sum[:]) {
 			return nil, fmt.Errorf("备份文件 %s 校验和不匹配", item.File)
 		}
 		docs, err := unmarshalDocs(body)
@@ -267,48 +434,28 @@ func ValidateBackup(root, backupID string) (*loadedBackup, error) {
 			return nil, fmt.Errorf("备份文件 %s 损坏: %w", item.File, err)
 		}
 		if int64(len(docs)) != item.Count {
-			return nil, fmt.Errorf("集合 %s 文档数与清单不一致", item.Name)
+			return nil, fmt.Errorf("集合 %s 文档数与清单不一致", name)
 		}
-		loaded.Docs[item.Name] = docs
+		loaded.Docs[name] = docs
 	}
 	return loaded, nil
 }
 
-func setRestoreState(db *store.DB, state string) error {
-	if state == "" {
-		_, err := db.C("ev_schema_flag").DeleteOne(db.Ctx(), bson.M{"k": restoreStateKey})
-		return err
-	}
-	return writeFlag(db, restoreStateKey, state)
-}
-
-func restoreState(db *store.DB) (string, error) {
-	doc, err := db.FindOne("ev_schema_flag", bson.M{"k": restoreStateKey})
-	if err == store.ErrNoDocuments {
-		return "", nil
-	}
-	if err != nil {
-		names, listErr := db.MDB.ListCollectionNames(db.Ctx(), bson.M{"name": "ev_schema_flag"})
-		if listErr != nil {
-			return "", err
-		}
-		if len(names) == 0 {
-			return "", nil
-		}
-		return "", err
-	}
-	return store.Str(doc, "v"), nil
-}
-
 func applyLoadedBackup(ctx context.Context, db *store.DB, loaded *loadedBackup, abortAfter int) error {
 	applied := 0
+	itemByName := map[string]collBackupMeta{}
 	for _, item := range loaded.Manifest.Items {
-		if isLegacyName(item.Name) {
+		itemByName[item.Name] = item
+	}
+	for _, name := range loaded.Manifest.Collections {
+		item := itemByName[name]
+		if isLegacyName(item.Name) || isControlName(item.Name) {
 			continue
 		}
 		if err := restoreOneCollection(ctx, db, item, loaded.Docs[item.Name]); err != nil {
 			return err
 		}
+		crashIf("coll:" + item.Name)
 		applied++
 		if abortAfter > 0 && applied >= abortAfter {
 			return fmt.Errorf("恢复写入中途失败")
@@ -328,10 +475,14 @@ func restoreOneCollection(ctx context.Context, db *store.DB, item collBackupMeta
 		}
 		return nil
 	}
+	validator, err := decodeOptionalDoc(item.Validator)
+	if err != nil {
+		return err
+	}
 	if !exists {
 		opts := options.CreateCollection()
-		if item.Validator != nil {
-			opts.SetValidator(item.Validator)
+		if validator != nil {
+			opts.SetValidator(validator)
 		}
 		if item.ValidationLevel != "" {
 			opts.SetValidationLevel(item.ValidationLevel)
@@ -346,27 +497,12 @@ func restoreOneCollection(ctx context.Context, db *store.DB, item collBackupMeta
 		if _, err := db.C(item.Name).DeleteMany(ctx, bson.M{}); err != nil {
 			return err
 		}
-		if item.Validator != nil {
-			cmd := bson.D{
-				{Key: "collMod", Value: item.Name},
-				{Key: "validator", Value: item.Validator},
-			}
-			if item.ValidationLevel != "" {
-				cmd = append(cmd, bson.E{Key: "validationLevel", Value: item.ValidationLevel})
-			}
-			if item.ValidationAction != "" {
-				cmd = append(cmd, bson.E{Key: "validationAction", Value: item.ValidationAction})
-			}
-			if err := db.MDB.RunCommand(ctx, cmd).Err(); err != nil {
-				return err
-			}
+		if err := restoreValidator(ctx, db, item, validator); err != nil {
+			return err
 		}
 	}
 	if err := syncIndexes(ctx, db, item); err != nil {
 		return err
-	}
-	if item.Name == migrationColl {
-		_, _ = db.C(migrationColl).DeleteMany(ctx, bson.M{"_id": bson.M{"$regex": ":lock$"}})
 	}
 	if len(docs) == 0 {
 		return nil
@@ -379,41 +515,182 @@ func restoreOneCollection(ctx context.Context, db *store.DB, item collBackupMeta
 	return err
 }
 
-func syncIndexes(ctx context.Context, db *store.DB, item collBackupMeta) error {
-	cur, err := db.C(item.Name).Indexes().List(ctx)
+func decodeOptionalDoc(raw json.RawMessage) (bson.D, error) {
+	if len(raw) == 0 || string(raw) == "null" || string(raw) == "{}" {
+		return nil, nil
+	}
+	var doc bson.D
+	if err := bson.UnmarshalExtJSON(raw, true, &doc); err != nil {
+		return nil, err
+	}
+	if len(doc) == 0 {
+		return nil, nil
+	}
+	return doc, nil
+}
+
+func restoreValidator(ctx context.Context, db *store.DB, item collBackupMeta, validator bson.D) error {
+	cmd := bson.D{{Key: "collMod", Value: item.Name}}
+	if validator == nil {
+		cmd = append(cmd, bson.E{Key: "validator", Value: bson.D{}})
+	} else {
+		cmd = append(cmd, bson.E{Key: "validator", Value: validator})
+	}
+	if item.ValidationLevel != "" {
+		cmd = append(cmd, bson.E{Key: "validationLevel", Value: item.ValidationLevel})
+	} else if validator == nil {
+		cmd = append(cmd, bson.E{Key: "validationLevel", Value: "off"})
+	}
+	if item.ValidationAction != "" {
+		cmd = append(cmd, bson.E{Key: "validationAction", Value: item.ValidationAction})
+	}
+	return db.MDB.RunCommand(ctx, cmd).Err()
+}
+
+func currentIndexDocs(ctx context.Context, db *store.DB, coll string) ([]bson.D, error) {
+	raws, err := listIndexJSON(ctx, db, coll)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var current []bson.M
-	if err := cur.All(ctx, &current); err != nil {
-		return err
+	out := make([]bson.D, 0, len(raws))
+	for _, raw := range raws {
+		doc, err := indexDocFromJSON(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, doc)
 	}
-	want := map[string]bson.M{}
-	for _, idx := range item.Indexes {
-		name := store.Str(idx, "name")
-		if name == "" || name == "_id_" {
+	return out, nil
+}
+
+func canonicalIndex(doc bson.D) (string, error) {
+	name := indexNameOf(doc)
+	keys, err := indexKeysOf(doc)
+	if err != nil {
+		return "", err
+	}
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s:%v", k.Key, k.Value))
+	}
+	unique := false
+	if v, ok := indexField(doc, "unique"); ok {
+		unique, _ = v.(bool)
+	}
+	ttl := "none"
+	if v, ok := indexField(doc, "expireAfterSeconds"); ok {
+		ttl = fmt.Sprint(v)
+	}
+	partial := ""
+	if v, ok := indexField(doc, "partialFilterExpression"); ok && v != nil {
+		raw, err := bson.MarshalExtJSON(v, true, false)
+		if err != nil {
+			return "", err
+		}
+		partial = string(raw)
+	}
+	sparse := false
+	if v, ok := indexField(doc, "sparse"); ok {
+		sparse, _ = v.(bool)
+	}
+	return fmt.Sprintf("%s|%s|unique=%v|ttl=%s|partial=%s|sparse=%v", name, strings.Join(parts, ","), unique, ttl, partial, sparse), nil
+}
+
+func preflightIndexConflicts(ctx context.Context, db *store.DB, loaded *loadedBackup) error {
+	itemByName := map[string]collBackupMeta{}
+	for _, item := range loaded.Manifest.Items {
+		itemByName[item.Name] = item
+	}
+	for _, name := range loaded.Manifest.Collections {
+		item := itemByName[name]
+		if !item.Exists {
 			continue
 		}
-		want[name] = idx
-	}
-	have := map[string]bool{}
-	for _, idx := range current {
-		name := store.Str(idx, "name")
-		if name == "" || name == "_id_" {
+		exists, err := collectionExists(ctx, db, name)
+		if err != nil {
+			return err
+		}
+		if !exists {
 			continue
 		}
-		have[name] = true
-		if _, ok := want[name]; !ok {
-			if _, err := db.C(item.Name).Indexes().DropOne(ctx, name); err != nil {
+		current, err := currentIndexDocs(ctx, db, name)
+		if err != nil {
+			return err
+		}
+		have := map[string]bson.D{}
+		for _, doc := range current {
+			n := indexNameOf(doc)
+			if n == "" || n == "_id_" {
+				continue
+			}
+			have[n] = doc
+		}
+		for _, raw := range item.Indexes {
+			want, err := indexDocFromJSON(raw)
+			if err != nil {
 				return err
+			}
+			n := indexNameOf(want)
+			if n == "" || n == "_id_" {
+				continue
+			}
+			got, ok := have[n]
+			if !ok {
+				continue
+			}
+			wantSig, err := canonicalIndex(want)
+			if err != nil {
+				return err
+			}
+			gotSig, err := canonicalIndex(got)
+			if err != nil {
+				return err
+			}
+			if wantSig != gotSig {
+				return fmt.Errorf("集合 %s 已有同名但定义不同的索引 %s，拒绝在改库前覆盖", name, n)
 			}
 		}
 	}
-	for name, idx := range want {
-		if have[name] {
+	return nil
+}
+
+func syncIndexes(ctx context.Context, db *store.DB, item collBackupMeta) error {
+	current, err := currentIndexDocs(ctx, db, item.Name)
+	if err != nil {
+		return err
+	}
+	have := map[string]bson.D{}
+	for _, doc := range current {
+		name := indexNameOf(doc)
+		if name == "" || name == "_id_" {
 			continue
 		}
-		model, err := indexModelFromDoc(idx)
+		have[name] = doc
+	}
+	for _, raw := range item.Indexes {
+		want, err := indexDocFromJSON(raw)
+		if err != nil {
+			return err
+		}
+		name := indexNameOf(want)
+		if name == "" || name == "_id_" {
+			continue
+		}
+		if got, ok := have[name]; ok {
+			wantSig, err := canonicalIndex(want)
+			if err != nil {
+				return err
+			}
+			gotSig, err := canonicalIndex(got)
+			if err != nil {
+				return err
+			}
+			if wantSig != gotSig {
+				return fmt.Errorf("集合 %s 索引 %s 与备份定义不一致", item.Name, name)
+			}
+			continue
+		}
+		model, err := indexModelFromDef(want)
 		if err != nil {
 			return err
 		}
@@ -424,29 +701,65 @@ func syncIndexes(ctx context.Context, db *store.DB, item collBackupMeta) error {
 	return nil
 }
 
-func indexModelFromDoc(idx bson.M) (mongo.IndexModel, error) {
-	keys, ok := idx["key"]
-	if !ok {
-		return mongo.IndexModel{}, fmt.Errorf("索引缺少 key")
+func indexModelFromDef(doc bson.D) (mongo.IndexModel, error) {
+	keys, err := indexKeysOf(doc)
+	if err != nil {
+		return mongo.IndexModel{}, err
 	}
-	opt := options.Index().SetName(store.Str(idx, "name"))
-	if unique, ok := idx["unique"].(bool); ok && unique {
-		opt.SetUnique(true)
+	name := indexNameOf(doc)
+	opt := options.Index().SetName(name)
+	if v, ok := indexField(doc, "unique"); ok {
+		if unique, _ := v.(bool); unique {
+			opt.SetUnique(true)
+		}
 	}
-	if exp, ok := idx["expireAfterSeconds"]; ok {
-		opt.SetExpireAfterSeconds(int32(store.Int64(bson.M{"v": exp}, "v")))
+	if v, ok := indexField(doc, "expireAfterSeconds"); ok {
+		opt.SetExpireAfterSeconds(int32(store.Int64(bson.M{"v": v}, "v")))
 	}
-	if pf, ok := idx["partialFilterExpression"]; ok {
-		opt.SetPartialFilterExpression(pf)
+	if v, ok := indexField(doc, "partialFilterExpression"); ok && v != nil {
+		opt.SetPartialFilterExpression(v)
 	}
-	if sparse, ok := idx["sparse"].(bool); ok && sparse {
-		opt.SetSparse(true)
+	if v, ok := indexField(doc, "sparse"); ok {
+		if sparse, _ := v.(bool); sparse {
+			opt.SetSparse(true)
+		}
 	}
 	return mongo.IndexModel{Keys: keys, Options: opt}, nil
 }
 
+func collectionValidator(ctx context.Context, db *store.DB, name string) (bool, error) {
+	specs, err := db.MDB.ListCollectionSpecifications(ctx, bson.M{"name": name})
+	if err != nil {
+		return false, err
+	}
+	if len(specs) != 1 || len(specs[0].Options) == 0 {
+		return false, nil
+	}
+	var opts bson.M
+	if err := bson.Unmarshal(specs[0].Options, &opts); err != nil {
+		return false, err
+	}
+	v, ok := opts["validator"]
+	if !ok || v == nil {
+		return false, nil
+	}
+	switch m := v.(type) {
+	case bson.M:
+		return len(m) > 0, nil
+	case bson.D:
+		return len(m) > 0, nil
+	default:
+		return true, nil
+	}
+}
+
 func verifyRestored(ctx context.Context, db *store.DB, loaded *loadedBackup) error {
+	itemByName := map[string]collBackupMeta{}
 	for _, item := range loaded.Manifest.Items {
+		itemByName[item.Name] = item
+	}
+	for _, name := range loaded.Manifest.Collections {
+		item := itemByName[name]
 		exists, err := collectionExists(ctx, db, item.Name)
 		if err != nil {
 			return err
@@ -464,6 +777,80 @@ func verifyRestored(ctx context.Context, db *store.DB, loaded *loadedBackup) err
 		if n != item.Count {
 			return fmt.Errorf("恢复后集合 %s 文档数=%d 期望 %d", item.Name, n, item.Count)
 		}
+		wantValidator := len(item.Validator) > 0 && string(item.Validator) != "{}" && string(item.Validator) != "null"
+		gotValidator, err := collectionValidator(ctx, db, item.Name)
+		if err != nil {
+			return err
+		}
+		if wantValidator != gotValidator {
+			return fmt.Errorf("恢复后集合 %s 校验器有无与备份不一致", item.Name)
+		}
+		current, err := currentIndexDocs(ctx, db, item.Name)
+		if err != nil {
+			return err
+		}
+		have := map[string]bson.D{}
+		for _, doc := range current {
+			n := indexNameOf(doc)
+			if n == "" {
+				continue
+			}
+			have[n] = doc
+		}
+		for _, raw := range item.Indexes {
+			want, err := indexDocFromJSON(raw)
+			if err != nil {
+				return err
+			}
+			n := indexNameOf(want)
+			got, ok := have[n]
+			if !ok {
+				return fmt.Errorf("恢复后集合 %s 缺少索引 %s", item.Name, n)
+			}
+			wantSig, err := canonicalIndex(want)
+			if err != nil {
+				return err
+			}
+			gotSig, err := canonicalIndex(got)
+			if err != nil {
+				return err
+			}
+			if wantSig != gotSig {
+				return fmt.Errorf("恢复后集合 %s 索引 %s 定义不一致", item.Name, n)
+			}
+		}
+	}
+	return nil
+}
+
+func latestDoneVersion(db *store.DB, versions []Version) (string, error) {
+	latest := ""
+	for _, ver := range versions {
+		rec, err := loadRecord(db, ver.ID)
+		if err != nil {
+			return "", err
+		}
+		if rec != nil && store.Str(rec, "status") == "done" {
+			latest = ver.ID
+		}
+	}
+	return latest, nil
+}
+
+func refuseNonLatestVersionRestore(db *store.DB, loaded *loadedBackup, opts Options) error {
+	version := loaded.Manifest.Version
+	if version == "" || version == "manual" || version == "safety" {
+		return nil
+	}
+	latest, err := latestDoneVersion(db, opts.Versions)
+	if err != nil {
+		return err
+	}
+	if latest == "" {
+		return nil
+	}
+	if version != latest {
+		return fmt.Errorf("只能从最新版本 %s 回滚，拒绝恢复非末版 %s。跨版回滚请按顺序逐版执行", latest, version)
 	}
 	return nil
 }
@@ -479,44 +866,11 @@ func rollbackVersionState(db *store.DB, loaded *loadedBackup) error {
 	if version == "" || version == "manual" || version == "safety" {
 		return saveRestoreAudit(db, loaded.Manifest.ID, "restored")
 	}
-	recs, err := db.Find(migrationColl, bson.M{"version": bson.M{"$exists": true}}, nil, 0, 0)
-	if err != nil && err != store.ErrNoDocuments {
-		// 集合可能刚被恢复成不存在。
-		exists, existErr := collectionExists(context.Background(), db, migrationColl)
-		if existErr != nil {
-			return existErr
-		}
-		if !exists {
-			return saveRestoreAudit(db, loaded.Manifest.ID, "restored")
-		}
+	if err := saveRecord(db, version, bson.M{
+		"version": version, "status": "rolled_back",
+		"backup_id": loaded.Manifest.ID, "rolled_back_at": time.Now().UTC(),
+	}); err != nil {
 		return err
-	}
-	seen := false
-	for _, rec := range recs {
-		id := store.Str(rec, "_id")
-		if strings.HasSuffix(id, ":lock") || strings.HasPrefix(id, "restore:") {
-			continue
-		}
-		ver := store.Str(rec, "version")
-		if ver == "" {
-			ver = id
-		}
-		if !seen && ver != version && store.Str(rec, "backup_id") != loaded.Manifest.ID {
-			continue
-		}
-		if ver == version {
-			seen = true
-		}
-		if !seen {
-			continue
-		}
-		if err := saveRecord(db, ver, bson.M{
-			"version": ver, "status": "rolled_back",
-			"backup_id": loaded.Manifest.ID, "rolled_back_at": time.Now().UTC(),
-			"previous_status": store.Str(rec, "status"),
-		}); err != nil {
-			return err
-		}
 	}
 	return saveRestoreAudit(db, loaded.Manifest.ID, "restored")
 }
@@ -532,68 +886,78 @@ func saveRestoreAudit(db *store.DB, backupID, status string) error {
 	return err
 }
 
-// RestoreBackup 先完整校验备份，再恢复被改集合。失败时回到恢复前状态，或标记为不可启动。
+// RestoreBackup 按固定顺序恢复：取锁、校验整份备份、写恢复标记、改数据、核对并清除标记。
 func RestoreBackup(ctx context.Context, db *store.DB, root, backupID string, opts Options) error {
 	if root == "" {
 		root = defaultBackupRoot()
 	}
+	opts = normalizeOpts(opts)
 	opts.BackupRoot = root
-	if err := guardWriteHandle(ctx, db, normalizeOpts(opts)); err != nil {
+	if err := guardWriteHandle(ctx, db, opts); err != nil {
 		return err
 	}
+	if err := ensureControlCollection(db); err != nil {
+		return err
+	}
+	marker, err := restoreState(db)
+	if err != nil {
+		return err
+	}
+	if marker == "" {
+		if err := refuseLiveMigrateLock(db); err != nil {
+			return err
+		}
+	} else if err := refuseLiveMigrateLock(db); err != nil {
+		// 恢复中断后只允许重试恢复；若此时出现活动迁移锁仍拒绝，且不清别人的锁。
+		return err
+	}
+	owner, err := acquireControlLock(db, "restore", marker != "")
+	if err != nil {
+		return err
+	}
+	defer releaseControlLock(db, owner)
+	crashIf("locked")
+
 	loaded, err := ValidateBackup(root, backupID)
 	if err != nil {
 		return err
 	}
+	if err := refuseNonLatestVersionRestore(db, loaded, opts); err != nil {
+		return err
+	}
+	if err := preflightIndexConflicts(ctx, db, loaded); err != nil {
+		return err
+	}
+	crashIf("validated")
+
 	beforeLegacy, err := listLegacyCounts(ctx, db)
 	if err != nil {
-		return err
-	}
-	safetyRoot := filepath.Join(root, ".safety")
-	safetyCols := append([]string{}, loaded.Manifest.Collections...)
-	safetyID, err := BackupCollections(ctx, db, safetyCols, safetyRoot, "safety")
-	if err != nil {
-		return fmt.Errorf("无法保存恢复前快照: %w", err)
-	}
-	safety, err := ValidateBackup(safetyRoot, safetyID)
-	if err != nil {
-		return err
-	}
-	if err := ensureMetaCollections(db); err != nil {
 		return err
 	}
 	if err := setRestoreState(db, "in_progress:"+backupID); err != nil {
 		return err
 	}
-	applyErr := applyLoadedBackup(ctx, db, loaded, RestoreAbortAfter)
-	if applyErr == nil {
-		applyErr = rollbackVersionState(db, loaded)
+	crashIf("marked")
+
+	if err := applyLoadedBackup(ctx, db, loaded, RestoreAbortAfter); err != nil {
+		return fmt.Errorf("恢复未完成，库保持不可启动，请重试 restore: %w", err)
 	}
-	afterLegacy, legErr := listLegacyCounts(ctx, db)
-	if applyErr == nil && legErr != nil {
-		applyErr = legErr
+	if err := rollbackVersionState(db, loaded); err != nil {
+		return fmt.Errorf("恢复未完成，库保持不可启动，请重试 restore: %w", err)
 	}
-	if applyErr == nil {
-		if len(beforeLegacy) != len(afterLegacy) {
-			applyErr = fmt.Errorf("恢复后 legacy 集合数量变化")
-		} else {
-			for name, n := range beforeLegacy {
-				if afterLegacy[name] != n {
-					applyErr = fmt.Errorf("恢复后 legacy 集合 %s 文档数变化", name)
-					break
-				}
-			}
+	afterLegacy, err := listLegacyCounts(ctx, db)
+	if err != nil {
+		return fmt.Errorf("恢复未完成，库保持不可启动，请重试 restore: %w", err)
+	}
+	if len(beforeLegacy) != len(afterLegacy) {
+		return fmt.Errorf("恢复后 legacy 集合数量变化，库保持不可启动，请重试 restore")
+	}
+	for name, n := range beforeLegacy {
+		if afterLegacy[name] != n {
+			return fmt.Errorf("恢复后 legacy 集合 %s 文档数变化，库保持不可启动，请重试 restore", name)
 		}
 	}
-	if applyErr != nil {
-		if rbErr := applyLoadedBackup(ctx, db, safety, 0); rbErr != nil {
-			_ = setRestoreState(db, "failed:"+backupID)
-			return fmt.Errorf("恢复失败且无法回到操作前状态，库已标记为不可启动: %v; 回退错误: %w", applyErr, rbErr)
-		}
-		_ = setRestoreState(db, "")
-		_ = saveRestoreAudit(db, backupID, "restore_reverted")
-		return fmt.Errorf("恢复失败，已回到恢复前状态: %w", applyErr)
-	}
+	crashIf("verified")
 	if err := setRestoreState(db, ""); err != nil {
 		return err
 	}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"time"
 
+	"campus-ev/internal/localguard"
+
 	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -37,7 +39,7 @@ func Open(ctx context.Context, mongoURI, mongoDB, redisAddr, redisPassword strin
 	if redisAddr == "" {
 		redisAddr = "127.0.0.1:6379"
 	}
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(mongoURI))
+	client, err := mongo.Connect(ctx, options.Client().ApplyURI(mongoURI).SetDialer(localguard.LoopbackDialer{}))
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +49,10 @@ func Open(ctx context.Context, mongoURI, mongoDB, redisAddr, redisPassword strin
 		_ = client.Disconnect(context.Background())
 		return nil, fmt.Errorf("mongo ping: %w", err)
 	}
-	rdb := redis.NewClient(&redis.Options{Addr: redisAddr, Password: redisPassword, DB: redisDB})
+	rdb := redis.NewClient(&redis.Options{
+		Addr: redisAddr, Password: redisPassword, DB: redisDB,
+		Dialer: localguard.DialLoopback,
+	})
 	if err := rdb.Ping(pingCtx).Err(); err != nil {
 		_ = client.Disconnect(context.Background())
 		_ = rdb.Close()

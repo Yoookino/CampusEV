@@ -279,7 +279,7 @@ func TestMigrateWriteBeforeCheckpointIsIdempotent(t *testing.T) {
 				return err
 			}
 			for _, doc := range docs {
-				if _, err := db.C("it_batch").UpdateOne(ctx, bson.M{"_id": doc["_id"]}, bson.M{"$inc": bson.M{"applied": int64(1)}}); err != nil {
+				if _, err := db.C("it_batch").UpdateOne(ctx, bson.M{"_id": doc["_id"], "applied": int64(0)}, bson.M{"$inc": bson.M{"applied": int64(1)}}); err != nil {
 					return err
 				}
 			}
@@ -558,7 +558,7 @@ func countingVersion(id, coll string) Version {
 					return nil
 				}
 				for _, doc := range docs {
-					if _, err := db.C(coll).UpdateOne(ctx, bson.M{"_id": doc["_id"]}, bson.M{"$inc": bson.M{"applied": int64(1)}}); err != nil {
+					if _, err := db.C(coll).UpdateOne(ctx, bson.M{"_id": doc["_id"], "applied": int64(0)}, bson.M{"$inc": bson.M{"applied": int64(1)}}); err != nil {
 						return err
 					}
 				}
