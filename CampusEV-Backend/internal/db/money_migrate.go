@@ -22,11 +22,15 @@ var moneyCollections = []string{
 }
 
 func moneyVersion() Version {
+	pending := moneyPendingFilters()
+	if pending == nil {
+		pending = map[string]bson.M{}
+	}
 	return Version{
 		ID:          moneyVersionID,
 		Collections: append([]string{}, moneyCollections...),
 		Apply:       applyMoneyMigration,
-		Pending:     moneyPendingFilters(),
+		Pending:     pending,
 	}
 }
 
@@ -52,6 +56,9 @@ func moneyPendingFilters() map[string]bson.M {
 }
 
 func applyMoneyMigration(ctx context.Context, db *store.DB, run *Run) error {
+	if moneyVersion().Pending == nil {
+		return fmt.Errorf("金额迁移未填写 Pending")
+	}
 	if err := setMoneyValidationLevel(ctx, db, "moderate"); err != nil {
 		return err
 	}

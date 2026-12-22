@@ -193,6 +193,73 @@ func TestMoneyCutoverStopWriteRollback(t *testing.T) {
 
 }
 
+func TestMoneyVersionsFillPendingFilters(t *testing.T) {
+	money := moneyVersion()
+	if money.Pending == nil {
+		t.Fatal("金额迁移必须填写 Pending，不能为 nil")
+	}
+	if len(money.Pending) == 0 {
+		t.Fatal("金额迁移有待迁文档，Pending 应给出过滤条件")
+	}
+	for _, coll := range moneyCollections {
+		if _, ok := money.Pending[coll]; !ok {
+			t.Fatalf("金额迁移 Pending 缺少集合 %s", coll)
+		}
+	}
+	idem := walletIdempotencyVersion()
+	if idem.Pending == nil {
+		t.Fatal("幂等补键迁移必须填写 Pending，不能为 nil")
+	}
+	if _, ok := idem.Pending["ev_wallet_txn"]; !ok {
+		t.Fatal("幂等补键 Pending 应过滤仍缺扣款键的流水")
+	}
+}
+
+func TestMoneyPendingBlocksCompletion(t *testing.T) {
+	database := testdb.Open(t)
+	ctx := context.Background()
+	plantYuanMoneyDB(t, database)
+	if err := stampV6Only(t, database); err != nil {
+		t.Fatal(err)
+	}
+	ver := moneyVersion()
+	ver.Apply = func(ctx context.Context, db *store.DB, run *Run) error {
+		return nil
+	}
+	opts := Options{
+		MongoURI: testdb.DefaultMongoURI, DBName: database.MDB.Name(), BackupRoot: t.TempDir(),
+		Versions: []Version{v6SchemaVersion(), ver},
+	}
+	if err := Up(ctx, database, opts); err == nil {
+		t.Fatal("仍有旧类型金额时不能标记完成")
+	}
+	user, _ := database.FindOne("sys_user", bson.M{"user_id": int64(1)})
+	if _, ok := userWalletBalance(user).(float64); !ok {
+		t.Fatalf("未完成迁移不应改写余额类型，得到 %T", userWalletBalance(user))
+	}
+
+	okOpts := Options{MongoURI: testdb.DefaultMongoURI, DBName: database.MDB.Name(), BackupRoot: opts.BackupRoot}
+	if err := Up(ctx, database, okOpts); err != nil {
+		t.Fatal(err)
+	}
+	for coll, filter := range moneyVersion().Pending {
+		n, err := database.Count(coll, filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("完成后 %s 仍有 %d 条符合迁移前条件", coll, n)
+		}
+	}
+	n, err := database.Count("ev_wallet_txn", deductKeyPendingFilter())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("完成后仍有 %d 条扣款流水缺键", n)
+	}
+}
+
 func TestMoneyReconcileKnownExceptions(t *testing.T) {
 	database := testdb.Open(t)
 	ctx := context.Background()
