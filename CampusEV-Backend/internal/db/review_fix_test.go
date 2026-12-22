@@ -115,7 +115,7 @@ func TestRestoreThenUpDoesNotAllowEmptyStartup(t *testing.T) {
 	if err := Up(ctx, database, opts); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := database.FindOne(migrationColl, bson.M{"_id": "v6_schema"})
+	rec, err := database.FindOne(migrationColl, bson.M{"_id": RequiredSchemaVersion})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestRestoreThenUpDoesNotAllowEmptyStartup(t *testing.T) {
 	}
 	if err := RequireSchemaVersion(database); err == nil {
 		names, _ := database.MDB.ListCollectionNames(ctx, bson.M{"name": "sys_user"})
-		t.Fatalf("回滚到迁移前状态后不应允许启动, sys_user=%v", names)
+		t.Fatalf("回滚到最近一次迁移前状态后不应允许启动, sys_user=%v", names)
 	}
 	if err := Up(ctx, database, opts); err != nil {
 		t.Fatal(err)
@@ -138,7 +138,7 @@ func TestRestoreThenUpDoesNotAllowEmptyStartup(t *testing.T) {
 	}
 	names, _ := database.MDB.ListCollectionNames(ctx, bson.M{"name": "sys_user"})
 	if len(names) != 1 {
-		t.Fatal("恢复后再次迁移应重建业务集合")
+		t.Fatal("恢复后再次迁移应保留业务集合")
 	}
 }
 

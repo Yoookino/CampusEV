@@ -14,11 +14,12 @@ import (
 const RealnameUniqueVersionID = "e_realname_unique"
 
 // RealnameUniqueVersion 查重后建立证件号、学号部分唯一索引。
-// 注册进默认迁移列表需要改第①组的 registeredVersions，本组不改那些文件。
+// 只建索引、不改待迁文档，Pending 显式写成空 map。
 func RealnameUniqueVersion() Version {
 	return Version{
 		ID:          RealnameUniqueVersionID,
 		Collections: []string{"sys_user"},
+		Pending:     map[string]bson.M{},
 		Apply:       applyRealnameUniqueIndexes,
 	}
 }

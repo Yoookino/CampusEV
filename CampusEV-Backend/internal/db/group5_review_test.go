@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"testing"
 
 	"campus-ev/internal/biz"
@@ -66,5 +67,72 @@ func TestRealnameUniqueSameNameDifferentKeyErrors(t *testing.T) {
 	run := &Run{DB: database, Version: RealnameUniqueVersionID, BackupRoot: t.TempDir()}
 	if err := RealnameUniqueVersion().Apply(database.Ctx(), database, run); err == nil {
 		t.Fatal("同名但键不同的索引应报错，不能按名称跳过")
+	}
+}
+
+func TestDefaultUpRegistersRealnameUniqueWithEmptyPending(t *testing.T) {
+	ver := RealnameUniqueVersion()
+	if ver.Pending == nil {
+		t.Fatal("e_realname_unique 必须声明 Pending")
+	}
+	if len(ver.Pending) != 0 {
+		t.Fatalf("只建索引的版本 Pending 应为空 map, got %#v", ver.Pending)
+	}
+	found := false
+	for _, registered := range registeredVersions() {
+		if registered.ID != RealnameUniqueVersionID {
+			continue
+		}
+		found = true
+		if registered.Pending == nil {
+			t.Fatal("登记版本漏填 Pending")
+		}
+	}
+	if !found {
+		t.Fatal("registeredVersions 未登记 e_realname_unique")
+	}
+
+	database := testdb.Open(t)
+	ctx := context.Background()
+	opts := Options{MongoURI: testdb.DefaultMongoURI, DBName: database.MDB.Name(), BackupRoot: t.TempDir()}
+	if err := Up(ctx, database, opts); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := database.FindOne(migrationColl, bson.M{"_id": RealnameUniqueVersionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Str(rec, "status") != "done" {
+		t.Fatalf("e_realname_unique 状态=%s", store.Str(rec, "status"))
+	}
+	got, err := CurrentSchemaVersion(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != RequiredSchemaVersion {
+		t.Fatalf("模式版本=%s 需要 %s", got, RequiredSchemaVersion)
+	}
+	if err := RequireSchemaVersion(database); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := database.C("sys_user").Indexes().List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var idxs []bson.M
+	if err := cur.All(ctx, &idxs); err != nil {
+		t.Fatal(err)
+	}
+	haveID, haveSN := false, false
+	for _, idx := range idxs {
+		switch store.Str(idx, "name") {
+		case "uk_realname_id_number":
+			haveID = true
+		case "uk_realname_student_no":
+			haveSN = true
+		}
+	}
+	if !haveID || !haveSN {
+		t.Fatal("默认 up 后应建好实名部分唯一索引")
 	}
 }
