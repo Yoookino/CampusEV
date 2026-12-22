@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"campus-ev/internal/localguard"
-
 	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -29,17 +27,28 @@ func (d *DB) RedisKey(key string) string {
 	return d.KeyPrefix + ":" + key
 }
 
-func Open(ctx context.Context, mongoURI, mongoDB, redisAddr, redisPassword string, redisDB int) (*DB, error) {
+// CheckOpenConfig 只检查服务连接配置是否齐全，不拨号。正式服务允许非本机地址。
+func CheckOpenConfig(mongoURI, mongoDB, redisAddr string) error {
 	if mongoURI == "" {
-		return nil, fmt.Errorf("缺少 EV_MONGO_URI")
+		return fmt.Errorf("缺少 EV_MONGO_URI")
 	}
 	if mongoDB == "" {
-		return nil, fmt.Errorf("缺少数据库名")
+		return fmt.Errorf("缺少数据库名")
 	}
+	if redisAddr == "" {
+		return fmt.Errorf("缺少 Redis 地址")
+	}
+	return nil
+}
+
+func Open(ctx context.Context, mongoURI, mongoDB, redisAddr, redisPassword string, redisDB int) (*DB, error) {
 	if redisAddr == "" {
 		redisAddr = "127.0.0.1:6379"
 	}
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(mongoURI).SetDialer(localguard.LoopbackDialer{}))
+	if err := CheckOpenConfig(mongoURI, mongoDB, redisAddr); err != nil {
+		return nil, err
+	}
+	client, err := mongo.Connect(ctx, options.Client().ApplyURI(mongoURI))
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +60,6 @@ func Open(ctx context.Context, mongoURI, mongoDB, redisAddr, redisPassword strin
 	}
 	rdb := redis.NewClient(&redis.Options{
 		Addr: redisAddr, Password: redisPassword, DB: redisDB,
-		Dialer: localguard.DialLoopback,
 	})
 	if err := rdb.Ping(pingCtx).Err(); err != nil {
 		_ = client.Disconnect(context.Background())

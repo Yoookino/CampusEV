@@ -13,7 +13,6 @@ const RequiredSchemaVersion = "v6_schema"
 
 const (
 	schemaVersionKey = "schema_version"
-	restoreStateKey  = "restore_state"
 	migrationColl    = "ev_schema_migration"
 	anomalyColl      = "ev_migrate_anomaly"
 	legacyPrefix     = "legacy_ev_"
@@ -41,10 +40,12 @@ func CurrentSchemaVersion(database *store.DB) (string, error) {
 
 // RequireSchemaVersion 在版本不足时返回应执行的命令说明。
 func RequireSchemaVersion(database *store.DB) error {
-	if state, err := restoreState(database); err != nil {
+	st, err := loadControlState(database)
+	if err != nil {
 		return err
-	} else if state != "" {
-		return fmt.Errorf("上次恢复未完成（%s），拒绝启动。请重试 restore", state)
+	}
+	if !controlIdle(st) {
+		return fmt.Errorf("当前状态为 %s，拒绝启动。迁移未完成请重试 up 或 down，恢复未完成请用同一备份重试 restore", st.Status)
 	}
 	n, err := persistedAnomalyCount(database, "")
 	if err != nil {
@@ -58,13 +59,6 @@ func RequireSchemaVersion(database *store.DB) error {
 		return err
 	}
 	if got == RequiredSchemaVersion {
-		rec, recErr := loadRecord(database, RequiredSchemaVersion)
-		if recErr != nil {
-			return recErr
-		}
-		if rec != nil && store.Str(rec, "status") != "" && store.Str(rec, "status") != "done" {
-			return fmt.Errorf("模式版本 %s 状态为 %s，拒绝启动", RequiredSchemaVersion, store.Str(rec, "status"))
-		}
 		return nil
 	}
 	if got == "" {

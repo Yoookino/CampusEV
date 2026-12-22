@@ -3,20 +3,31 @@ package db
 import (
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"campus-ev/internal/store"
 
 	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 const (
 	controlColl     = "ev_migrate_control"
-	restoreMarkerID = "restore"
-	controlLockID   = "lock"
+	controlStateID  = "state"
+	statusIdle      = "idle"
+	statusMigrating = "migrating"
+	statusRestoring = "restoring"
 )
+
+// ControlState 是控制集合里唯一的权威状态。
+type ControlState struct {
+	Status        string
+	RunID         string
+	TargetVersion string
+	BackupID      string
+	Holder        string
+	PID           int
+	Heartbeat     time.Time
+}
 
 func isControlName(name string) bool {
 	return name == controlColl
@@ -33,184 +44,220 @@ func ensureControlCollection(db *store.DB) error {
 	return db.MDB.CreateCollection(db.Ctx(), controlColl)
 }
 
-func setRestoreState(db *store.DB, state string) error {
+func loadControlState(db *store.DB) (ControlState, error) {
+	exists, err := collectionExists(db.Ctx(), db, controlColl)
+	if err != nil {
+		return ControlState{}, err
+	}
+	if !exists {
+		return ControlState{Status: statusIdle}, nil
+	}
+	doc, err := db.FindOne(controlColl, bson.M{"_id": controlStateID})
+	if err == store.ErrNoDocuments {
+		return ControlState{Status: statusIdle}, nil
+	}
+	if err != nil {
+		return ControlState{}, err
+	}
+	st := ControlState{
+		Status:        store.Str(doc, "status"),
+		RunID:         store.Str(doc, "run_id"),
+		TargetVersion: store.Str(doc, "target_version"),
+		BackupID:      store.Str(doc, "backup_id"),
+		Holder:        store.Str(doc, "holder"),
+		PID:           int(store.Int64(doc, "pid")),
+	}
+	if st.Status == "" {
+		st.Status = statusIdle
+	}
+	return st, nil
+}
+
+func controlIdle(st ControlState) bool {
+	return st.Status == "" || st.Status == statusIdle
+}
+
+func holderAlive(st ControlState) bool {
+	return pidAlive(st.PID)
+}
+
+func newRunID() string {
+	return fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+}
+
+func newHolder() string {
+	return fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+}
+
+func controlDoc(st ControlState) bson.M {
+	return bson.M{
+		"_id":            controlStateID,
+		"status":         st.Status,
+		"run_id":         st.RunID,
+		"target_version": st.TargetVersion,
+		"backup_id":      st.BackupID,
+		"holder":         st.Holder,
+		"pid":            st.PID,
+		"heartbeat":      time.Now().UTC(),
+	}
+}
+
+func insertControlState(db *store.DB, st ControlState) error {
 	if err := ensureControlCollection(db); err != nil {
 		return err
 	}
-	if state == "" {
-		_, err := db.C(controlColl).DeleteOne(db.Ctx(), bson.M{"_id": restoreMarkerID})
-		return err
-	}
-	_, err := db.C(controlColl).UpdateOne(db.Ctx(), bson.M{"_id": restoreMarkerID}, bson.M{
-		"$set": bson.M{"state": state, "updated_at": time.Now().UTC()},
-	}, options.Update().SetUpsert(true))
+	_, err := db.C(controlColl).InsertOne(db.Ctx(), controlDoc(st))
 	return err
 }
 
-func restoreState(db *store.DB) (string, error) {
-	doc, err := db.FindOne(controlColl, bson.M{"_id": restoreMarkerID})
-	if err == nil {
-		return store.Str(doc, "state"), nil
+func casControlState(db *store.DB, oldStatus, oldRunID string, next ControlState) error {
+	filter := bson.M{"_id": controlStateID, "status": oldStatus, "run_id": oldRunID}
+	if oldStatus == statusIdle && oldRunID == "" {
+		filter = bson.M{"_id": controlStateID, "status": statusIdle}
 	}
-	if err != store.ErrNoDocuments {
-		exists, existErr := collectionExists(db.Ctx(), db, controlColl)
-		if existErr != nil {
-			return "", err
-		}
-		if exists {
-			return "", err
-		}
-	}
-	// 兼容上一版把标记写在 ev_schema_flag 的库；新恢复不再写入该位置。
-	flag, flagErr := db.FindOne("ev_schema_flag", bson.M{"k": restoreStateKey})
-	if flagErr == store.ErrNoDocuments {
-		return "", nil
-	}
-	if flagErr != nil {
-		names, listErr := db.MDB.ListCollectionNames(db.Ctx(), bson.M{"name": "ev_schema_flag"})
-		if listErr != nil {
-			return "", flagErr
-		}
-		if len(names) == 0 {
-			return "", nil
-		}
-		return "", flagErr
-	}
-	return store.Str(flag, "v"), nil
-}
-
-func liveVersionLocks(db *store.DB) ([]bson.M, error) {
-	exists, err := collectionExists(db.Ctx(), db, migrationColl)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, nil
-	}
-	docs, err := db.Find(migrationColl, bson.M{}, nil, 0, 0)
-	if err != nil && err != store.ErrNoDocuments {
-		return nil, err
-	}
-	var live []bson.M
-	for _, doc := range docs {
-		id := store.Str(doc, "_id")
-		if !strings.HasSuffix(id, ":lock") {
-			continue
-		}
-		if pidAlive(int(store.Int64(doc, "pid"))) {
-			live = append(live, doc)
-		}
-	}
-	return live, nil
-}
-
-func loadControlLock(db *store.DB) (bson.M, error) {
-	doc, err := db.FindOne(controlColl, bson.M{"_id": controlLockID})
-	if err == store.ErrNoDocuments {
-		return nil, nil
-	}
-	if err != nil {
-		exists, existErr := collectionExists(db.Ctx(), db, controlColl)
-		if existErr != nil {
-			return nil, err
-		}
-		if !exists {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return doc, nil
-}
-
-func refuseLiveMigrateLock(db *store.DB) error {
-	live, err := liveVersionLocks(db)
+	res, err := db.C(controlColl).UpdateOne(db.Ctx(), filter, bson.M{"$set": controlDoc(next)})
 	if err != nil {
 		return err
 	}
-	if len(live) > 0 {
-		return fmt.Errorf("有活动的迁移锁，拒绝恢复")
-	}
-	lock, err := loadControlLock(db)
-	if err != nil {
-		return err
-	}
-	if lock == nil {
-		return nil
-	}
-	kind := store.Str(lock, "kind")
-	if kind == "migrate" && pidAlive(int(store.Int64(lock, "pid"))) {
-		return fmt.Errorf("有活动的迁移锁，拒绝恢复")
+	if res.MatchedCount == 0 {
+		return fmt.Errorf("控制状态已变化，拒绝覆盖")
 	}
 	return nil
 }
 
-func acquireControlLock(db *store.DB, kind string, allowRestoreTakeover bool) (string, error) {
-	if err := ensureControlCollection(db); err != nil {
-		return "", err
+func beginControl(db *store.DB, status, version, backupID string) (ControlState, error) {
+	cur, err := loadControlState(db)
+	if err != nil {
+		return ControlState{}, err
 	}
-	owner := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
-	doc := bson.M{
-		"_id": controlLockID, "kind": kind, "owner": owner,
-		"pid": os.Getpid(), "locked_at": time.Now().UTC(),
+	if !controlIdle(cur) {
+		return ControlState{}, fmt.Errorf("当前状态为 %s，拒绝开始新任务", cur.Status)
 	}
-	_, err := db.C(controlColl).InsertOne(db.Ctx(), doc)
-	if err == nil {
-		return owner, nil
+	next := ControlState{
+		Status: status, RunID: newRunID(), TargetVersion: version, BackupID: backupID,
+		Holder: newHolder(), PID: os.Getpid(), Heartbeat: time.Now().UTC(),
 	}
-	if !store.IsDup(err) {
-		return "", err
+	exists, err := collectionExists(db.Ctx(), db, controlColl)
+	if err != nil {
+		return ControlState{}, err
 	}
-	cur, findErr := loadControlLock(db)
-	if findErr != nil {
-		return "", findErr
-	}
-	if cur == nil {
-		if _, err := db.C(controlColl).InsertOne(db.Ctx(), doc); err != nil {
+	if !exists {
+		if err := insertControlState(db, next); err != nil {
 			if store.IsDup(err) {
-				return "", fmt.Errorf("迁移控制锁被占用，拒绝并发")
+				return ControlState{}, fmt.Errorf("控制状态已变化，拒绝覆盖")
 			}
-			return "", err
+			return ControlState{}, err
 		}
-		return owner, nil
+		return next, nil
 	}
-	curKind := store.Str(cur, "kind")
-	alive := pidAlive(int(store.Int64(cur, "pid")))
-	if alive && !(allowRestoreTakeover && curKind == "restore") {
-		if kind == "restore" && curKind == "migrate" {
-			return "", fmt.Errorf("有活动的迁移锁，拒绝恢复")
+	doc, findErr := db.FindOne(controlColl, bson.M{"_id": controlStateID})
+	if findErr == store.ErrNoDocuments {
+		if err := insertControlState(db, next); err != nil {
+			if store.IsDup(err) {
+				return ControlState{}, fmt.Errorf("控制状态已变化，拒绝覆盖")
+			}
+			return ControlState{}, err
 		}
-		return "", fmt.Errorf("迁移控制锁被占用，拒绝并发")
+		return next, nil
 	}
-	res, delErr := db.C(controlColl).DeleteOne(db.Ctx(), bson.M{"_id": controlLockID, "owner": store.Str(cur, "owner")})
-	if delErr != nil {
-		return "", delErr
+	if findErr != nil {
+		return ControlState{}, findErr
 	}
-	if res.DeletedCount == 0 {
-		return "", fmt.Errorf("迁移控制锁被占用，拒绝并发")
+	curStatus := store.Str(doc, "status")
+	if curStatus != statusIdle && curStatus != "" {
+		return ControlState{}, fmt.Errorf("当前状态为 %s，拒绝开始新任务", curStatus)
 	}
-	if _, err := db.C(controlColl).InsertOne(db.Ctx(), doc); err != nil {
-		if store.IsDup(err) {
-			return "", fmt.Errorf("迁移控制锁被占用，拒绝并发")
+	if curStatus == "" {
+		curStatus = statusIdle
+	}
+	if err := casControlState(db, curStatus, store.Str(doc, "run_id"), next); err != nil {
+		if err2 := casControlState(db, statusIdle, "", next); err2 != nil {
+			return ControlState{}, err
 		}
-		return "", err
 	}
-	return owner, nil
+	return next, nil
 }
 
-func releaseControlLock(db *store.DB, owner string) {
-	if owner == "" {
+func takeoverControl(db *store.DB, wantStatus, wantRunID, wantBackupID string) (ControlState, error) {
+	cur, err := loadControlState(db)
+	if err != nil {
+		return ControlState{}, err
+	}
+	if cur.Status != wantStatus {
+		return ControlState{}, fmt.Errorf("当前状态为 %s，不能按 %s 接管", cur.Status, wantStatus)
+	}
+	if cur.RunID != wantRunID {
+		return ControlState{}, fmt.Errorf("运行编号不一致，拒绝接管")
+	}
+	if wantBackupID != "" && cur.BackupID != "" && cur.BackupID != wantBackupID {
+		return ControlState{}, fmt.Errorf("恢复中的状态只能由同一备份编号接续")
+	}
+	if holderAlive(cur) {
+		return ControlState{}, fmt.Errorf("持有者仍在运行，拒绝抢占")
+	}
+	next := cur
+	next.Holder = newHolder()
+	next.PID = os.Getpid()
+	next.Heartbeat = time.Now().UTC()
+	if wantBackupID != "" {
+		next.BackupID = wantBackupID
+	}
+	filter := bson.M{"_id": controlStateID, "status": wantStatus, "run_id": wantRunID, "holder": cur.Holder}
+	res, err := db.C(controlColl).UpdateOne(db.Ctx(), filter, bson.M{"$set": controlDoc(next)})
+	if err != nil {
+		return ControlState{}, err
+	}
+	if res.MatchedCount == 0 {
+		return ControlState{}, fmt.Errorf("接管前运行编号已变化，拒绝接管")
+	}
+	after, err := loadControlState(db)
+	if err != nil {
+		return ControlState{}, err
+	}
+	if after.RunID != wantRunID || after.Status != wantStatus {
+		return ControlState{}, fmt.Errorf("接管后运行编号不一致，拒绝继续")
+	}
+	return after, nil
+}
+
+func updateControlBackup(db *store.DB, st ControlState, backupID string) (ControlState, error) {
+	next := st
+	next.BackupID = backupID
+	next.Heartbeat = time.Now().UTC()
+	if err := casControlState(db, st.Status, st.RunID, next); err != nil {
+		return ControlState{}, err
+	}
+	return next, nil
+}
+
+func touchControl(db *store.DB, st ControlState) error {
+	_, err := db.C(controlColl).UpdateOne(db.Ctx(), bson.M{
+		"_id": controlStateID, "status": st.Status, "run_id": st.RunID, "holder": st.Holder,
+	}, bson.M{"$set": bson.M{"heartbeat": time.Now().UTC()}})
+	return err
+}
+
+func finishControl(db *store.DB, st ControlState) error {
+	idle := ControlState{Status: statusIdle, RunID: st.RunID, Holder: st.Holder, PID: os.Getpid()}
+	return casControlState(db, st.Status, st.RunID, idle)
+}
+
+func markHolderStopped(db *store.DB, st ControlState) {
+	if st.RunID == "" || controlIdle(st) {
 		return
 	}
-	_, _ = db.C(controlColl).DeleteOne(db.Ctx(), bson.M{"_id": controlLockID, "owner": owner})
+	_, _ = db.C(controlColl).UpdateOne(db.Ctx(), bson.M{
+		"_id": controlStateID, "status": st.Status, "run_id": st.RunID, "holder": st.Holder,
+	}, bson.M{"$set": bson.M{"pid": 0, "heartbeat": time.Now().UTC()}})
 }
 
-func refuseIfRestoring(db *store.DB, action string) error {
-	state, err := restoreState(db)
+func requireIdleControl(db *store.DB, action string) error {
+	st, err := loadControlState(db)
 	if err != nil {
 		return err
 	}
-	if state != "" {
-		return fmt.Errorf("上次恢复未完成（%s），拒绝%s。请重试 restore", state, action)
+	if !controlIdle(st) {
+		return fmt.Errorf("当前状态为 %s，拒绝%s", st.Status, action)
 	}
 	return nil
 }

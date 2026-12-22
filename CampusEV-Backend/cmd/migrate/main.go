@@ -15,7 +15,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "用法: go run ./cmd/migrate <up|precheck|stamp|backup|restore> [backup-id]")
+		fmt.Fprintln(os.Stderr, "用法: go run ./cmd/migrate <up|precheck|stamp|backup|restore|down> [backup-id|--confirm]")
 		os.Exit(2)
 	}
 	cfg := config.LoadDB()
@@ -81,6 +81,22 @@ func main() {
 			fail(err)
 		}
 		fmt.Println("已从备份恢复", os.Args[2])
+	case "down":
+		if len(os.Args) >= 3 && os.Args[2] == "--confirm" {
+			opts.ConfirmDown = true
+		}
+		if !opts.ConfirmDown {
+			_, preview, err := db.DownPreview(context.Background(), database, opts)
+			if err != nil {
+				fail(err)
+			}
+			fmt.Print(preview)
+			fail(fmt.Errorf("down 只能在停写期间使用。确认后执行: go run ./cmd/migrate down --confirm"))
+		}
+		if err := db.Down(context.Background(), database, opts); err != nil {
+			fail(err)
+		}
+		fmt.Println("已回退到最近一次 up 的备份")
 	default:
 		fail(fmt.Errorf("未知命令 %s", cmd))
 	}

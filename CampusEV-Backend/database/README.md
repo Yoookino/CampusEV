@@ -16,9 +16,10 @@ go run ./cmd/server
 - `up` 按登记顺序执行尚未完成的版本。写入前备份将改动的非 legacy 集合。
 - `stamp` 只给已经完成 V6 的库登记版本，不改业务数据。
 - `backup` / `restore <backup-id>` 备份或恢复非 legacy 集合。
+- `down` 用最近一次 `up` 的备份做恢复。升级后的新写入会丢失，只能在停写期间使用。先运行 `go run ./cmd/migrate down` 查看将丢失的内容，确认后运行 `go run ./cmd/migrate down --confirm`。
 - 目标不是本机，或库名不是 `campus_ev_it_*` 且进程环境没有 `EV_MIGRATE_AUTHORIZE=1` 时，写入命令会拒绝执行。`campus_ev` 需要当次明确授权。授权不能从 `.env` 继承。
 - 已完成 V6 的库不能用 `up` 重跑初始化。`seed` 只初始化空业务库。
-- 恢复会先校验备份清单、文件和计数，再改数据。中途失败会回到恢复前状态；若回退也失败，库会标记为不可启动，可重试 `restore`。
+- 恢复会先校验备份清单、文件和计数，再把控制状态改成 `restoring`。中途失败时库保持不可启动，只能用同一备份编号重试 `restore`。
 - 版本异常落库后，需处理并删除对应异常记录，再重新执行 `up` 验收。`stamp` 不能把 `running`/`blocked` 改成完成。
 
 已完成 V6 的现有库：
@@ -30,13 +31,19 @@ go run ./cmd/server
 
 ## 新增一个迁移版本
 
-1. 在 `internal/db/` 增加版本实现。按 `_id` 分批，已处理文档跳过，每批成功后调用 `Run.SaveProgress`。异常用 `Run.LogAnomaly` 记录，异常未清零前不要把版本标成完成。
+1. 在 `internal/db/` 增加版本实现。按下面顺序写 `Apply`：
+   - `docs, err := run.NextBatch(ctx, coll, pendingFilter)` 读取下一批仍符合迁移前条件的文档。`_id` 可以是混合类型。
+   - 对每条文档按原状态、原类型做条件更新，并核对匹配数；零匹配视为本条已被处理或已被别人改过，不要用旧文档整份覆盖。
+   - 整批成功后调用 `run.MarkBatch(docs)`。`SaveProgress` 只保存当前进度，不推进水位，不能代替 `MarkBatch`。
+   - 重放不能保证无条件 `$inc` 只执行一次。
+   - 如能写出迁移前条件，填到 `Version.Pending`。完成前框架会核对仍符合该条件的文档数为 0，不为 0 就不能标记完成。
+   - 异常用 `Run.LogAnomaly` 记录，异常未清零前不要把版本标成完成。
 2. 在 `internal/db/migrate_runner.go` 的 `registeredVersions()` 里追加该版本，版本号排在已有版本之后。
 3. 把 `internal/db/schema_version.go` 的 `RequiredSchemaVersion` 改成新版本号。启动检查会要求这个版本。
 4. 为该版本补集成测试：空跑、中断后续跑、重复执行、缺备份拒绝、从备份恢复。测试使用 `internal/testdb`，库名是独立的 `campus_ev_it_*`。
 5. 不要在 `cmd/server` 启动路径调用新版本。不要改、覆盖或删除 `legacy_ev_*`。
 
-版本进度写在 `ev_schema_migration`，异常写在 `ev_migrate_anomaly`。当前模式版本写在 `ev_schema_flag` 的 `schema_version`。
+版本进度写在 `ev_schema_migration`，异常写在 `ev_migrate_anomaly`。当前模式版本写在 `ev_schema_flag` 的 `schema_version`。权威运行状态写在 `ev_migrate_control` 的一条记录里，取值只有 `idle`、`migrating`、`restoring`。服务只在 `idle` 且版本符合要求时启动。控制集合不存在时按 `idle` 处理。
 
 ## 新增一个集成测试
 

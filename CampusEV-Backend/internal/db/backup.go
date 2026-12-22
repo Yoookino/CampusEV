@@ -171,6 +171,14 @@ func readCollectionMeta(ctx context.Context, db *store.DB, name string) (collBac
 		if v, ok := opts["validationAction"].(string); ok {
 			meta.ValidationAction = v
 		}
+		if len(meta.Validator) > 0 {
+			if meta.ValidationLevel == "" {
+				meta.ValidationLevel = "strict"
+			}
+			if meta.ValidationAction == "" {
+				meta.ValidationAction = "error"
+			}
+		}
 	}
 	indexes, err := listIndexJSON(ctx, db, name)
 	if err != nil {
@@ -198,8 +206,15 @@ func readCollectionMeta(ctx context.Context, db *store.DB, name string) (collBac
 
 // BackupCollections 备份将要修改的非 legacy 集合，并保存索引、校验器和集合存在性。
 func BackupCollections(ctx context.Context, db *store.DB, colls []string, root, version string) (string, error) {
-	if err := refuseIfRestoring(db, "备份"); err != nil {
+	st, err := loadControlState(db)
+	if err != nil {
 		return "", err
+	}
+	if st.Status == statusRestoring {
+		return "", fmt.Errorf("恢复未完成，拒绝备份")
+	}
+	if version == "manual" && !controlIdle(st) {
+		return "", fmt.Errorf("当前状态为 %s，拒绝手工备份", st.Status)
 	}
 	if err := os.MkdirAll(root, 0755); err != nil {
 		return "", err
@@ -480,39 +495,76 @@ func restoreOneCollection(ctx context.Context, db *store.DB, item collBackupMeta
 		return err
 	}
 	if !exists {
-		opts := options.CreateCollection()
-		if validator != nil {
-			opts.SetValidator(validator)
-		}
-		if item.ValidationLevel != "" {
-			opts.SetValidationLevel(item.ValidationLevel)
-		}
-		if item.ValidationAction != "" {
-			opts.SetValidationAction(item.ValidationAction)
-		}
-		if err := db.MDB.CreateCollection(ctx, item.Name, opts); err != nil {
+		if err := db.MDB.CreateCollection(ctx, item.Name); err != nil {
 			return err
 		}
 	} else {
+		if err := relaxCollectionForRestore(ctx, db, item); err != nil {
+			return err
+		}
 		if _, err := db.C(item.Name).DeleteMany(ctx, bson.M{}); err != nil {
 			return err
 		}
-		if err := restoreValidator(ctx, db, item, validator); err != nil {
+	}
+	if len(docs) > 0 {
+		items := make([]any, 0, len(docs))
+		for _, doc := range docs {
+			items = append(items, doc)
+		}
+		if _, err := db.C(item.Name).InsertMany(ctx, items); err != nil {
 			return err
 		}
 	}
 	if err := syncIndexes(ctx, db, item); err != nil {
 		return err
 	}
-	if len(docs) == 0 {
-		return nil
+	return restoreValidator(ctx, db, item, validator)
+}
+
+func backupIndexNames(item collBackupMeta) map[string]bool {
+	out := map[string]bool{"_id_": true}
+	for _, raw := range item.Indexes {
+		doc, err := indexDocFromJSON(raw)
+		if err != nil {
+			continue
+		}
+		if name := indexNameOf(doc); name != "" {
+			out[name] = true
+		}
 	}
-	items := make([]any, 0, len(docs))
-	for _, doc := range docs {
-		items = append(items, doc)
+	return out
+}
+
+func relaxCollectionForRestore(ctx context.Context, db *store.DB, item collBackupMeta) error {
+	if err := db.MDB.RunCommand(ctx, bson.D{
+		{Key: "collMod", Value: item.Name},
+		{Key: "validationLevel", Value: "off"},
+	}).Err(); err != nil {
+		return err
 	}
-	_, err = db.C(item.Name).InsertMany(ctx, items)
-	return err
+	want := backupIndexNames(item)
+	current, err := currentIndexDocs(ctx, db, item.Name)
+	if err != nil {
+		return err
+	}
+	for _, doc := range current {
+		name := indexNameOf(doc)
+		if name == "" || name == "_id_" || want[name] {
+			continue
+		}
+		unique := false
+		if v, ok := indexField(doc, "unique"); ok {
+			unique, _ = v.(bool)
+		}
+		if !unique {
+			continue
+		}
+		// 只去掉会挡住旧数据的新增唯一索引；恢复路径不删除备份中已有的旧索引。
+		if _, err := db.C(item.Name).Indexes().DropOne(ctx, name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func decodeOptionalDoc(raw json.RawMessage) (bson.D, error) {
@@ -536,13 +588,25 @@ func restoreValidator(ctx context.Context, db *store.DB, item collBackupMeta, va
 	} else {
 		cmd = append(cmd, bson.E{Key: "validator", Value: validator})
 	}
-	if item.ValidationLevel != "" {
-		cmd = append(cmd, bson.E{Key: "validationLevel", Value: item.ValidationLevel})
-	} else if validator == nil {
-		cmd = append(cmd, bson.E{Key: "validationLevel", Value: "off"})
+	level := item.ValidationLevel
+	action := item.ValidationAction
+	if validator == nil {
+		if level == "" {
+			level = "off"
+		}
+	} else {
+		if level == "" {
+			level = "strict"
+		}
+		if action == "" {
+			action = "error"
+		}
 	}
-	if item.ValidationAction != "" {
-		cmd = append(cmd, bson.E{Key: "validationAction", Value: item.ValidationAction})
+	if level != "" {
+		cmd = append(cmd, bson.E{Key: "validationLevel", Value: level})
+	}
+	if action != "" {
+		cmd = append(cmd, bson.E{Key: "validationAction", Value: action})
 	}
 	return db.MDB.RunCommand(ctx, cmd).Err()
 }
@@ -727,6 +791,29 @@ func indexModelFromDef(doc bson.D) (mongo.IndexModel, error) {
 	return mongo.IndexModel{Keys: keys, Options: opt}, nil
 }
 
+func collectionValidationMode(ctx context.Context, db *store.DB, name string) (string, string, error) {
+	specs, err := db.MDB.ListCollectionSpecifications(ctx, bson.M{"name": name})
+	if err != nil {
+		return "", "", err
+	}
+	if len(specs) != 1 || len(specs[0].Options) == 0 {
+		return "strict", "error", nil
+	}
+	var opts bson.M
+	if err := bson.Unmarshal(specs[0].Options, &opts); err != nil {
+		return "", "", err
+	}
+	level, _ := opts["validationLevel"].(string)
+	action, _ := opts["validationAction"].(string)
+	if level == "" {
+		level = "strict"
+	}
+	if action == "" {
+		action = "error"
+	}
+	return level, action, nil
+}
+
 func collectionValidator(ctx context.Context, db *store.DB, name string) (bool, error) {
 	specs, err := db.MDB.ListCollectionSpecifications(ctx, bson.M{"name": name})
 	if err != nil {
@@ -785,6 +872,22 @@ func verifyRestored(ctx context.Context, db *store.DB, loaded *loadedBackup) err
 		if wantValidator != gotValidator {
 			return fmt.Errorf("恢复后集合 %s 校验器有无与备份不一致", item.Name)
 		}
+		gotLevel, gotAction, err := collectionValidationMode(ctx, db, item.Name)
+		if err != nil {
+			return err
+		}
+		wantLevel, wantAction := item.ValidationLevel, item.ValidationAction
+		if wantValidator {
+			if wantLevel == "" {
+				wantLevel = "strict"
+			}
+			if wantAction == "" {
+				wantAction = "error"
+			}
+		}
+		if wantValidator && (gotLevel != wantLevel || gotAction != wantAction) {
+			return fmt.Errorf("恢复后集合 %s 校验级别或动作不一致", item.Name)
+		}
 		current, err := currentIndexDocs(ctx, db, item.Name)
 		if err != nil {
 			return err
@@ -823,18 +926,40 @@ func verifyRestored(ctx context.Context, db *store.DB, loaded *loadedBackup) err
 	return nil
 }
 
-func latestDoneVersion(db *store.DB, versions []Version) (string, error) {
-	latest := ""
+func latestRollbackBackupID(db *store.DB, versions []Version) (string, string, error) {
+	st, err := loadControlState(db)
+	if err != nil {
+		return "", "", err
+	}
+	if (st.Status == statusMigrating || st.Status == statusRestoring) && st.BackupID != "" {
+		return st.BackupID, st.TargetVersion, nil
+	}
+	latestVer := ""
+	latestBackup := ""
+	rolledVer := ""
+	rolledBackup := ""
 	for _, ver := range versions {
 		rec, err := loadRecord(db, ver.ID)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		if rec != nil && store.Str(rec, "status") == "done" {
-			latest = ver.ID
+		if rec == nil {
+			continue
+		}
+		status := store.Str(rec, "status")
+		if status == "done" || status == "running" || status == "blocked" {
+			latestVer = ver.ID
+			latestBackup = store.Str(rec, "backup_id")
+		}
+		if status == "rolled_back" && store.Str(rec, "backup_id") != "" {
+			rolledVer = ver.ID
+			rolledBackup = store.Str(rec, "backup_id")
 		}
 	}
-	return latest, nil
+	if latestBackup != "" {
+		return latestBackup, latestVer, nil
+	}
+	return rolledBackup, rolledVer, nil
 }
 
 func refuseNonLatestVersionRestore(db *store.DB, loaded *loadedBackup, opts Options) error {
@@ -842,15 +967,15 @@ func refuseNonLatestVersionRestore(db *store.DB, loaded *loadedBackup, opts Opti
 	if version == "" || version == "manual" || version == "safety" {
 		return nil
 	}
-	latest, err := latestDoneVersion(db, opts.Versions)
+	wantID, latest, err := latestRollbackBackupID(db, opts.Versions)
 	if err != nil {
 		return err
 	}
-	if latest == "" {
+	if wantID == "" {
 		return nil
 	}
-	if version != latest {
-		return fmt.Errorf("只能从最新版本 %s 回滚，拒绝恢复非末版 %s。跨版回滚请按顺序逐版执行", latest, version)
+	if loaded.Manifest.ID != wantID {
+		return fmt.Errorf("只能用最近一次 up 的备份回滚（版本 %s，备份 %s），拒绝恢复 %s", latest, wantID, loaded.Manifest.ID)
 	}
 	return nil
 }
@@ -886,7 +1011,7 @@ func saveRestoreAudit(db *store.DB, backupID, status string) error {
 	return err
 }
 
-// RestoreBackup 按固定顺序恢复：取锁、校验整份备份、写恢复标记、改数据、核对并清除标记。
+// RestoreBackup 按固定顺序恢复：校验整份备份、进入 restoring、改数据、核对并回到 idle。
 func RestoreBackup(ctx context.Context, db *store.DB, root, backupID string, opts Options) error {
 	if root == "" {
 		root = defaultBackupRoot()
@@ -896,49 +1021,74 @@ func RestoreBackup(ctx context.Context, db *store.DB, root, backupID string, opt
 	if err := guardWriteHandle(ctx, db, opts); err != nil {
 		return err
 	}
-	if err := ensureControlCollection(db); err != nil {
-		return err
-	}
-	marker, err := restoreState(db)
-	if err != nil {
-		return err
-	}
-	if marker == "" {
-		if err := refuseLiveMigrateLock(db); err != nil {
-			return err
-		}
-	} else if err := refuseLiveMigrateLock(db); err != nil {
-		// 恢复中断后只允许重试恢复；若此时出现活动迁移锁仍拒绝，且不清别人的锁。
-		return err
-	}
-	owner, err := acquireControlLock(db, "restore", marker != "")
-	if err != nil {
-		return err
-	}
-	defer releaseControlLock(db, owner)
-	crashIf("locked")
-
 	loaded, err := ValidateBackup(root, backupID)
 	if err != nil {
 		return err
 	}
-	if err := refuseNonLatestVersionRestore(db, loaded, opts); err != nil {
+	st, err := loadControlState(db)
+	if err != nil {
 		return err
 	}
+	var run ControlState
+	switch {
+	case st.Status == statusRestoring:
+		if st.BackupID != backupID {
+			return fmt.Errorf("恢复中的状态只能由同一备份编号接续")
+		}
+		if holderAlive(st) {
+			return fmt.Errorf("持有者仍在运行，拒绝抢占")
+		}
+		run, err = takeoverControl(db, statusRestoring, st.RunID, backupID)
+		if err != nil {
+			return err
+		}
+	case st.Status == statusMigrating:
+		wantID, _, err := latestRollbackBackupID(db, opts.Versions)
+		if err != nil {
+			return err
+		}
+		if wantID != "" && wantID != backupID {
+			return fmt.Errorf("迁移中只能用本次运行的备份回退")
+		}
+		if st.BackupID != "" && wantID == "" && st.BackupID != backupID {
+			return fmt.Errorf("迁移中只能用本次运行的备份回退")
+		}
+		if holderAlive(st) {
+			return fmt.Errorf("有活动的迁移任务，拒绝恢复")
+		}
+		if _, err := takeoverControl(db, statusMigrating, st.RunID, st.BackupID); err != nil {
+			return err
+		}
+		run, err = beginRestoreFromMigrating(db, backupID)
+		if err != nil {
+			return err
+		}
+	default:
+		if err := refuseNonLatestVersionRestore(db, loaded, opts); err != nil {
+			return err
+		}
+		run, err = beginControl(db, statusRestoring, loaded.Manifest.Version, backupID)
+		if err != nil {
+			return err
+		}
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			markHolderStopped(db, run)
+		}
+	}()
+	crashIf("locked")
 	if err := preflightIndexConflicts(ctx, db, loaded); err != nil {
 		return err
 	}
 	crashIf("validated")
+	crashIf("marked")
 
 	beforeLegacy, err := listLegacyCounts(ctx, db)
 	if err != nil {
 		return err
 	}
-	if err := setRestoreState(db, "in_progress:"+backupID); err != nil {
-		return err
-	}
-	crashIf("marked")
-
 	if err := applyLoadedBackup(ctx, db, loaded, RestoreAbortAfter); err != nil {
 		return fmt.Errorf("恢复未完成，库保持不可启动，请重试 restore: %w", err)
 	}
@@ -958,10 +1108,82 @@ func RestoreBackup(ctx context.Context, db *store.DB, root, backupID string, opt
 		}
 	}
 	crashIf("verified")
-	if err := setRestoreState(db, ""); err != nil {
+	if err := finishControl(db, run); err != nil {
 		return err
 	}
+	finished = true
 	return nil
+}
+
+func beginRestoreFromMigrating(db *store.DB, backupID string) (ControlState, error) {
+	cur, err := loadControlState(db)
+	if err != nil {
+		return ControlState{}, err
+	}
+	next := cur
+	next.Status = statusRestoring
+	next.BackupID = backupID
+	next.Holder = newHolder()
+	next.PID = os.Getpid()
+	if err := casControlState(db, statusMigrating, cur.RunID, next); err != nil {
+		return ControlState{}, err
+	}
+	return next, nil
+}
+
+// DownPreview 列出用最近一次 up 备份回退时会丢失的内容。
+func DownPreview(ctx context.Context, db *store.DB, opts Options) (string, string, error) {
+	opts = normalizeOpts(opts)
+	backupID, version, err := latestRollbackBackupID(db, opts.Versions)
+	if err != nil {
+		return "", "", err
+	}
+	if backupID == "" {
+		return "", "", fmt.Errorf("没有可回退的 up 备份")
+	}
+	loaded, err := ValidateBackup(opts.BackupRoot, backupID)
+	if err != nil {
+		return "", "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "down 将恢复备份 %s（版本 %s）。升级后的新写入会丢失：\n", backupID, version)
+	for _, item := range loaded.Manifest.Items {
+		if isControlName(item.Name) {
+			continue
+		}
+		exists, err := collectionExists(ctx, db, item.Name)
+		if err != nil {
+			return "", "", err
+		}
+		cur := int64(0)
+		if exists {
+			cur, err = db.CountCtx(ctx, item.Name, bson.M{})
+			if err != nil {
+				return "", "", err
+			}
+		}
+		if !item.Exists || cur != item.Count {
+			fmt.Fprintf(&b, "- %s 当前 %d 条，备份 %d 条\n", item.Name, cur, item.Count)
+		}
+	}
+	return backupID, b.String(), nil
+}
+
+// Down 用最近一次 up 的备份做恢复。必须显式确认，且只能在停写期间使用。
+func Down(ctx context.Context, db *store.DB, opts Options) error {
+	opts = normalizeOpts(opts)
+	if !opts.ConfirmDown {
+		_, preview, err := DownPreview(ctx, db, opts)
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("down 会丢失升级后的写入，只能在停写期间使用。请先核对下列内容并传入确认参数:\n%s", preview)
+	}
+	backupID, _, err := DownPreview(ctx, db, opts)
+	if err != nil {
+		return err
+	}
+	return RestoreBackup(ctx, db, opts.BackupRoot, backupID, opts)
 }
 
 // LatestBackupID 返回某版本最近一次备份编号。

@@ -16,10 +16,12 @@ import (
 )
 
 // Version 描述一个可执行的迁移版本。后续组按同样结构追加。
+// Pending 可选：完成前仍符合迁移前条件的文档过滤器，按集合给出。不填则不做这项核对。
 type Version struct {
 	ID          string
 	Collections []string
 	Apply       func(ctx context.Context, db *store.DB, run *Run) error
+	Pending     map[string]bson.M
 }
 
 type collProgress struct {
@@ -47,13 +49,14 @@ type Run struct {
 
 // Options 控制迁移命令。
 type Options struct {
-	MongoURI   string
-	DBName     string
-	Authorize  bool
-	BackupRoot string
-	BatchSize  int
-	StopAfter  int
-	Versions   []Version
+	MongoURI    string
+	DBName      string
+	Authorize   bool
+	BackupRoot  string
+	BatchSize   int
+	StopAfter   int
+	Versions    []Version
+	ConfirmDown bool
 }
 
 func defaultBackupRoot() string {
@@ -197,8 +200,15 @@ func classifyAndGuardUp(db *store.DB, opts Options, customVersions bool) error {
 	if got != "" && got != RequiredSchemaVersion && !isRegisteredVersion(got, opts.Versions) {
 		return fmt.Errorf("当前模式版本 %s 无法由本程序处理，拒绝降级或覆盖", got)
 	}
-	if err := refuseIfRestoring(db, "迁移"); err != nil {
+	st, err := loadControlState(db)
+	if err != nil {
 		return err
+	}
+	if st.Status == statusRestoring {
+		return fmt.Errorf("恢复未完成，拒绝迁移。请用同一备份重试 restore")
+	}
+	if st.Status == statusMigrating && holderAlive(st) {
+		return fmt.Errorf("迁移任务仍在运行，拒绝并发")
 	}
 	n, err := persistedAnomalyCount(db, "")
 	if err != nil {
@@ -236,17 +246,44 @@ func Up(ctx context.Context, db *store.DB, opts Options) error {
 	if err := classifyAndGuardUp(db, opts, customVersions); err != nil {
 		return err
 	}
-	if err := ensureMetaCollections(db); err != nil {
-		return err
-	}
-	owner, err := acquireControlLock(db, "migrate", false)
+	st, err := loadControlState(db)
 	if err != nil {
 		return err
 	}
-	defer releaseControlLock(db, owner)
-	for _, ver := range opts.Versions {
-		if err := runVersion(ctx, db, ver, opts); err != nil {
+	var run ControlState
+	continuing := false
+	if st.Status == statusMigrating {
+		run, err = takeoverControl(db, statusMigrating, st.RunID, st.BackupID)
+		if err != nil {
 			return err
+		}
+		continuing = true
+	} else {
+		target := opts.Versions[len(opts.Versions)-1].ID
+		run, err = beginControl(db, statusMigrating, target, "")
+		if err != nil {
+			return err
+		}
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			markHolderStopped(db, run)
+		}
+	}()
+	if err := ensureMetaCollections(db); err != nil {
+		return err
+	}
+	for _, ver := range opts.Versions {
+		backupID, err := runVersion(ctx, db, ver, opts, &run, continuing)
+		if err != nil {
+			return err
+		}
+		if backupID != "" && run.BackupID != backupID {
+			run, err = updateControlBackup(db, run, backupID)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	n, err := persistedAnomalyCount(db, "")
@@ -256,7 +293,14 @@ func Up(ctx context.Context, db *store.DB, opts Options) error {
 	if n > 0 {
 		return fmt.Errorf("仍有 %d 条未决迁移异常，未登记模式版本", n)
 	}
-	return writeSchemaVersion(db, opts.Versions[len(opts.Versions)-1].ID)
+	if err := writeSchemaVersion(db, opts.Versions[len(opts.Versions)-1].ID); err != nil {
+		return err
+	}
+	if err := finishControl(db, run); err != nil {
+		return err
+	}
+	finished = true
+	return nil
 }
 
 func ensureMetaCollections(db *store.DB) error {
@@ -279,48 +323,42 @@ func ensureMetaCollections(db *store.DB) error {
 	return nil
 }
 
-func runVersion(ctx context.Context, db *store.DB, ver Version, opts Options) error {
+func runVersion(ctx context.Context, db *store.DB, ver Version, opts Options, ctrl *ControlState, continuing bool) (string, error) {
 	rec, err := loadRecord(db, ver.ID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if rec != nil && store.Str(rec, "status") == "done" {
-		return nil
-	}
-	owner, err := acquireVersionLock(db, ver.ID)
-	if err != nil {
-		return err
-	}
-	defer releaseVersionLock(db, ver.ID, owner)
-
-	rec, err = loadRecord(db, ver.ID)
-	if err != nil {
-		return err
-	}
-	if rec != nil && store.Str(rec, "status") == "done" {
-		return nil
+		return store.Str(rec, "backup_id"), nil
 	}
 	if rec != nil && store.Str(rec, "status") == "blocked" {
 		n, err := persistedAnomalyCount(db, ver.ID)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if n > 0 {
-			return fmt.Errorf("版本 %s 仍有未决异常，不能继续完成", ver.ID)
+			return "", fmt.Errorf("版本 %s 仍有未决异常，不能继续完成", ver.ID)
 		}
 	}
 
 	backupID := ""
-	if rec != nil {
+	if continuing && rec != nil && store.Str(rec, "status") != "rolled_back" {
 		backupID = store.Str(rec, "backup_id")
 	}
 	if backupID == "" {
 		backupID, err = BackupCollections(ctx, db, ver.Collections, opts.BackupRoot, ver.ID)
 		if err != nil {
-			return fmt.Errorf("版本 %s 没有可用备份，拒绝执行: %w", ver.ID, err)
+			return "", fmt.Errorf("版本 %s 没有可用备份，拒绝执行: %w", ver.ID, err)
 		}
 	} else if _, err := ValidateBackup(opts.BackupRoot, backupID); err != nil {
-		return fmt.Errorf("版本 %s 的备份 %s 不可用，拒绝执行: %w", ver.ID, backupID, err)
+		return "", fmt.Errorf("版本 %s 的备份 %s 不可用，拒绝执行: %w", ver.ID, backupID, err)
+	}
+	if ctrl != nil && backupID != "" && ctrl.BackupID != backupID {
+		next, err := updateControlBackup(db, *ctrl, backupID)
+		if err != nil {
+			return "", err
+		}
+		*ctrl = next
 	}
 
 	now := time.Now().UTC()
@@ -333,7 +371,8 @@ func runVersion(ctx context.Context, db *store.DB, ver Version, opts Options) er
 		"anomaly_count": int64(0),
 	}
 	progress := map[string]collProgress{}
-	if rec != nil {
+	reset := rec == nil || store.Str(rec, "status") == "rolled_back" || !continuing
+	if rec != nil && !reset {
 		start["processed"] = store.Int64(rec, "processed")
 		start["last_id"] = rec["last_id"]
 		start["started_at"] = rec["started_at"]
@@ -341,7 +380,7 @@ func runVersion(ctx context.Context, db *store.DB, ver Version, opts Options) er
 		progress = loadProgressMap(rec)
 	}
 	if err := saveRecord(db, ver.ID, start); err != nil {
-		return err
+		return "", err
 	}
 
 	run := &Run{
@@ -353,7 +392,7 @@ func runVersion(ctx context.Context, db *store.DB, ver Version, opts Options) er
 		BackupID:   backupID,
 		Progress:   progress,
 	}
-	if rec != nil {
+	if rec != nil && !reset {
 		run.LastID = rec["last_id"]
 		run.LastColl = store.Str(rec, "last_coll")
 		run.Processed = store.Int64(rec, "processed")
@@ -362,25 +401,22 @@ func runVersion(ctx context.Context, db *store.DB, ver Version, opts Options) er
 	}
 	nAnom, err := persistedAnomalyCount(db, ver.ID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	run.Anomalies = nAnom
 	if err := run.clearInFlight(); err != nil {
-		return err
+		return "", err
 	}
 	if err := ver.Apply(ctx, db, run); err != nil {
 		_ = saveRecord(db, ver.ID, bson.M{
 			"version": ver.ID, "status": "running", "started_at": start["started_at"],
-			"backup_id": backupID, "processed": run.Processed, "last_id": run.LastID,
-			"last_coll": run.LastColl, "progress": run.Progress, "anomaly_count": run.Anomalies,
-			"in_flight_coll": run.InFlightColl, "in_flight_ids": run.InFlightIDs,
-			"error": err.Error(),
+			"backup_id": backupID, "error": err.Error(),
 		})
-		return err
+		return "", err
 	}
 	n, err := persistedAnomalyCount(db, ver.ID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if n > 0 {
 		_ = saveRecord(db, ver.ID, bson.M{
@@ -388,17 +424,20 @@ func runVersion(ctx context.Context, db *store.DB, ver Version, opts Options) er
 			"backup_id": backupID, "processed": run.Processed, "last_id": run.LastID,
 			"progress": run.Progress, "anomaly_count": n, "finished_at": time.Now().UTC(),
 		})
-		return fmt.Errorf("版本 %s 仍有 %d 条异常，未标记完成", ver.ID, n)
+		return "", fmt.Errorf("版本 %s 仍有 %d 条异常，未标记完成", ver.ID, n)
 	}
 	if err := acceptVersion(ctx, db, ver, backupID, opts.BackupRoot); err != nil {
-		return err
+		return "", err
 	}
-	return saveRecord(db, ver.ID, bson.M{
+	if err := saveRecord(db, ver.ID, bson.M{
 		"version": ver.ID, "status": "done", "started_at": start["started_at"],
 		"finished_at": time.Now().UTC(), "backup_id": backupID,
 		"processed": run.Processed, "last_id": run.LastID, "last_coll": run.LastColl,
 		"progress": run.Progress, "anomaly_count": int64(0),
-	})
+	}); err != nil {
+		return "", err
+	}
+	return backupID, nil
 }
 
 func acceptVersion(ctx context.Context, db *store.DB, ver Version, backupID, backupRoot string) error {
@@ -418,6 +457,15 @@ func acceptVersion(ctx context.Context, db *store.DB, ver Version, backupID, bac
 			if legacy[name] != n {
 				return fmt.Errorf("版本 %s 验收失败：legacy 集合 %s 文档数变化", ver.ID, name)
 			}
+		}
+	}
+	for coll, filter := range ver.Pending {
+		n, err := db.CountCtx(ctx, coll, filter)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			return fmt.Errorf("版本 %s 仍有 %d 条符合迁移前条件的文档，不能标记完成", ver.ID, n)
 		}
 	}
 	if ver.ID == "v6_schema" && sameApply(ver, v6SchemaVersion()) {
@@ -534,12 +582,22 @@ func (r *Run) NextBatch(ctx context.Context, coll string, filter bson.M) ([]bson
 	if filter == nil {
 		filter = bson.M{}
 	}
-	if p, ok := r.Progress[coll]; ok && p.LastID != nil {
-		filter = bson.M{"$and": bson.A{filter, bson.M{"_id": bson.M{"$gt": p.LastID}}}}
-	}
-	docs, err := r.DB.FindCtx(ctx, coll, filter, bson.D{{Key: "_id", Value: 1}}, 0, int64(r.BatchSize))
+	docs, err := r.DB.FindCtx(ctx, coll, filter, bson.D{{Key: "_id", Value: 1}}, 0, 0)
 	if err != nil {
 		return nil, err
+	}
+	sortDocsByID(docs)
+	if p, ok := r.Progress[coll]; ok && p.LastID != nil {
+		kept := docs[:0]
+		for _, doc := range docs {
+			if compareIDs(doc["_id"], p.LastID) > 0 {
+				kept = append(kept, doc)
+			}
+		}
+		docs = kept
+	}
+	if r.BatchSize > 0 && len(docs) > r.BatchSize {
+		docs = docs[:r.BatchSize]
 	}
 	r.LastColl = coll
 	if len(docs) == 0 {
@@ -603,7 +661,7 @@ func Stamp(db *store.DB, opts Options) error {
 	if err != nil || store.Str(doc, "v") != "1" {
 		return fmt.Errorf("当前库尚未完成 V6（缺少 doc_model_v6=1），不能只登记版本。请运行: go run ./cmd/migrate up")
 	}
-	if err := refuseIfRestoring(db, "登记"); err != nil {
+	if err := requireIdleControl(db, "登记"); err != nil {
 		return err
 	}
 	got, err := CurrentSchemaVersion(db)
@@ -623,16 +681,6 @@ func Stamp(db *store.DB, opts Options) error {
 	if err := ensureMetaCollections(db); err != nil {
 		return err
 	}
-	ctrlOwner, err := acquireControlLock(db, "migrate", false)
-	if err != nil {
-		return err
-	}
-	defer releaseControlLock(db, ctrlOwner)
-	owner, err := acquireVersionLock(db, "v6_schema")
-	if err != nil {
-		return err
-	}
-	defer releaseVersionLock(db, "v6_schema", owner)
 	rec, err := loadRecord(db, "v6_schema")
 	if err != nil {
 		return err
@@ -673,50 +721,107 @@ func refuseUnsafeV6Rename(db *store.DB) error {
 	return nil
 }
 
+func sortDocsByID(docs []bson.M) {
+	for i := 1; i < len(docs); i++ {
+		j := i
+		for j > 0 && compareIDs(docs[j]["_id"], docs[j-1]["_id"]) < 0 {
+			docs[j], docs[j-1] = docs[j-1], docs[j]
+			j--
+		}
+	}
+}
+
+func compareIDs(a, b any) int {
+	ra, rb := bsonTypeRank(a), bsonTypeRank(b)
+	if ra != rb {
+		if ra < rb {
+			return -1
+		}
+		return 1
+	}
+	switch av := a.(type) {
+	case int32:
+		return cmpInt64(int64(av), toInt64(b))
+	case int64:
+		return cmpInt64(av, toInt64(b))
+	case int:
+		return cmpInt64(int64(av), toInt64(b))
+	case float64:
+		bv, _ := b.(float64)
+		if av < bv {
+			return -1
+		}
+		if av > bv {
+			return 1
+		}
+		return 0
+	case string:
+		bv, _ := b.(string)
+		if av < bv {
+			return -1
+		}
+		if av > bv {
+			return 1
+		}
+		return 0
+	default:
+		as, bs := fmt.Sprint(a), fmt.Sprint(b)
+		if as < bs {
+			return -1
+		}
+		if as > bs {
+			return 1
+		}
+		return 0
+	}
+}
+
+func bsonTypeRank(v any) int {
+	switch v.(type) {
+	case nil:
+		return 1
+	case int32, int64, int, float64:
+		return 2
+	case string:
+		return 3
+	case bson.M, bson.D:
+		return 4
+	case bson.A, []any:
+		return 5
+	default:
+		return 6
+	}
+}
+
+func toInt64(v any) int64 {
+	switch n := v.(type) {
+	case int32:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	default:
+		return 0
+	}
+}
+
+func cmpInt64(a, b int64) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
 func pidAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
 	err := syscall.Kill(pid, 0)
 	return err == nil
-}
-
-func acquireVersionLock(db *store.DB, version string) (string, error) {
-	owner := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
-	doc := bson.M{
-		"_id": version + ":lock", "version": version, "owner": owner,
-		"pid": os.Getpid(), "locked_at": time.Now().UTC(),
-	}
-	_, err := db.C(migrationColl).InsertOne(db.Ctx(), doc)
-	if err == nil {
-		return owner, nil
-	}
-	if !store.IsDup(err) {
-		return "", err
-	}
-	cur, findErr := db.FindOne(migrationColl, bson.M{"_id": version + ":lock"})
-	if findErr != nil {
-		return "", fmt.Errorf("版本 %s 正在执行，拒绝并发迁移", version)
-	}
-	if pidAlive(int(store.Int64(cur, "pid"))) {
-		return "", fmt.Errorf("版本 %s 正在执行，拒绝并发迁移", version)
-	}
-	res, delErr := db.C(migrationColl).DeleteOne(db.Ctx(), bson.M{"_id": version + ":lock", "owner": store.Str(cur, "owner")})
-	if delErr != nil {
-		return "", delErr
-	}
-	if res.DeletedCount == 0 {
-		return "", fmt.Errorf("版本 %s 正在执行，拒绝并发迁移", version)
-	}
-	if _, err := db.C(migrationColl).InsertOne(db.Ctx(), doc); err != nil {
-		if store.IsDup(err) {
-			return "", fmt.Errorf("版本 %s 正在执行，拒绝并发迁移", version)
-		}
-		return "", err
-	}
-	return owner, nil
-}
-
-func releaseVersionLock(db *store.DB, version, owner string) {
-	_, _ = db.C(migrationColl).DeleteOne(db.Ctx(), bson.M{"_id": version + ":lock", "owner": owner})
 }

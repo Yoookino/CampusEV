@@ -84,19 +84,20 @@ func TestRestoreRefusesLiveMigrateLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = database.C("it_a").UpdateOne(ctx, bson.M{"_id": int64(1)}, bson.M{"$set": bson.M{"mark": "after"}})
-	if err := database.MDB.CreateCollection(ctx, migrationColl); err != nil {
+	if err := database.MDB.CreateCollection(ctx, controlColl); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.C(migrationColl).InsertOne(ctx, bson.M{
-		"_id": "next:lock", "version": "next", "owner": "live-owner", "pid": os.Getpid(), "locked_at": time.Now().UTC(),
+	if _, err := database.C(controlColl).InsertOne(ctx, bson.M{
+		"_id": controlStateID, "status": statusMigrating, "run_id": "live-run", "target_version": "next",
+		"holder": "live-owner", "pid": os.Getpid(), "heartbeat": time.Now().UTC(),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := RestoreBackup(ctx, database, root, id, Options{MongoURI: testdb.DefaultMongoURI, DBName: database.MDB.Name()}); err == nil {
 		t.Fatal("有活动迁移锁时恢复应拒绝")
 	}
-	lock, err := database.FindOne(migrationColl, bson.M{"_id": "next:lock"})
-	if err != nil || store.Str(lock, "owner") != "live-owner" {
+	lock, err := database.FindOne(controlColl, bson.M{"_id": controlStateID})
+	if err != nil || store.Str(lock, "holder") != "live-owner" {
 		t.Fatal("恢复清掉了别人的锁")
 	}
 	doc, _ := database.FindOne("it_a", bson.M{"_id": int64(1)})

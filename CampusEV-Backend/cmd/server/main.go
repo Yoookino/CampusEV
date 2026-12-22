@@ -73,10 +73,6 @@ func OpenForServe(cfg config.Config) (*store.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := db.VerifyConnectedLocal(context.Background(), database); err != nil {
-		database.Close()
-		return nil, err
-	}
 	if prefix := os.Getenv("EV_REDIS_KEY_PREFIX"); prefix != "" {
 		database.KeyPrefix = prefix
 	}

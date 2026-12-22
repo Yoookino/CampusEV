@@ -386,11 +386,12 @@ func TestUpRejectsPersistedAnomaliesAndUnknownVersion(t *testing.T) {
 func TestStaleMigrateLockCanRecover(t *testing.T) {
 	database := testdb.Open(t)
 	ctx := context.Background()
-	if err := database.MDB.CreateCollection(ctx, migrationColl); err != nil {
+	if err := database.MDB.CreateCollection(ctx, controlColl); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.C(migrationColl).InsertOne(ctx, bson.M{
-		"_id": "v6_schema:lock", "version": "v6_schema", "owner": "dead-owner", "pid": 999999, "locked_at": int64(1),
+	if _, err := database.C(controlColl).InsertOne(ctx, bson.M{
+		"_id": controlStateID, "status": statusMigrating, "run_id": "dead-run", "target_version": "v6_schema",
+		"holder": "dead-owner", "pid": 999999, "heartbeat": time.Now().UTC(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -532,11 +533,12 @@ func TestRestoreMidWriteRollsBackOrBlocksStartup(t *testing.T) {
 func TestLiveMigrateLockRejected(t *testing.T) {
 	database := testdb.Open(t)
 	ctx := context.Background()
-	if err := database.MDB.CreateCollection(ctx, migrationColl); err != nil {
+	if err := database.MDB.CreateCollection(ctx, controlColl); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.C(migrationColl).InsertOne(ctx, bson.M{
-		"_id": "v6_schema:lock", "version": "v6_schema", "owner": "live-owner", "pid": os.Getpid(), "locked_at": time.Now().UTC(),
+	if _, err := database.C(controlColl).InsertOne(ctx, bson.M{
+		"_id": controlStateID, "status": statusMigrating, "run_id": "live-run", "target_version": "v6_schema",
+		"holder": "live-owner", "pid": os.Getpid(), "heartbeat": time.Now().UTC(),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -548,6 +550,7 @@ func TestLiveMigrateLockRejected(t *testing.T) {
 func countingVersion(id, coll string) Version {
 	return Version{
 		ID: id, Collections: []string{coll},
+		Pending: map[string]bson.M{coll: {"applied": int64(0)}},
 		Apply: func(ctx context.Context, db *store.DB, run *Run) error {
 			for {
 				docs, err := run.NextBatch(ctx, coll, bson.M{})

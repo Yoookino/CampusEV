@@ -143,45 +143,52 @@ func CheckDiscoveredHosts(hosts []string) error {
 	return nil
 }
 
-// DialLoopback 只拨号到已确认的本机回环地址，避免解析结果与实际连接目标分离。
+// DialLoopback 只拨号到同一次解析并核准的本机回环地址。
 func DialLoopback(ctx context.Context, network, address string) (net.Conn, error) {
-	if err := CheckLoopbackHost(address); err != nil {
+	target, err := verifiedLoopbackTarget(address)
+	if err != nil {
 		return nil, err
 	}
+	d := net.Dialer{Timeout: 8 * time.Second}
+	return d.DialContext(ctx, network, target)
+}
+
+func verifiedLoopbackTarget(address string) (string, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		host = address
 		port = ""
 	}
 	host = strings.Trim(host, "[]")
-	target := address
 	if ip := net.ParseIP(host); ip != nil {
-		if port != "" {
-			target = net.JoinHostPort(ip.String(), port)
-		}
-	} else {
-		ips, lookErr := net.LookupIP(host)
-		if lookErr != nil {
-			return nil, lookErr
-		}
-		if len(ips) == 0 {
-			return nil, fmt.Errorf("主机 %s 没有解析结果", host)
-		}
-		chosen := ips[0]
-		for _, ip := range ips {
-			if ip.IsLoopback() {
-				chosen = ip
-				break
-			}
+		if !ip.IsLoopback() {
+			return "", fmt.Errorf("地址不是本机回环: %s", host)
 		}
 		if port != "" {
-			target = net.JoinHostPort(chosen.String(), port)
-		} else {
-			target = chosen.String()
+			return net.JoinHostPort(ip.String(), port), nil
+		}
+		return ip.String(), nil
+	}
+	ips, lookErr := net.LookupIP(host)
+	if lookErr != nil {
+		return "", fmt.Errorf("无法解析主机 %s: %w", host, lookErr)
+	}
+	if len(ips) == 0 {
+		return "", fmt.Errorf("主机 %s 没有解析结果", host)
+	}
+	for _, ip := range ips {
+		if !ip.IsLoopback() {
+			return "", fmt.Errorf("主机 %s 解析到非本机地址", host)
 		}
 	}
-	d := net.Dialer{Timeout: 8 * time.Second}
-	return d.DialContext(ctx, network, target)
+	chosen := ips[0]
+	if !chosen.IsLoopback() {
+		return "", fmt.Errorf("解析结果不是本机回环: %s", chosen)
+	}
+	if port != "" {
+		return net.JoinHostPort(chosen.String(), port), nil
+	}
+	return chosen.String(), nil
 }
 
 // LoopbackDialer 供 Mongo 驱动在每次连接时绑定本机目标。
