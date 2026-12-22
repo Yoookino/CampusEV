@@ -184,6 +184,9 @@ func TestMoneyCutoverStopWriteRollback(t *testing.T) {
 	if err := Up(ctx, database2, okOpts); err != nil {
 		t.Fatal(err)
 	}
+	if err := database2.MDB.RunCommand(ctx, bson.D{{Key: "collMod", Value: "sys_user"}, {Key: "validationLevel", Value: "off"}}).Err(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := database2.C("sys_user").UpdateOne(ctx, bson.M{"user_id": int64(1)}, bson.M{"$set": bson.M{"wallet.balance": 20.5}}); err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +348,7 @@ func plantYuanMoneyDB(t *testing.T, database *store.DB) {
 		t.Fatal(err)
 	}
 	if _, err := database.C("ev_ride_order").InsertOne(ctx, bson.M{
-		"_id": int64(1), "ride_id": int64(1), "ride_no": "R1", "user_id": int64(1), "status": 3, "amount": 3.0, "payment_method": "CARD",
+		"_id": int64(1), "ride_id": int64(1), "ride_no": "R1", "user_id": int64(1), "status": 3, "amount": 3.0, "payment_method": "BALANCE",
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -87,7 +87,7 @@ func applyMoneyMigration(ctx context.Context, db *store.DB, run *Run) error {
 	if run.Anomalies > 0 {
 		return fmt.Errorf("金额迁移核对失败")
 	}
-	return setMoneyValidationLevel(ctx, db, "strict")
+	return applySettledMoneyValidators(ctx, db)
 }
 
 func snapshotMoneyBaseline(ctx context.Context, db *store.DB, run *Run) error {
@@ -791,28 +791,6 @@ func asYuanDouble(v any) (float64, bool) {
 func isDecimal(v any) bool {
 	_, ok := v.(primitive.Decimal128)
 	return ok
-}
-
-func nestedValue(doc bson.M, path string) any {
-	cur := any(doc)
-	start := 0
-	for i := 0; i <= len(path); i++ {
-		if i < len(path) && path[i] != '.' {
-			continue
-		}
-		key := path[start:i]
-		m, ok := cur.(bson.M)
-		if !ok {
-			if mm, ok2 := cur.(map[string]any); ok2 {
-				m = bson.M(mm)
-			} else {
-				return nil
-			}
-		}
-		cur = m[key]
-		start = i + 1
-	}
-	return cur
 }
 
 func asMap(v any) bson.M {

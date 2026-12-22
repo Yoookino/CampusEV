@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strings"
 	"testing"
 
@@ -15,11 +14,6 @@ import (
 
 	"go.mongodb.org/mongo-driver/bson"
 )
-
-func TestMain(m *testing.M) {
-	testdb.RequireLocalForMain()
-	os.Exit(m.Run())
-}
 
 func TestCampusRenameKeepsOrderSnapshot(t *testing.T) {
 	database := testdb.Open(t)
