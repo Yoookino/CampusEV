@@ -52,7 +52,8 @@ func (d *DB) CheckSMS(phone, code string) bool {
 		got, err := d.Redis.Get(d.Ctx(), key).Result()
 		if err == nil {
 			if got != code {
-				return false
+				// Redis 可能仍是重发前的旧码。核销以 Mongo 当前未用码为准。
+				return d.consumeMongoSMS(phone, code)
 			}
 			_, _ = smsCompareAndDelete.Run(d.Ctx(), d.Redis, []string{key}, code).Result()
 			if err := hitSMSFailpoint("after_redis"); err != nil {

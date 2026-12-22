@@ -319,6 +319,66 @@ func TestMaintAdminSaveRequiresOldStatus(t *testing.T) {
 	}
 }
 
+func TestDeleteUserConcurrentGenericInsertAndOwnerSet(t *testing.T) {
+	for round := 0; round < 8; round++ {
+		adm, database, cookie := openAdmin(t)
+		uid := int64(710 + round)
+		insertAdminUser(t, database, uid, "13900000710")
+		_, _ = database.C("ev_vehicle").InsertOne(database.Ctx(), bson.M{
+			"_id": int64(71), "car_id": int64(71), "car_name": "车主车", "license_tag": "OWN71",
+			"plate_nature": int64(2), "campus_id": int64(1), "monthly_rent_price": 600.0, "status": 1,
+		})
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Add(5)
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = adminPost(adm, cookie, "/admin/users/delete", url.Values{"id": {strconv.FormatInt(uid, 10)}}, adm.UserDelete)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = database.Insert("ev_wallet_txn", bson.M{
+				"_id": int64(7100 + round), "id": int64(7100 + round), "txn_no": "G", "user_id": uid, "amount": 1.0,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = database.InsertAuto("ev_credit_log", "id", bson.M{"user_id": uid, "change_amount": 1, "reason": "generic"})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = database.Set("ev_vehicle", bson.M{"car_id": int64(71)}, bson.M{"rent_user_id": uid, "rent_expire_time": time.Now().Add(24 * time.Hour)})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			form := url.Values{
+				"id": {"71"}, "car_name": {"车主车"}, "license_tag": {"OWN71"}, "plate_nature": {"2"},
+				"campus_id": {"1"}, "monthly_rent_price": {"600"}, "status": {"1"}, "owner_user_id": {strconv.FormatInt(uid, 10)},
+			}
+			_ = adminPost(adm, cookie, "/admin/vehicles/save", form, adm.VehicleSave)
+		}()
+		close(start)
+		wg.Wait()
+
+		user, err := database.FindOne("sys_user", bson.M{"user_id": uid})
+		userGone := err != nil || user == nil
+		walletN, _ := database.Count("ev_wallet_txn", bson.M{"user_id": uid})
+		logN, _ := database.Count("ev_credit_log", bson.M{"user_id": uid})
+		rentN, _ := database.Count("ev_vehicle", bson.M{"rent_user_id": uid})
+		ownerN, _ := database.Count("ev_vehicle", bson.M{"owner_user_id": uid})
+		refs := walletN + logN + rentN + ownerN
+		if userGone && refs > 0 {
+			t.Fatalf("round %d 删除后留下孤儿 wallet=%d log=%d rent=%d owner=%d", round, walletN, logN, rentN, ownerN)
+		}
+	}
+}
+
 func cloneValues(in url.Values) url.Values {
 	out := url.Values{}
 	for k, vs := range in {

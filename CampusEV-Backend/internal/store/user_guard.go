@@ -57,6 +57,25 @@ func inSession(ctx context.Context) bool {
 	return ok
 }
 
+// withUserRefWrite 在同一事务里锁住文档将引用的用户，再执行写入。
+func (d *DB) withUserRefWrite(ctx context.Context, coll string, doc bson.M, fn func(context.Context) error) error {
+	uids := userRefIDs(coll, doc)
+	run := func(ctx context.Context) error {
+		for _, uid := range uids {
+			if err := d.GuardUserRef(ctx, uid); err != nil {
+				return err
+			}
+		}
+		return fn(ctx)
+	}
+	if len(uids) == 0 || inSession(ctx) {
+		return run(ctx)
+	}
+	return d.WithTxnCtx(ctx, func(ctx mongo.SessionContext) error {
+		return run(ctx)
+	})
+}
+
 // InsertForUser 在同一事务里确认用户仍在、写入用户文档，再插入引用文档。
 func (d *DB) InsertForUser(coll string, uid int64, doc bson.M) error {
 	return d.InsertForUserCtx(d.Ctx(), coll, uid, doc)
