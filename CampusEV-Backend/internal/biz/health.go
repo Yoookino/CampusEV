@@ -3,6 +3,7 @@ package biz
 import (
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
+	"context"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -50,8 +51,12 @@ func brakeScoreFromStars(avg float64, count int) int {
 }
 
 func RecalcVehicleHealth(db *store.DB, carID int64) (HealthDetail, error) {
+	return RecalcVehicleHealthCtx(db.Ctx(), db, carID)
+}
+
+func RecalcVehicleHealthCtx(ctx context.Context, db *store.DB, carID int64) (HealthDetail, error) {
 	d := HealthDetail{CarID: carID, TireScore: 90, BatteryScore: 80, BrakeScore: 80, BatterySOC: 80, BatteryHealth: 100}
-	tires, err := db.Find("ev_tire_pressure", bson.M{"car_id": carID}, bson.D{{Key: "id", Value: -1}}, 0, 0)
+	tires, err := db.FindCtx(ctx, "ev_tire_pressure", bson.M{"car_id": carID}, bson.D{{Key: "id", Value: -1}}, 0, 0)
 	if err != nil {
 		return d, err
 	}
@@ -93,7 +98,7 @@ func RecalcVehicleHealth(db *store.DB, carID int64) (HealthDetail, error) {
 	}
 	d.TireWarning = latestWarn
 
-	if bats, err := db.Find("ev_battery", bson.M{"vehicle_id": carID}, bson.D{{Key: "battery_id", Value: -1}}, 0, 1); err == nil && len(bats) > 0 {
+	if bats, err := db.FindCtx(ctx, "ev_battery", bson.M{"vehicle_id": carID}, bson.D{{Key: "battery_id", Value: -1}}, 0, 1); err == nil && len(bats) > 0 {
 		soc := int(store.Int64(bats[0], "soc"))
 		health := int(store.Int64(bats[0], "health"))
 		if !store.Has(bats[0], "health") {
@@ -125,7 +130,7 @@ func RecalcVehicleHealth(db *store.DB, carID int64) (HealthDetail, error) {
 	cnt := 0
 	sum := 0.0
 	for _, coll := range []string{"ev_ride_order", "ev_maintenance_appointment"} {
-		rows, err := db.Aggregate(coll, mongo.Pipeline{
+		rows, err := db.AggregateCtx(ctx, coll, mongo.Pipeline{
 			{{Key: "$match", Value: bson.M{"car_id": carID, "brake_rating": bson.M{"$exists": true}}}},
 			{{Key: "$group", Value: bson.M{"_id": nil, "cnt": bson.M{"$sum": 1}, "avg": bson.M{"$avg": "$brake_rating.score"}}}},
 		})
@@ -144,8 +149,8 @@ func RecalcVehicleHealth(db *store.DB, carID int64) (HealthDetail, error) {
 
 	d.Score = (d.TireScore*35 + d.BatteryScore*35 + d.BrakeScore*30) / 100
 	d.Label = HealthLabel(d.Score)
-	d.Offline, d.OfflineReason = healthShouldOffline(db, carID, d)
-	_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{
+	d.Offline, d.OfflineReason = healthShouldOfflineCtx(ctx, db, carID, d)
+	_, _ = db.SetCtx(ctx, "ev_vehicle", bson.M{"car_id": carID}, bson.M{
 		"health": bson.M{
 			"score": d.Score, "label": d.Label, "tire_score": d.TireScore, "battery_score": d.BatteryScore,
 			"brake_score": d.BrakeScore, "battery_soc": d.BatterySOC, "battery_health": d.BatteryHealth,
@@ -157,11 +162,15 @@ func RecalcVehicleHealth(db *store.DB, carID int64) (HealthDetail, error) {
 }
 
 func healthShouldOffline(db *store.DB, carID int64, d HealthDetail) (bool, string) {
-	openFault, _ := db.Count("ev_fault_report", bson.M{"car_id": carID, "status": bson.M{"$in": []int{0, 1}}})
+	return healthShouldOfflineCtx(db.Ctx(), db, carID, d)
+}
+
+func healthShouldOfflineCtx(ctx context.Context, db *store.DB, carID int64, d HealthDetail) (bool, string) {
+	openFault, _ := db.CountCtx(ctx, "ev_fault_report", bson.M{"car_id": carID, "status": bson.M{"$in": []int{0, 1}}})
 	if openFault > 0 {
 		return true, "存在未处理故障"
 	}
-	openMaint, _ := db.Count("ev_maintenance_appointment", bson.M{"car_id": carID, "status": bson.M{"$in": []int{0, 1, 2}}})
+	openMaint, _ := db.CountCtx(ctx, "ev_maintenance_appointment", bson.M{"car_id": carID, "status": bson.M{"$in": []int{0, 1, 2}}})
 	if openMaint > 0 {
 		return true, "车辆维保进行中"
 	}
@@ -178,20 +187,28 @@ func healthShouldOffline(db *store.DB, carID int64, d HealthDetail) (bool, strin
 }
 
 func SyncVehicleOpsStatus(db *store.DB, carID int64) {
-	d, _ := RecalcVehicleHealth(db, carID)
-	doc, err := db.FindOne("ev_vehicle", bson.M{"car_id": carID})
+	_ = SyncVehicleOpsStatusCtx(db.Ctx(), db, carID)
+}
+
+func SyncVehicleOpsStatusCtx(ctx context.Context, db *store.DB, carID int64) error {
+	d, err := RecalcVehicleHealthCtx(ctx, db, carID)
 	if err != nil {
-		return
+		return err
+	}
+	doc, err := db.FindOneCtx(ctx, "ev_vehicle", bson.M{"car_id": carID})
+	if err != nil {
+		return err
 	}
 	status := int(store.Int64(doc, "status"))
 	if status == 2 || status == 3 || status == 5 {
-		return
+		return nil
 	}
 	if d.Offline {
-		_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID, "status": bson.M{"$in": []int{1, 4}}}, bson.M{"status": 4})
-		return
+		_, err = db.SetCtx(ctx, "ev_vehicle", bson.M{"car_id": carID, "status": bson.M{"$in": []int{1, 4}}}, bson.M{"status": 4})
+		return err
 	}
-	_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID, "status": 4}, bson.M{"status": 1})
+	_, err = db.SetCtx(ctx, "ev_vehicle", bson.M{"car_id": carID, "status": 4}, bson.M{"status": 1})
+	return err
 }
 
 func RideBrakeRated(db *store.DB, rideID int64) bool {

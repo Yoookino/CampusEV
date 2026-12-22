@@ -5,7 +5,6 @@ import (
 	"campus-ev/internal/labels"
 	"campus-ev/internal/response"
 	"campus-ev/internal/store"
-	"campus-ev/internal/timefmt"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -192,47 +191,18 @@ func (a *API) OrdersCreate(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "余额不足，请先充值")
 		return
 	}
-	n, err := store.CompareSetPileState(a.DB, body.ChargingPileID, 3, 2)
-	if err != nil || n == 0 {
-		response.BizErr(w, "充电桩不可用")
-		return
-	}
-	n, err = a.DB.Set("ev_vehicle", bson.M{"car_id": body.CarID, "status": 1}, bson.M{"status": 3})
-	if err != nil || n == 0 {
-		_, _ = store.SetPileState(a.DB, body.ChargingPileID, 3)
-		response.BizErr(w, "车辆不可用")
-		return
-	}
-	now := timefmt.Now()
 	ono := fmt.Sprintf("CO%d%d", uid, time.Now().UnixNano())
 	user, _ := a.one("sys_user", bson.M{"user_id": uid})
-	id, err := a.DB.InsertAuto("ev_charging_order", "order_id", bson.M{
-		"order_no": ono, "user_id": uid, "car_id": body.CarID, "station_id": pileStation,
-		"pile_id": body.ChargingPileID, "order_type": 1, "begin_time": now, "create_time": now,
-		"charged_quantity": 0.0, "charging_duration": 0.0, "estimated_remaining_duration": 0.0,
-		"electricity_cost": int64(0), "service_fee": int64(0), "total_amount": int64(0), "payment_amount": int64(0),
-		"user": bson.M{
-			"user_id": uid, "nick_name": store.Str(user, "nick_name"), "phonenumber": store.Str(user, "phonenumber"),
-		},
-		"car": bson.M{
-			"car_id": store.Int64(car, "car_id"), "car_name": store.Str(car, "car_name"),
-			"license_tag": store.Str(car, "license_tag"), "car_models": store.Str(car, "car_models"),
-			"plate_city": store.Str(car, "plate_city"), "plate_nature": store.Int64(car, "plate_nature"),
-			"battery_capacity": store.Float(car, "battery_capacity"),
-		},
-		"station": bson.M{
-			"station_id": pileStation, "station_name": store.Str(st, "station_name"),
-			"electricity_price": biz.CopyPrice(st["electricity_price"]),
-		},
-		"pile": bson.M{
-			"pile_id": body.ChargingPileID, "pile_name": store.Str(pile, "pile_name"),
-			"pile_no": store.Str(pile, "pile_no"), "rate": store.Int64(pile, "rate"),
-			"capacity": store.Float(pile, "capacity"),
-		},
+	id, err := biz.StartCharging(a.DB, biz.ChargeStartInput{
+		UID: uid, CarID: body.CarID, PileID: body.ChargingPileID, StationID: pileStation,
+		OrderNo: ono, User: user, Car: car, Station: st, Pile: pile,
 	})
 	if err != nil {
-		_, _ = store.SetPileState(a.DB, body.ChargingPileID, 3)
-		_, _ = a.DB.Set("ev_vehicle", bson.M{"car_id": body.CarID}, bson.M{"status": 1})
+		msg := err.Error()
+		if msg == "您有进行中的充电订单" || msg == "充电桩不可用" || msg == "车辆不可用" {
+			response.BizErr(w, msg)
+			return
+		}
 		response.BizErr(w, "创建订单失败")
 		return
 	}
@@ -285,43 +255,13 @@ func (a *API) OrdersEnd(w http.ResponseWriter, r *http.Request) {
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	qty, _, _ = capChargeByBalance(qty, price, bal)
 	elecFen, svcFen, totalFen := biz.ChargeFeeFen(qty, price)
-	now := timefmt.Now()
-	n, err := a.DB.Set("ev_charging_order", bson.M{"order_id": oid, "order_type": 1}, bson.M{
-		"order_type": 2, "charged_quantity": qty, "charging_duration": round2(mins),
-		"electricity_cost": elecFen, "service_fee": svcFen, "total_amount": totalFen, "end_time": now,
-	})
-	if err != nil || n == 0 {
+	if err := biz.EndCharging(a.DB, biz.ChargeEndInput{
+		UID: uid, OrderID: oid, PileID: pileID, CarID: carID,
+		Qty: qty, Mins: round2(mins), ElecFen: elecFen, SvcFen: svcFen, TotalFen: totalFen,
+	}); err != nil {
 		response.BizErr(w, "没有进行中的订单")
 		return
 	}
-	_, _ = store.SetPileState(a.DB, pileID, 3)
-	_, _ = a.DB.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{"status": 1})
-	if qty > 0 {
-		socAdd := int(qty / biz.BatteryKWh(0) * 100)
-		bats, _ := a.DB.Find("ev_battery", bson.M{"vehicle_id": carID}, nil, 0, 0)
-		for _, bat := range bats {
-			soc := int(store.Int64(bat, "soc")) + socAdd
-			if soc > 100 {
-				soc = 100
-			}
-			_, _ = a.DB.Set("ev_battery", bson.M{"battery_id": store.Int64(bat, "battery_id")}, bson.M{"soc": soc})
-		}
-		curSocDoc := car
-		if store.Sub(curSocDoc, "health") == nil {
-			curSocDoc, _ = a.one("ev_vehicle", bson.M{"car_id": carID})
-		}
-		curSoc := int(store.SubInt(curSocDoc, "health", "battery_soc"))
-		if store.Sub(curSocDoc, "health") == nil {
-			curSoc = int(store.Int64(curSocDoc, "battery_soc"))
-		}
-		soc := curSoc + socAdd
-		if soc > 100 {
-			soc = 100
-		}
-		_, _ = a.DB.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{"health.battery_soc": soc})
-	}
-	biz.SyncVehicleOpsStatus(a.DB, carID)
-	_ = biz.LockVehicleForOrder(a.DB, uid, carID, "charging", oid)
 	response.OK(w, "", 1)
 }
 
@@ -336,34 +276,14 @@ func (a *API) OrdersPayment(w http.ResponseWriter, r *http.Request) {
 	}
 	var body payBody
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	order, found := a.one("ev_charging_order", bson.M{"order_id": body.ChargingOrdersID, "user_id": uid, "order_type": 2})
-	if !found {
+	if _, found := a.one("ev_charging_order", bson.M{"order_id": body.ChargingOrdersID, "user_id": uid, "order_type": 2}); !found {
 		response.BizErr(w, "订单不存在或状态错误")
 		return
 	}
-	totalFen := biz.Fen(order, "total_amount")
-	total := biz.FenToYuan(totalFen)
-	bal, _ := biz.WalletBalance(a.DB, uid)
-	if bal < total {
-		response.BizErr(w, "余额不足，请先充值")
+	if err := biz.PayCharging(a.DB, uid, body.ChargingOrdersID); err != nil {
+		response.BizErr(w, err.Error())
 		return
 	}
-	now := timefmt.Now()
-	n, err := a.DB.Set("ev_charging_order", bson.M{"order_id": body.ChargingOrdersID, "user_id": uid, "order_type": 2}, bson.M{
-		"order_type": 3, "payment_method": "BALANCE", "payment_time": now, "payment_amount": totalFen,
-	})
-	if err != nil || n == 0 {
-		response.BizErr(w, "订单不存在或状态错误")
-		return
-	}
-	if err := biz.WalletDeduct(a.DB, uid, total, "CHARGING", body.ChargingOrdersID, "充电订单支付"); err != nil {
-		_, _ = a.DB.Set("ev_charging_order", bson.M{"order_id": body.ChargingOrdersID, "user_id": uid, "order_type": 3}, bson.M{
-			"order_type": 2, "payment_method": "", "payment_time": nil, "payment_amount": int64(0),
-		})
-		response.BizErr(w, "余额不足，请先充值")
-		return
-	}
-	_ = biz.ReleaseLockByOrder(a.DB, "charging", body.ChargingOrdersID, "paid")
 	response.OK(w, "", 1)
 }
 

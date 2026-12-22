@@ -71,11 +71,13 @@ func (d *DB) Insert(coll string, doc bson.M) error {
 }
 
 func (d *DB) InsertCtx(ctx context.Context, coll string, doc bson.M) error {
-	if err := d.CheckRefs(ctx, coll, doc); err != nil {
+	return d.withUserRefWrite(ctx, coll, doc, func(ctx context.Context) error {
+		if err := d.CheckRefs(ctx, coll, doc); err != nil {
+			return err
+		}
+		_, err := d.C(coll).InsertOne(ctx, doc)
 		return err
-	}
-	_, err := d.C(coll).InsertOne(ctx, doc)
-	return err
+	})
 }
 
 func (d *DB) InsertAuto(coll, idKey string, doc bson.M) (int64, error) {
@@ -114,14 +116,19 @@ func (d *DB) Set(coll string, filter, fields bson.M) (int64, error) {
 }
 
 func (d *DB) SetCtx(ctx context.Context, coll string, filter, fields bson.M) (int64, error) {
-	if err := d.checkUpdatedRefs(ctx, coll, filter, fields); err != nil {
-		return 0, err
-	}
-	res, err := d.C(coll).UpdateOne(ctx, filter, bson.M{"$set": fields})
-	if err != nil {
-		return 0, err
-	}
-	return res.MatchedCount, nil
+	var n int64
+	err := d.withUserRefWrite(ctx, coll, fields, func(ctx context.Context) error {
+		if err := d.checkUpdatedRefs(ctx, coll, filter, fields); err != nil {
+			return err
+		}
+		res, err := d.C(coll).UpdateOne(ctx, filter, bson.M{"$set": fields})
+		if err != nil {
+			return err
+		}
+		n = res.MatchedCount
+		return nil
+	})
+	return n, err
 }
 
 func (d *DB) SetMany(coll string, filter, fields bson.M) (int64, error) {
@@ -129,14 +136,19 @@ func (d *DB) SetMany(coll string, filter, fields bson.M) (int64, error) {
 }
 
 func (d *DB) SetManyCtx(ctx context.Context, coll string, filter, fields bson.M) (int64, error) {
-	if err := d.checkUpdatedRefs(ctx, coll, filter, fields); err != nil {
-		return 0, err
-	}
-	res, err := d.C(coll).UpdateMany(ctx, filter, bson.M{"$set": fields})
-	if err != nil {
-		return 0, err
-	}
-	return res.ModifiedCount, nil
+	var n int64
+	err := d.withUserRefWrite(ctx, coll, fields, func(ctx context.Context) error {
+		if err := d.checkUpdatedRefs(ctx, coll, filter, fields); err != nil {
+			return err
+		}
+		res, err := d.C(coll).UpdateMany(ctx, filter, bson.M{"$set": fields})
+		if err != nil {
+			return err
+		}
+		n = res.ModifiedCount
+		return nil
+	})
+	return n, err
 }
 
 func (d *DB) DeleteOne(coll string, filter bson.M) (int64, error) {

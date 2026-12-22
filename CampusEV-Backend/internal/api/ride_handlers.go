@@ -6,7 +6,6 @@ import (
 	"campus-ev/internal/media"
 	"campus-ev/internal/response"
 	"campus-ev/internal/store"
-	"campus-ev/internal/timefmt"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -167,39 +166,23 @@ func (a *API) RideStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	n, err := a.DB.Set("ev_vehicle", bson.M{"car_id": body.CarID, "status": 1}, bson.M{
-		"status": 2, "current_station_id": nil, "station": nil,
-	})
-	if err != nil || n == 0 {
-		response.BizErr(w, "车辆不可用")
-		return
-	}
 	lim, _ := biz.EffectiveSpeedLimit(a.DB, uid, campusID)
 	rno := fmt.Sprintf("RD%d%d", uid, now.UnixNano())
-	bt := timefmt.Now()
 	user, _ := a.one("sys_user", bson.M{"user_id": uid})
 	campusName := store.SubStr(user, "campus", "name")
 	if campusName == "" {
 		campusName = store.NameOf(a.DB, "ev_campus", "id", campusID, "name")
 	}
-	rid, err := a.DB.InsertAuto("ev_ride_order", "ride_id", bson.M{
-		"ride_no": rno, "user_id": uid, "car_id": body.CarID, "campus_id": campusID,
-		"start_station_id": body.StationID, "start_time": bt, "status": 1, "fee_mode": feeMode,
-		"user_pass_id": userPass, "create_time": bt,
-		"user": bson.M{
-			"user_id": uid, "nick_name": store.Str(user, "nick_name"), "phonenumber": store.Str(user, "phonenumber"),
-		},
-		"car": bson.M{
-			"car_id": store.Int64(car, "car_id"), "car_name": store.Str(car, "car_name"),
-			"license_tag": store.Str(car, "license_tag"), "plate_city": store.Str(car, "plate_city"),
-			"plate_nature": store.Int64(car, "plate_nature"), "car_models": store.Str(car, "car_models"),
-		},
-		"campus":        bson.M{"id": campusID, "name": campusName},
-		"start_station": bson.M{"station_id": body.StationID, "station_name": store.Str(st, "station_name")},
-		"end_station":   nil,
+	rid, err := biz.StartRide(a.DB, biz.RideStartInput{
+		UID: uid, CarID: body.CarID, StationID: body.StationID, CampusID: campusID,
+		FeeMode: feeMode, UserPass: userPass, RideNo: rno, User: user, Car: car, Station: st, CampusName: campusName,
 	})
 	if err != nil {
-		_, _ = a.DB.Set("ev_vehicle", bson.M{"car_id": body.CarID}, bson.M{"status": 1})
+		msg := err.Error()
+		if msg == "您有进行中的骑行" || msg == "车辆不可用" {
+			response.BizErr(w, msg)
+			return
+		}
 		response.BizErr(w, "开锁失败")
 		return
 	}
@@ -308,87 +291,19 @@ func (a *API) RideEnd(w http.ResponseWriter, r *http.Request) {
 	}
 	dist := biz.Round2(mins * 0.25)
 	baseFee := biz.CalcScanFee(mins)
-	now := timefmt.Now()
-	n, err := a.DB.Set("ev_ride_order", bson.M{"ride_id": body.RideID, "user_id": uid, "status": 1}, bson.M{"status": 2})
-	if err != nil || n == 0 {
+	ended, err := biz.EndRide(a.DB, biz.RideEndInput{
+		UID: uid, RideID: body.RideID, StationID: body.StationID, Station: st,
+		Mins: mins, Dist: dist, FeeFen: biz.YuanToFen(baseFee),
+	})
+	if err != nil {
 		response.BizErr(w, "骑行订单不存在")
 		return
 	}
-	carID := store.Int64(ride, "car_id")
-	feeMode := store.Str(ride, "fee_mode")
-	finalStatus := 2
-	payMethod := "BALANCE"
-	amount := baseFee
-	paid := false
-	actualFeeMode := feeMode
-	nowT := time.Now()
-	passID := int64(0)
-	if feeMode == "RENT" && biz.UserEffectiveMonthlyRent(a.DB, uid, carID, nowT) {
-		amount = 0
-		payMethod = "RENT"
-		finalStatus = 3
-		paid = true
-	} else if feeMode == "CARD" && store.Has(ride, "user_pass_id") {
-		pid := store.Int64(ride, "user_pass_id")
-		upd, err := a.DB.UpdateReturningOpts("ev_user_pass",
-			bson.M{"id": pid, "user_id": uid, "status": 1, "remaining_count": bson.M{"$gt": 0}, "expire_time": bson.M{"$gt": nowT}},
-			[]bson.M{
-				{"$set": bson.M{"remaining_count": bson.M{"$subtract": []any{"$remaining_count", 1}}}},
-				{"$set": bson.M{"status": bson.M{"$cond": []any{bson.M{"$eq": []any{"$remaining_count", 0}}, 2, 1}}}},
-				{"$set": bson.M{"usages": bson.M{"$slice": []any{bson.M{"$concatArrays": []any{bson.M{"$ifNull": []any{"$usages", []any{}}}, []any{bson.M{"ride_id": body.RideID, "used_at": now}}}}, -100}}}},
-			}, nil)
-		if err == nil && upd != nil {
-			passID = pid
-			amount = 0
-			payMethod = "CARD"
-			finalStatus = 3
-			paid = true
-		} else {
-			actualFeeMode = "BALANCE"
-		}
-	}
-	if finalStatus != 3 {
-		actualFeeMode = "BALANCE"
-		bal, _ := biz.WalletBalance(a.DB, uid)
-		if bal >= baseFee {
-			if err := biz.WalletDeduct(a.DB, uid, baseFee, "RIDE", body.RideID, "骑行订单支付"); err == nil {
-				finalStatus = 3
-				paid = true
-				amount = baseFee
-				payMethod = "BALANCE"
-			}
-		}
-	}
-	fields := bson.M{
-		"status": finalStatus, "end_station_id": body.StationID, "end_time": now,
-		"duration_min": mins, "distance_km": dist, "amount": biz.YuanToFen(amount), "payment_method": payMethod, "fee_mode": actualFeeMode,
-		"end_station": bson.M{"station_id": body.StationID, "station_name": store.Str(st, "station_name")},
-	}
-	if passID > 0 {
-		fields["pass_usage"] = bson.M{"user_pass_id": passID, "used_at": now}
-	}
-	if finalStatus == 3 {
-		fields["payment_time"] = now
-	} else {
-		fields["payment_time"] = nil
-	}
-	_, _ = a.DB.Set("ev_ride_order", bson.M{"ride_id": body.RideID}, fields)
-	lon := store.Float(st, "longitude")
-	lat := store.Float(st, "latitude")
-	_, _ = a.DB.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{
-		"status": 1, "current_station_id": body.StationID,
-		"station": bson.M{
-			"station_id": body.StationID, "station_name": store.Str(st, "station_name"),
-			"longitude": lon, "latitude": lat,
-		},
-		"longitude": lon, "latitude": lat, "update_time": now,
-	})
-	biz.SyncVehicleOpsStatus(a.DB, carID)
-	if finalStatus == 2 {
-		_ = biz.LockVehicleForOrder(a.DB, uid, carID, "ride", body.RideID)
-	} else if finalStatus == 3 {
-		_ = biz.ReleaseLockByOrder(a.DB, "ride", body.RideID, "paid")
-	}
+	carID := ended.CarID
+	amount := biz.FenToYuan(ended.AmountFen)
+	payMethod := ended.PayMethod
+	finalStatus := ended.Status
+	paid := ended.Paid
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	resp := map[string]any{
 		"rideId": body.RideID, "amount": amount, "durationMin": mins, "distanceKm": dist,
@@ -416,33 +331,14 @@ func (a *API) RidePay(w http.ResponseWriter, r *http.Request) {
 	}
 	var body ridePayBody
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	ride, found := a.one("ev_ride_order", bson.M{"ride_id": body.RideID, "user_id": uid, "status": 2})
-	if !found {
+	if _, found := a.one("ev_ride_order", bson.M{"ride_id": body.RideID, "user_id": uid, "status": 2}); !found {
 		response.BizErr(w, "订单状态错误")
 		return
 	}
-	amount := biz.Yuan(ride, "amount")
-	bal, _ := biz.WalletBalance(a.DB, uid)
-	if bal < amount {
-		response.BizErr(w, "余额不足，请先充值")
+	if err := biz.PayRide(a.DB, uid, body.RideID); err != nil {
+		response.BizErr(w, err.Error())
 		return
 	}
-	now := timefmt.Now()
-	n, err := a.DB.Set("ev_ride_order", bson.M{"ride_id": body.RideID, "user_id": uid, "status": 2}, bson.M{
-		"status": 3, "payment_method": "BALANCE", "payment_time": now,
-	})
-	if err != nil || n == 0 {
-		response.BizErr(w, "订单状态错误")
-		return
-	}
-	if err := biz.WalletDeduct(a.DB, uid, amount, "RIDE", body.RideID, "骑行订单支付"); err != nil {
-		_, _ = a.DB.Set("ev_ride_order", bson.M{"ride_id": body.RideID, "user_id": uid, "status": 3}, bson.M{
-			"status": 2, "payment_method": "", "payment_time": nil,
-		})
-		response.BizErr(w, "余额不足，请先充值")
-		return
-	}
-	_ = biz.ReleaseLockByOrder(a.DB, "ride", body.RideID, "paid")
 	response.OK(w, "", 1)
 }
 
