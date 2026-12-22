@@ -131,39 +131,165 @@ func TestRechargeKeyConflictOutsideTxn(t *testing.T) {
 }
 
 func TestAPIJSONStillYuan(t *testing.T) {
+	mux, token, database := setupMoneyJSONAPI(t)
+
+	wallet := getAPIData(t, mux, token, "/dev-api/wallet").(map[string]any)
+	assertJSONNumber(t, "wallet.balance", wallet["balance"], 12.5)
+	assertJSONNumber(t, "wallet.totalRecharge", wallet["totalRecharge"], 8)
+	assertJSONNumber(t, "wallet.totalSpend", wallet["totalSpend"], 3)
+	user, _ := database.FindOne("sys_user", bson.M{"user_id": int64(1)})
+	if biz.SubFen(user, "wallet", "balance") != 1250 {
+		t.Fatalf("库内余额=%d 期望 1250 分", biz.SubFen(user, "wallet", "balance"))
+	}
+
+	txns := getAPIData(t, mux, token, "/dev-api/wallet/transactions").([]any)
+	if len(txns) != 2 {
+		t.Fatalf("流水条数=%d", len(txns))
+	}
+	firstTxn := txns[0].(map[string]any)
+	assertJSONNumber(t, "txn.amount", firstTxn["amount"], -3)
+	assertJSONNumber(t, "txn.balanceBefore", firstTxn["balanceBefore"], 15.5)
+	assertJSONNumber(t, "txn.balanceAfter", firstTxn["balanceAfter"], 12.5)
+
+	recharge := postRecharge(t, mux, token, 1.25, "WECHAT", "")
+	assertJSONNumber(t, "recharge.balance", recharge["balance"], 13.75)
+
+	info := getAPIBody(t, mux, token, "/dev-api/getInfo")
+	assertJSONNumber(t, "getInfo.balance", info["balance"], 13.75)
+
+	stations := getAPIData(t, mux, token, "/dev-api/bs-smart-charger/station/alllist").([]any)
+	if len(stations) == 0 {
+		t.Fatal("站点列表为空")
+	}
+	st := stations[0].(map[string]any)
+	assertJSONNumber(t, "station.electricityPrice", st["electricityPrice"], 1.236)
+
+	orders := getAPIData(t, mux, token, "/dev-api/bs-smart-charger/orders/list").([]any)
+	if len(orders) == 0 {
+		t.Fatal("充电订单列表为空")
+	}
+	order := orders[0].(map[string]any)
+	assertJSONNumber(t, "order.totalOrderAmount", order["totalOrderAmount"], 2.10)
+	assertJSONNumber(t, "order.electricityCost", order["electricityCost"], 1.80)
+	assertJSONNumber(t, "order.serviceFee", order["serviceFee"], 0.30)
+	assertJSONNumber(t, "order.paymentAmount", order["paymentAmount"], 2.10)
+	assertJSONNumber(t, "order.paidAmount", order["paidAmount"], 2.10)
+	assertJSONNumber(t, "order.actualPaymentAmount", order["actualPaymentAmount"], 2.10)
+
+	rides := getAPIData(t, mux, token, "/dev-api/ride/orders").([]any)
+	if len(rides) == 0 {
+		t.Fatal("骑行订单列表为空")
+	}
+	ride := rides[0].(map[string]any)
+	assertJSONNumber(t, "ride.amount", ride["amount"], 3.5)
+
+	passes := getAPIData(t, mux, token, "/dev-api/pass/products").([]any)
+	if len(passes) == 0 {
+		t.Fatal("卡券产品为空")
+	}
+	pass := passes[0].(map[string]any)
+	assertJSONNumber(t, "pass.price", pass["price"], 9.9)
+
+	appoints := getAPIData(t, mux, token, "/dev-api/bs-vehicle-owner/maintenance-appointment/list").([]any)
+	if len(appoints) == 0 {
+		t.Fatal("维保预约为空")
+	}
+	appoint := appoints[0].(map[string]any)
+	assertJSONNumber(t, "appoint.totalPrice", appoint["totalPrice"], 99)
+
+	plans := getAPIData(t, mux, token, "/dev-api/bs-vehicle-owner/maintenance-plan/list").([]any)
+	if len(plans) == 0 {
+		t.Fatal("维保方案为空")
+	}
+	plan := plans[0].(map[string]any)
+	assertJSONNumber(t, "plan.price", plan["price"], 80)
+
+	swaps := getAPIData(t, mux, token, "/dev-api/swap/records").([]any)
+	if len(swaps) == 0 {
+		t.Fatal("换电记录为空")
+	}
+	swap := swaps[0].(map[string]any)
+	assertJSONNumber(t, "swap.amount", swap["amount"], 2)
+
+	cars := getAPIBody(t, mux, token, "/dev-api/bs-car/car/list?pageNum=1&pageSize=10")
+	rows := cars["rows"].([]any)
+	if len(rows) == 0 {
+		t.Fatal("车辆列表为空")
+	}
+	car := rows[0].(map[string]any)
+	assertJSONNumber(t, "car.monthlyRentPrice", car["monthlyRentPrice"], 600)
+}
+
+func setupMoneyJSONAPI(t *testing.T) (*http.ServeMux, string, *store.DB) {
+	t.Helper()
 	mux, token, database := setupRechargeAPI(t)
-	_ = postRecharge(t, mux, token, 8, "WECHAT", "")
-	req := httptest.NewRequest(http.MethodGet, "/dev-api/wallet", nil)
+	ctx := context.Background()
+	if _, err := database.C("sys_user").UpdateOne(ctx, bson.M{"user_id": int64(1)}, bson.M{"$set": bson.M{"wallet.balance": int64(1250)}}); err != nil {
+		t.Fatal(err)
+	}
+	docs := []struct {
+		coll string
+		doc  bson.M
+	}{
+		{"ev_wallet_txn", bson.M{"_id": int64(101), "id": int64(101), "txn_no": "WR1", "user_id": int64(1), "txn_type": 1, "amount": int64(800), "balance_before": int64(750), "balance_after": int64(1550), "channel": "WECHAT"}},
+		{"ev_wallet_txn", bson.M{"_id": int64(102), "id": int64(102), "txn_no": "WD1", "user_id": int64(1), "txn_type": 2, "amount": int64(-300), "balance_before": int64(1550), "balance_after": int64(1250), "channel": "SYSTEM"}},
+		{"ev_charging_order", bson.M{
+			"_id": int64(1), "order_id": int64(1), "order_no": "C1", "user_id": int64(1), "order_type": 3,
+			"station_id": int64(1), "pile_id": int64(1), "car_id": int64(1),
+			"charged_quantity": 1.5, "charging_duration": 20.0,
+			"electricity_cost": int64(180), "service_fee": int64(30), "total_amount": int64(210), "payment_amount": int64(210),
+			"station": bson.M{"station_id": int64(1), "station_name": "测试站", "electricity_price": biz.DecimalFromFloat(1.236)},
+			"pile":    bson.M{"pile_id": int64(1), "pile_name": "1号桩", "pile_no": "P1"},
+			"car":     bson.M{"car_id": int64(1), "license_tag": "TEST1", "car_models": "M1"},
+		}},
+		{"ev_ride_order", bson.M{"_id": int64(1), "ride_id": int64(1), "ride_no": "R1", "user_id": int64(1), "car_id": int64(1), "amount": int64(350), "status": 3, "duration_min": 12.0, "distance_km": 1.2}},
+		{"ev_pass_product", bson.M{"_id": int64(1), "id": int64(1), "name": "月卡", "count": 10, "valid_days": 30, "price": int64(990), "active": 1, "sort": 1}},
+		{"ev_maintenance_appointment", bson.M{"_id": int64(1), "id": int64(1), "appoint_no": "A1", "user_id": int64(1), "car_id": int64(1), "station_id": int64(1), "total_price": int64(9900), "status": 0}},
+		{"ev_maintenance_station", bson.M{"_id": int64(1), "id": int64(1), "service_station_name": "维保站", "plans": bson.A{bson.M{"id": int64(1), "station_id": int64(1), "plan_name": "常规", "maintenance_type": 0, "price": int64(8000), "duration": 1}}}},
+		{"ev_battery_swap", bson.M{"_id": int64(1), "swap_id": int64(1), "swap_no": "SW1", "user_id": int64(1), "vehicle_id": int64(1), "amount": int64(200), "payment_method": "BALANCE"}},
+		{"ev_vehicle", bson.M{"_id": int64(1), "car_id": int64(1), "car_name": "测试车", "license_tag": "TEST1", "plate_nature": int64(1), "status": 1, "monthly_rent_price": int64(60000), "campus_id": int64(1)}},
+	}
+	for _, item := range docs {
+		if _, err := database.C(item.coll).InsertOne(ctx, item.doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return mux, token, database
+}
+
+func getAPIBody(t *testing.T, mux *http.ServeMux, token, path string) map[string]any {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	var body map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
+		t.Fatalf("%s JSON: %v body=%s", path, err, rec.Body.String())
 	}
-	data := body["data"].(map[string]any)
-	if asFloat(data["balance"]) != 8 {
-		t.Fatalf("钱包接口余额=%v 期望 8 元", data["balance"])
+	if asFloat(body["code"]) != 200 && body["code"] != nil {
+		t.Fatalf("%s 失败: %v", path, body)
 	}
-	user, _ := database.FindOne("sys_user", bson.M{"user_id": int64(1)})
-	if biz.SubFen(user, "wallet", "balance") != 800 {
-		t.Fatalf("库内余额=%d 期望 800 分", biz.SubFen(user, "wallet", "balance"))
-	}
+	return body
+}
 
-	req = httptest.NewRequest(http.MethodGet, "/dev-api/bs-smart-charger/station/alllist", nil)
-	req.Header.Set("Authorization", "Bearer "+token)
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
+func getAPIData(t *testing.T, mux *http.ServeMux, token, path string) any {
+	t.Helper()
+	body := getAPIBody(t, mux, token, path)
+	if body["data"] == nil {
+		t.Fatalf("%s 没有 data: %v", path, body)
 	}
-	list := body["data"].([]any)
-	if len(list) == 0 {
-		t.Fatal("站点列表为空")
+	return body["data"]
+}
+
+func assertJSONNumber(t *testing.T, name string, got any, want float64) {
+	t.Helper()
+	n, ok := got.(float64)
+	if !ok {
+		t.Fatalf("%s 类型=%T 值=%v，期望 JSON 数字", name, got, got)
 	}
-	st := list[0].(map[string]any)
-	if asFloat(st["electricityPrice"]) != 1.236 {
-		t.Fatalf("接口电价=%v 期望 1.236", st["electricityPrice"])
+	if n != want {
+		t.Fatalf("%s=%v 期望 %v", name, n, want)
 	}
 }
 
