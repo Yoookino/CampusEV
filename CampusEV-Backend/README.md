@@ -69,7 +69,7 @@ go run ./cmd/migrate stamp
 | `AMAP_SECURITY_JS_CODE` | 高德 securityJsCode，只保存在环境变量 |
 | `EV_PAY_LOCK_MINUTES` | 待支付锁定分钟数，默认 30 |
 | `EV_PORT` | 监听端口，默认 8088 |
-| `EV_MIGRATE_AUTHORIZE` | 写入非本地测试库时必须显式设为 `1`。本地 `campus_ev` 与 `campus_ev_it_*` 不需要 |
+| `EV_MIGRATE_AUTHORIZE` | 写入 `campus_ev` 或其他非 `campus_ev_it_*` 库时，必须在进程环境中显式设为 `1`。不能从 `.env` 继承，也不接受 `true`/`yes` |
 
 ## 账号
 
@@ -189,7 +189,7 @@ docs/API.md       接口文档
 
 集成测试只连本机副本集和 Redis。先运行 `bash database/testdata/start-local.sh`。每个测试使用独立的 `campus_ev_it_*` 库，结束后丢弃。本地服务不可用时测试失败，不会跳过。
 
-冒烟脚本会读取本目录 `.env`，删除并重建 `campus_ev`，先执行迁移和种子，再启动服务。测试结束后释放 8088 端口。只在本地数据库执行。
+冒烟脚本会读取本目录 `.env` 中的连接和密钥，但改用本次新建的 `campus_ev_it_smoke_*` 库和独立 Redis 库号，不删除 `campus_ev`，也不清空共享 Redis。测试结束后释放 8088 端口，并丢弃本次冒烟库。只在本地数据库执行。
 
 ```bash
 bash database/testdata/start-local.sh

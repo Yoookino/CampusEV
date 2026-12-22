@@ -9,6 +9,7 @@ import (
 	"campus-ev/internal/store"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 )
 
 // PrecheckReport 是只读预检结果。
@@ -65,6 +66,8 @@ var moneyFields = []struct {
 	{"ev_maintenance_appointment", "total_price"},
 	{"ev_battery_swap", "amount"},
 	{"ev_vehicle", "monthly_rent_price"},
+	{"ev_maintenance_station", "plans.price"},
+	{"ev_home_pile", "shares.price"},
 }
 
 // Precheck 只读检查，不写任何集合。
@@ -79,7 +82,14 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 		return nil, err
 	}
 	rep.ReplicaSetOK = store.Str(hello, "setName") != ""
-	rep.TxnOK = rep.ReplicaSetOK
+	rep.TxnOK = false
+	if err := db.WithTxnCtx(ctx, func(tx mongo.SessionContext) error {
+		_, err := db.C("ev_schema_flag").CountDocuments(tx, bson.M{})
+		return err
+	}); err != nil {
+		return nil, fmt.Errorf("预检事务验证失败: %w", err)
+	}
+	rep.TxnOK = true
 
 	names, err := db.MDB.ListCollectionNames(ctx, bson.M{})
 	if err != nil {
@@ -106,9 +116,21 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 			return nil, err
 		}
 		var mismatch int64
+		seen := map[int64]int{}
 		for _, doc := range docs {
-			if store.Int64(doc, "_id") != store.Int64(doc, key) {
+			if !store.Has(doc, key) || !store.Has(doc, "_id") {
 				mismatch++
+				continue
+			}
+			id := store.Int64(doc, key)
+			seen[id]++
+			if store.Int64(doc, "_id") != id {
+				mismatch++
+			}
+		}
+		for _, c := range seen {
+			if c > 1 {
+				mismatch += int64(c - 1)
 			}
 		}
 		rep.IDMismatches[coll] = mismatch
@@ -124,12 +146,10 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 		}
 		var n int64
 		for _, doc := range docs {
-			v, ok := nestedFloat(doc, mf.field)
-			if !ok {
-				continue
-			}
-			if math.Abs(v-math.Round(v*100)/100) > 0.001 {
-				n++
+			for _, v := range nestedFloats(doc, mf.field) {
+				if moneyHasExtraDecimals(v) {
+					n++
+				}
 			}
 		}
 		rep.MoneyOverTwoDecimals[mf.coll+"."+mf.field] = n
@@ -144,21 +164,20 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 		stuCount := map[string]int{}
 		for _, u := range users {
 			rn := store.Sub(u, "realname")
-			if rn == nil {
-				continue
-			}
-			status := store.Int64(rn, "status")
-			idNo := store.Str(rn, "id_number")
-			stu := store.Str(rn, "student_no")
-			if idNo == "" {
-				rep.RealnameEmptyID++
-			} else if status == 0 || status == 1 {
-				idCount[idNo]++
-			}
-			if stu == "" {
-				rep.RealnameEmptyStudent++
-			} else if status == 0 || status == 1 {
-				stuCount[stu]++
+			if rn != nil {
+				status := store.Int64(rn, "status")
+				idNo := store.Str(rn, "id_number")
+				stu := store.Str(rn, "student_no")
+				if idNo == "" {
+					rep.RealnameEmptyID++
+				} else if status == 0 || status == 1 {
+					idCount[idNo]++
+				}
+				if stu == "" {
+					rep.RealnameEmptyStudent++
+				} else if status == 0 || status == 1 {
+					stuCount[stu]++
+				}
 			}
 			bal := store.SubFloat(u, "wallet", "balance")
 			sum := 0.0
@@ -171,7 +190,7 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 					sum += store.Float(t, "amount")
 				}
 			}
-			if math.Abs(bal-sum) > 0.01 {
+			if moneyFen(bal) != moneyFen(sum) {
 				rep.WalletMismatchUsers++
 			}
 		}
@@ -187,12 +206,31 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 		}
 	}
 
-	rep.ActiveRideUserDup = dupCount(ctx, db, have, "ev_ride_order", bson.M{"status": 1}, "user_id")
-	rep.ActiveRideCarDup = dupCount(ctx, db, have, "ev_ride_order", bson.M{"status": 1}, "car_id")
-	rep.ActiveChargeUserDup = dupCount(ctx, db, have, "ev_charging_order", bson.M{"order_type": 1}, "user_id")
-	rep.ActiveChargeCarDup = dupCount(ctx, db, have, "ev_charging_order", bson.M{"order_type": 1}, "car_id")
-	rep.ActiveChargePileDup = dupCount(ctx, db, have, "ev_charging_order", bson.M{"order_type": 1}, "pile_id")
-	rep.ActiveLockVehicleDup = dupCount(ctx, db, have, "ev_order_lock", bson.M{"status": 1}, "vehicle_id")
+	var errDup error
+	rep.ActiveRideUserDup, errDup = dupCount(ctx, db, have, "ev_ride_order", bson.M{"status": 1}, "user_id")
+	if errDup != nil {
+		return nil, errDup
+	}
+	rep.ActiveRideCarDup, errDup = dupCount(ctx, db, have, "ev_ride_order", bson.M{"status": 1}, "car_id")
+	if errDup != nil {
+		return nil, errDup
+	}
+	rep.ActiveChargeUserDup, errDup = dupCount(ctx, db, have, "ev_charging_order", bson.M{"order_type": 1}, "user_id")
+	if errDup != nil {
+		return nil, errDup
+	}
+	rep.ActiveChargeCarDup, errDup = dupCount(ctx, db, have, "ev_charging_order", bson.M{"order_type": 1}, "car_id")
+	if errDup != nil {
+		return nil, errDup
+	}
+	rep.ActiveChargePileDup, errDup = dupCount(ctx, db, have, "ev_charging_order", bson.M{"order_type": 1}, "pile_id")
+	if errDup != nil {
+		return nil, errDup
+	}
+	rep.ActiveLockVehicleDup, errDup = dupCount(ctx, db, have, "ev_order_lock", bson.M{"status": 1}, "vehicle_id")
+	if errDup != nil {
+		return nil, errDup
+	}
 
 	if have["ev_ride_order"] && have["ev_user_pass"] {
 		rides, err := db.FindCtx(ctx, "ev_ride_order", bson.M{"status": bson.M{"$in": []int{2, 3, 4}}}, nil, 0, 0)
@@ -236,7 +274,11 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 			if store.Float(o, "payment_amount") <= 0 && !store.Has(o, "payment_time") {
 				continue
 			}
-			if !hasDeduct(ctx, db, have, store.Int64(o, "user_id"), store.Int64(o, "order_id"), []string{"CHARGE", "CHARGING", "ORDER"}) {
+			ok, err := hasDeduct(ctx, db, have, store.Int64(o, "user_id"), store.Int64(o, "order_id"), []string{"CHARGE", "CHARGING", "ORDER"})
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
 				rep.PaidWithoutDeduct++
 			}
 		}
@@ -247,7 +289,11 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 			return nil, err
 		}
 		for _, r := range rides {
-			if !hasDeduct(ctx, db, have, store.Int64(r, "user_id"), store.Int64(r, "ride_id"), []string{"RIDE"}) {
+			ok, err := hasDeduct(ctx, db, have, store.Int64(r, "user_id"), store.Int64(r, "ride_id"), []string{"RIDE"})
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
 				rep.PaidWithoutDeduct++
 			}
 		}
@@ -255,23 +301,55 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 	return rep, nil
 }
 
-func nestedFloat(doc bson.M, path string) (float64, bool) {
+func moneyFen(v float64) int64 {
+	return int64(math.Round(v * 100))
+}
+
+func moneyHasExtraDecimals(v float64) bool {
+	return math.Abs(v*100-math.Round(v*100)) > 1e-6
+}
+
+func nestedFloats(doc bson.M, path string) []float64 {
 	parts := strings.Split(path, ".")
-	cur := any(doc)
-	for _, p := range parts {
-		m, ok := cur.(bson.M)
-		if !ok {
-			if mm, ok := cur.(map[string]any); ok {
-				m = bson.M(mm)
-			} else {
-				return 0, false
-			}
+	return collectFloats(doc, parts)
+}
+
+func collectFloats(cur any, parts []string) []float64 {
+	if len(parts) == 0 {
+		if v, ok := asFloat(cur); ok {
+			return []float64{v}
 		}
-		cur, ok = m[p]
-		if !ok || cur == nil {
-			return 0, false
-		}
+		return nil
 	}
+	switch node := cur.(type) {
+	case bson.M:
+		return collectFloats(node[parts[0]], parts[1:])
+	case map[string]any:
+		return collectFloats(node[parts[0]], parts[1:])
+	case bson.A:
+		var out []float64
+		for _, item := range node {
+			out = append(out, collectFloats(item, parts)...)
+		}
+		return out
+	case []any:
+		var out []float64
+		for _, item := range node {
+			out = append(out, collectFloats(item, parts)...)
+		}
+		return out
+	case []bson.M:
+		var out []float64
+		for _, item := range node {
+			out = append(out, collectFloats(item, parts)...)
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func asFloat(cur any) (float64, bool) {
 	switch n := cur.(type) {
 	case float64:
 		return n, true
@@ -281,18 +359,20 @@ func nestedFloat(doc bson.M, path string) (float64, bool) {
 		return float64(n), true
 	case int:
 		return float64(n), true
+	case nil:
+		return 0, false
 	default:
 		return store.Float(bson.M{"v": cur}, "v"), true
 	}
 }
 
-func dupCount(ctx context.Context, db *store.DB, have map[string]bool, coll string, filter bson.M, field string) int64 {
+func dupCount(ctx context.Context, db *store.DB, have map[string]bool, coll string, filter bson.M, field string) (int64, error) {
 	if !have[coll] {
-		return 0
+		return 0, nil
 	}
 	docs, err := db.FindCtx(ctx, coll, filter, nil, 0, 0)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	seen := map[int64]int{}
 	for _, d := range docs {
@@ -304,17 +384,20 @@ func dupCount(ctx context.Context, db *store.DB, have map[string]bool, coll stri
 			n++
 		}
 	}
-	return n
+	return n, nil
 }
 
-func hasDeduct(ctx context.Context, db *store.DB, have map[string]bool, uid, refID int64, types []string) bool {
+func hasDeduct(ctx context.Context, db *store.DB, have map[string]bool, uid, refID int64, types []string) (bool, error) {
 	if !have["ev_wallet_txn"] {
-		return false
+		return false, nil
 	}
 	n, err := db.CountCtx(ctx, "ev_wallet_txn", bson.M{
 		"user_id": uid, "ref_id": refID, "txn_type": 2, "ref_type": bson.M{"$in": types},
 	})
-	return err == nil && n > 0
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // FormatPrecheck 输出不含个人数据的计数报告。

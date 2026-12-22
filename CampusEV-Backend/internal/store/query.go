@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -82,16 +83,27 @@ func (d *DB) InsertAuto(coll, idKey string, doc bson.M) (int64, error) {
 }
 
 // InsertAutoCtx 在事务外取号，再用调用方的 ctx 做引用检查和插入。
+// 每次都生成一致的 _id 与业务编号，不把上次失败写进调用方 map 的旧编号带进重试。
 func (d *DB) InsertAutoCtx(ctx context.Context, coll, idKey string, doc bson.M) (int64, error) {
+	if doc == nil {
+		return 0, fmt.Errorf("插入文档不能为空")
+	}
+	if rawID, ok := doc["_id"]; ok {
+		if rawKey, ok := doc[idKey]; ok && Int64(bson.M{"v": rawID}, "v") != Int64(bson.M{"v": rawKey}, "v") {
+			return 0, fmt.Errorf("%s 的 _id 与 %s 不一致", coll, idKey)
+		}
+	}
 	id, err := d.NextID(coll)
 	if err != nil {
 		return 0, err
 	}
-	doc[idKey] = id
-	if _, ok := doc["_id"]; !ok {
-		doc["_id"] = id
+	write := bson.M{}
+	for k, v := range doc {
+		write[k] = v
 	}
-	if err := d.InsertCtx(ctx, coll, doc); err != nil {
+	write[idKey] = id
+	write["_id"] = id
+	if err := d.InsertCtx(ctx, coll, write); err != nil {
 		return 0, err
 	}
 	return id, nil
@@ -162,8 +174,16 @@ func (d *DB) Inc(coll string, filter bson.M, field string, delta float64) error 
 }
 
 func (d *DB) IncCtx(ctx context.Context, coll string, filter bson.M, field string, delta float64) error {
-	_, err := d.C(coll).UpdateOne(ctx, filter, bson.M{"$inc": bson.M{field: delta}})
+	_, err := d.IncCtxN(ctx, coll, filter, field, delta)
 	return err
+}
+
+func (d *DB) IncCtxN(ctx context.Context, coll string, filter bson.M, field string, delta float64) (int64, error) {
+	res, err := d.C(coll).UpdateOne(ctx, filter, bson.M{"$inc": bson.M{field: delta}})
+	if err != nil {
+		return 0, err
+	}
+	return res.MatchedCount, nil
 }
 
 func (d *DB) SetIf(coll string, filter, fields bson.M) (int64, error) {
@@ -201,8 +221,16 @@ func (d *DB) Exists(coll string, filter bson.M) bool {
 }
 
 func (d *DB) ExistsCtx(ctx context.Context, coll string, filter bson.M) bool {
+	ok, err := d.ExistsCtxErr(ctx, coll, filter)
+	return err == nil && ok
+}
+
+func (d *DB) ExistsCtxErr(ctx context.Context, coll string, filter bson.M) (bool, error) {
 	n, err := d.CountCtx(ctx, coll, filter)
-	return err == nil && n > 0
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 func (d *DB) Sum(coll, field string, filter bson.M) float64 {
@@ -210,6 +238,14 @@ func (d *DB) Sum(coll, field string, filter bson.M) float64 {
 }
 
 func (d *DB) SumCtx(ctx context.Context, coll, field string, filter bson.M) float64 {
+	v, err := d.SumCtxErr(ctx, coll, field, filter)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func (d *DB) SumCtxErr(ctx context.Context, coll, field string, filter bson.M) (float64, error) {
 	if filter == nil {
 		filter = bson.M{}
 	}
@@ -218,15 +254,20 @@ func (d *DB) SumCtx(ctx context.Context, coll, field string, filter bson.M) floa
 		{{Key: "$group", Value: bson.M{"_id": nil, "s": bson.M{"$sum": "$" + field}}}},
 	})
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	defer cur.Close(ctx)
 	var row bson.M
 	if cur.Next(ctx) {
-		_ = cur.Decode(&row)
-		return Float(row, "s")
+		if err := cur.Decode(&row); err != nil {
+			return 0, err
+		}
+		return Float(row, "s"), nil
 	}
-	return 0
+	if err := cur.Err(); err != nil {
+		return 0, err
+	}
+	return 0, nil
 }
 
 func Int64(doc bson.M, key string) int64 {

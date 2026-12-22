@@ -61,6 +61,22 @@ func TestStartupDoesNotMutateData(t *testing.T) {
 	if _, err := OpenForServe(serveCfg(empty.MDB.Name(), mongoURI, redisAddr, redisDB)); err == nil {
 		t.Fatal("版本不足时应拒绝启动")
 	}
+
+	bad := testdb.Open(t)
+	if _, err := bad.C("ev_schema_flag").InsertOne(ctx, bson.M{"_id": "schema_version", "k": "schema_version", "v": "not-a-version"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenForServe(serveCfg(bad.MDB.Name(), mongoURI, redisAddr, redisDB)); err == nil {
+		t.Fatal("非法版本应在监听前拒绝")
+	}
+
+	old := testdb.Open(t)
+	if _, err := old.C("ev_schema_flag").InsertOne(ctx, bson.M{"_id": "schema_version", "k": "schema_version", "v": "v5_schema"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenForServe(serveCfg(old.MDB.Name(), mongoURI, redisAddr, redisDB)); err == nil {
+		t.Fatal("旧版本应在监听前拒绝")
+	}
 }
 
 func serveCfg(dbName, mongoURI, redisAddr string, redisDB int) config.Config {
@@ -188,10 +204,10 @@ func startAndWaitWeather(t *testing.T, database *store.DB, mongoURI, redisAddr s
 	if err != nil {
 		t.Fatal(err)
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "data": "up"})
-	})
+	mux, err := AssembleMux(opened, serveCfg(database.MDB.Name(), mongoURI, redisAddr, redisDB))
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
 	defer srv.Close()
@@ -269,6 +285,13 @@ func snapshotMeta(t *testing.T, database *store.DB) string {
 			return store.Str(indexDocs[i], "name") < store.Str(indexDocs[j], "name")
 		})
 		out[name+"#indexes"] = indexDocs
+		specs, err := database.MDB.ListCollectionSpecifications(ctx, bson.M{"name": name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(specs) == 1 {
+			out[name+"#options"] = specs[0].Options
+		}
 	}
 	out["#collections"] = kept
 	raw, err := json.Marshal(out)

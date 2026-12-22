@@ -9,6 +9,11 @@ set -a
 # shellcheck disable=SC1091
 source "$ROOT/.env"
 set +a
+# 冒烟只使用本次新建的独立库和 Redis 库，不清理共享的 campus_ev 或默认 Redis。
+SMOKE_DB="campus_ev_it_smoke_$(date +%s)"
+export EV_MONGO_DB="$SMOKE_DB"
+export EV_REDIS_DB="${EV_SMOKE_REDIS_DB:-14}"
+export EV_MIGRATE_AUTHORIZE=""
 export AMAP_JS_KEY="${AMAP_JS_KEY:-local-demo-amap-js-key}"
 export AMAP_SECURITY_JS_CODE="${AMAP_SECURITY_JS_CODE:-local-demo-amap-security}"
 BASE="http://127.0.0.1:8088"
@@ -21,20 +26,22 @@ cleanup() {
     wait "$SERVER_PID" 2>/dev/null || true
   fi
   rm -f "$COOKIE"
+  mongosh --quiet --eval "db.getSiblingDB(\"${SMOKE_DB}\").dropDatabase()" >/dev/null || true
+  redis-cli -n "${EV_REDIS_DB}" FLUSHDB >/dev/null || true
 }
 trap cleanup EXIT
 
 mq() {
-  mongosh --quiet campus_ev --eval "$1"
+  mongosh --quiet "$SMOKE_DB" --eval "$1"
 }
 
 echo "== MongoDB / Redis 课程账号 =="
 bash "$ROOT/scripts/mongo_users.sh"
 bash "$ROOT/scripts/redis_acl.sh"
 
-echo "== 重置数据库 campus_ev =="
-mongosh --quiet --eval 'db.getSiblingDB("campus_ev").dropDatabase()'
-redis-cli -n "${EV_REDIS_DB:-0}" FLUSHDB
+echo "== 准备独立冒烟库 ${SMOKE_DB} =="
+mongosh --quiet --eval "db.getSiblingDB(\"${SMOKE_DB}\").dropDatabase()"
+redis-cli -n "${EV_REDIS_DB}" FLUSHDB
 
 echo "== 迁移与种子 =="
 go run ./cmd/migrate up

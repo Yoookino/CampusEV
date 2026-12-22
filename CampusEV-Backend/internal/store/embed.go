@@ -129,12 +129,20 @@ func (d *DB) PushArray(coll string, filter bson.M, field string, elem any, slice
 }
 
 func (d *DB) PushArrayCtx(ctx context.Context, coll string, filter bson.M, field string, elem any, slice int) error {
+	_, err := d.PushArrayCtxN(ctx, coll, filter, field, elem, slice)
+	return err
+}
+
+func (d *DB) PushArrayCtxN(ctx context.Context, coll string, filter bson.M, field string, elem any, slice int) (int64, error) {
 	push := bson.M{"$each": []any{elem}}
 	if slice != 0 {
 		push["$slice"] = slice
 	}
-	_, err := d.C(coll).UpdateOne(ctx, filter, bson.M{"$push": bson.M{field: push}})
-	return err
+	res, err := d.C(coll).UpdateOne(ctx, filter, bson.M{"$push": bson.M{field: push}})
+	if err != nil {
+		return 0, err
+	}
+	return res.MatchedCount, nil
 }
 
 // SearchTerms 把中文/英文名称切成检索词数组：按空白分词后，每个词输出全部单字和 2-gram，

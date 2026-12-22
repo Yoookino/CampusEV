@@ -58,7 +58,6 @@ func RequireLocalForMain() {
 		db.Close()
 		panic(err.Error())
 	}
-	_ = db.MDB.Drop(ctx)
 	db.Close()
 }
 
@@ -80,12 +79,7 @@ func RequireReplicaSetLocal(ctx context.Context, db *store.DB) error {
 	if hello.Primary != "" {
 		hosts = append(hosts, hello.Primary)
 	}
-	for _, h := range hosts {
-		if !localguard.IsLoopbackHost(h) {
-			return fmt.Errorf("副本集成员不是本机: %s", h)
-		}
-	}
-	return nil
+	return localguard.CheckDiscoveredHosts(hosts)
 }
 
 type bsonHello struct {
@@ -112,13 +106,36 @@ func Open(t *testing.T) *store.DB {
 		db.Close()
 		t.Fatal(err)
 	}
+	db.KeyPrefix = name
 	t.Cleanup(func() {
 		dropCtx, dropCancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer dropCancel()
 		_ = db.MDB.Drop(dropCtx)
+		clearPrefixedRedis(dropCtx, db)
 		db.Close()
 	})
 	return db
+}
+
+func clearPrefixedRedis(ctx context.Context, db *store.DB) {
+	if db == nil || db.Redis == nil || db.KeyPrefix == "" {
+		return
+	}
+	var cursor uint64
+	pattern := db.KeyPrefix + ":*"
+	for {
+		keys, next, err := db.Redis.Scan(ctx, cursor, pattern, 100).Result()
+		if err != nil {
+			return
+		}
+		if len(keys) > 0 {
+			_ = db.Redis.Del(ctx, keys...).Err()
+		}
+		cursor = next
+		if cursor == 0 {
+			return
+		}
+	}
 }
 
 func uniqueDBName(testName string) string {

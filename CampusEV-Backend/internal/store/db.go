@@ -14,9 +14,17 @@ import (
 
 // DB 是运行时数据入口。业务文档在 MongoDB，付款锁和短时状态在 Redis。
 type DB struct {
-	Client *mongo.Client
-	MDB    *mongo.Database
-	Redis  *redis.Client
+	Client    *mongo.Client
+	MDB       *mongo.Database
+	Redis     *redis.Client
+	KeyPrefix string
+}
+
+func (d *DB) RedisKey(key string) string {
+	if d == nil || d.KeyPrefix == "" {
+		return key
+	}
+	return d.KeyPrefix + ":" + key
 }
 
 func Open(ctx context.Context, mongoURI, mongoDB, redisAddr, redisPassword string, redisDB int) (*DB, error) {
@@ -24,7 +32,7 @@ func Open(ctx context.Context, mongoURI, mongoDB, redisAddr, redisPassword strin
 		return nil, fmt.Errorf("缺少 EV_MONGO_URI")
 	}
 	if mongoDB == "" {
-		mongoDB = "campus_ev"
+		return nil, fmt.Errorf("缺少数据库名")
 	}
 	if redisAddr == "" {
 		redisAddr = "127.0.0.1:6379"

@@ -19,7 +19,10 @@ func main() {
 		os.Exit(2)
 	}
 	cfg := config.LoadDB()
-	if err := localguard.RequireLocalTargets(cfg.MongoURI, cfg.RedisAddr); err != nil && !config.WriteAuthorized() {
+	if cfg.MongoDB == "" {
+		fail(fmt.Errorf("缺少 EV_MONGO_DB"))
+	}
+	if err := localguard.RequireLocalTargets(cfg.MongoURI, cfg.RedisAddr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -31,11 +34,15 @@ func main() {
 		os.Exit(1)
 	}
 	defer database.Close()
+	if err := db.VerifyConnectedLocal(context.Background(), database); err != nil {
+		fail(err)
+	}
 
 	opts := db.Options{
-		MongoURI:  cfg.MongoURI,
-		DBName:    cfg.MongoDB,
-		Authorize: config.WriteAuthorized(),
+		MongoURI:   cfg.MongoURI,
+		DBName:     cfg.MongoDB,
+		Authorize:  config.WriteAuthorized(),
+		BackupRoot: db.DefaultBackupRoot(),
 	}
 	cmd := os.Args[1]
 	switch cmd {
@@ -61,7 +68,7 @@ func main() {
 		if err := localguard.AllowWrite(cfg.MongoURI, cfg.MongoDB, config.WriteAuthorized()); err != nil {
 			fail(err)
 		}
-		id, err := db.BackupCollections(context.Background(), database, nil, "database/backups", "manual")
+		id, err := db.BackupCollections(context.Background(), database, nil, opts.BackupRoot, "manual")
 		if err != nil {
 			fail(err)
 		}
@@ -70,7 +77,7 @@ func main() {
 		if len(os.Args) < 3 {
 			fail(fmt.Errorf("用法: go run ./cmd/migrate restore <backup-id>"))
 		}
-		if err := db.RestoreBackup(context.Background(), database, "", os.Args[2], opts); err != nil {
+		if err := db.RestoreBackup(context.Background(), database, opts.BackupRoot, os.Args[2], opts); err != nil {
 			fail(err)
 		}
 		fmt.Println("已从备份恢复", os.Args[2])

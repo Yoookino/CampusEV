@@ -31,6 +31,20 @@ func main() {
 
 	biz.StartWeatherSync(database)
 
+	mux, err := AssembleMux(database, cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	addr := ":" + cfg.Port
+	log.Printf("CampusEV 后端监听 %s", addr)
+	if err := http.ListenAndServe(addr, mux); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// AssembleMux 组装与进程启动相同的路由，供测试复用。
+func AssembleMux(database *store.DB, cfg config.Config) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		response.OK(w, "ok", "up")
@@ -45,15 +59,10 @@ func main() {
 	sessions := auth.NewAdminStore()
 	adm, err := admin.New(database, sessions)
 	if err != nil {
-		log.Fatal(err)
+		return nil, err
 	}
 	adm.Register(mux)
-
-	addr := ":" + cfg.Port
-	log.Printf("CampusEV 后端监听 %s", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatal(err)
-	}
+	return mux, nil
 }
 
 // OpenForServe 只连接数据库并检查模式版本，不迁移、不播种、不改业务数据。
@@ -62,6 +71,10 @@ func OpenForServe(cfg config.Config) (*store.DB, error) {
 	database, err := store.Open(ctx, cfg.MongoURI, cfg.MongoDB, cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB)
 	cancel()
 	if err != nil {
+		return nil, err
+	}
+	if err := db.VerifyConnectedLocal(context.Background(), database); err != nil {
+		database.Close()
 		return nil, err
 	}
 	if err := db.RequireSchemaVersion(database); err != nil {

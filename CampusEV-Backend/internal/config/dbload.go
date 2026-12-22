@@ -23,7 +23,7 @@ func LoadDB() DBConfig {
 	}
 	dbName := os.Getenv("EV_MONGO_DB")
 	if dbName == "" {
-		dbName = "campus_ev"
+		dbName = ""
 	}
 	redisAddr := os.Getenv("EV_REDIS_ADDR")
 	if redisAddr == "" {
@@ -36,8 +36,7 @@ func LoadDB() DBConfig {
 	}
 }
 
-// WriteAuthorized 表示操作者显式授权写入非本地测试库。
+// WriteAuthorized 表示操作者在进程环境中显式授权。不接受 .env 继承，也不接受 true/yes。
 func WriteAuthorized() bool {
-	v := os.Getenv("EV_MIGRATE_AUTHORIZE")
-	return v == "1" || v == "true" || v == "yes"
+	return os.Getenv("EV_MIGRATE_AUTHORIZE") == "1"
 }

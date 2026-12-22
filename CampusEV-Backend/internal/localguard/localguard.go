@@ -9,64 +9,58 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-// IsLoopbackHost 判断主机是否为本机回环地址。
+// IsLoopbackHost 判断主机是否为本机回环地址。主机名会先解析，解析失败即拒绝。
 func IsLoopbackHost(host string) bool {
+	return CheckLoopbackHost(host) == nil
+}
+
+// CheckLoopbackHost 解析主机并要求全部地址都是回环地址。
+func CheckLoopbackHost(host string) error {
 	host = strings.TrimSpace(host)
 	if host == "" {
-		return false
+		return fmt.Errorf("缺少主机名")
 	}
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
 	host = strings.Trim(host, "[]")
-	if strings.EqualFold(host, "localhost") {
-		return true
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			return nil
+		}
+		return fmt.Errorf("地址不是本机回环: %s", host)
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return fmt.Errorf("无法解析主机 %s: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("主机 %s 没有解析结果", host)
+	}
+	for _, ip := range ips {
+		if !ip.IsLoopback() {
+			return fmt.Errorf("主机 %s 解析到非本机地址", host)
+		}
+	}
+	return nil
 }
 
-// MongoURIHosts 解析 Mongo 连接串中的主机。解析失败时返回错误，调用方应视为非本机。
+// MongoURIHosts 解析 Mongo 连接串中的主机。解析失败时返回错误，不再手拆字符串。
 func MongoURIHosts(uri string) ([]string, error) {
 	if strings.TrimSpace(uri) == "" {
 		return nil, fmt.Errorf("缺少 MongoDB 连接串")
 	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(uri)), "mongodb+srv://") {
+		return nil, fmt.Errorf("写命令不接受 mongodb+srv 连接串")
+	}
 	opts := options.Client().ApplyURI(uri)
 	if err := opts.Validate(); err != nil {
-		return mongoHostsFallback(uri)
+		return nil, fmt.Errorf("无法解析 MongoDB 连接串: %w", err)
 	}
 	if len(opts.Hosts) == 0 {
-		return mongoHostsFallback(uri)
+		return nil, fmt.Errorf("MongoDB 连接串没有主机")
 	}
 	return opts.Hosts, nil
-}
-
-func mongoHostsFallback(uri string) ([]string, error) {
-	raw := uri
-	if i := strings.Index(raw, "://"); i >= 0 {
-		raw = raw[i+3:]
-	}
-	if i := strings.Index(raw, "@"); i >= 0 {
-		raw = raw[i+1:]
-	}
-	if i := strings.IndexAny(raw, "/?"); i >= 0 {
-		raw = raw[:i]
-	}
-	if raw == "" {
-		return nil, fmt.Errorf("无法解析 MongoDB 主机")
-	}
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			out = append(out, p)
-		}
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("无法解析 MongoDB 主机")
-	}
-	return out, nil
 }
 
 // RequireLocalMongo 发现非本机 Mongo 地址时立即失败。
@@ -76,8 +70,8 @@ func RequireLocalMongo(uri string) error {
 		return err
 	}
 	for _, h := range hosts {
-		if !IsLoopbackHost(h) {
-			return fmt.Errorf("MongoDB 地址不是本机: %s", h)
+		if err := CheckLoopbackHost(h); err != nil {
+			return fmt.Errorf("MongoDB 地址不是本机: %w", err)
 		}
 	}
 	return nil
@@ -88,12 +82,8 @@ func RequireLocalRedis(addr string) error {
 	if strings.TrimSpace(addr) == "" {
 		return fmt.Errorf("缺少 Redis 地址")
 	}
-	host := addr
-	if h, _, err := net.SplitHostPort(addr); err == nil {
-		host = h
-	}
-	if !IsLoopbackHost(host) {
-		return fmt.Errorf("Redis 地址不是本机: %s", addr)
+	if err := CheckLoopbackHost(addr); err != nil {
+		return fmt.Errorf("Redis 地址不是本机: %w", err)
 	}
 	return nil
 }
@@ -106,21 +96,27 @@ func RequireLocalTargets(mongoURI, redisAddr string) error {
 	return RequireLocalRedis(redisAddr)
 }
 
-// IsLocalTestDB 判断库名是否为本地测试库。campus_ev 视为本机开发库。
+// IsLocalTestDB 判断库名是否为专用本地测试库。campus_ev 不是测试库。
 func IsLocalTestDB(name string) bool {
 	name = strings.TrimSpace(name)
-	if name == "campus_ev" || name == "campus_ev_it" {
+	if name == "campus_ev_it" {
 		return true
 	}
 	return strings.HasPrefix(name, "campus_ev_it_")
 }
 
-// AllowWrite 在目标不是本地测试库且没有显式授权时拒绝写入。
+// AuthorizedValue 只接受显式授权值 1。
+func AuthorizedValue(v string) bool {
+	return strings.TrimSpace(v) == "1"
+}
+
+// AllowWrite 在目标不是专用测试库且没有显式授权时拒绝写入。
 func AllowWrite(mongoURI, dbName string, authorized bool) error {
+	dbName = strings.TrimSpace(dbName)
+	if dbName == "" {
+		return fmt.Errorf("缺少数据库名")
+	}
 	if err := RequireLocalMongo(mongoURI); err != nil {
-		if authorized {
-			return nil
-		}
 		return fmt.Errorf("拒绝写入非本地库: %w", err)
 	}
 	if IsLocalTestDB(dbName) {
@@ -129,7 +125,20 @@ func AllowWrite(mongoURI, dbName string, authorized bool) error {
 	if authorized {
 		return nil
 	}
-	return fmt.Errorf("目标库 %s 不是本地测试库，且没有显式授权标记", dbName)
+	return fmt.Errorf("目标库 %s 不是专用本地测试库，且没有显式授权标记", dbName)
+}
+
+// CheckDiscoveredHosts 要求驱动发现的副本集成员全部在本机。
+func CheckDiscoveredHosts(hosts []string) error {
+	if len(hosts) == 0 {
+		return fmt.Errorf("没有发现副本集成员")
+	}
+	for _, h := range hosts {
+		if err := CheckLoopbackHost(h); err != nil {
+			return fmt.Errorf("副本集成员不是本机: %w", err)
+		}
+	}
+	return nil
 }
 
 // RedactURI 去掉连接串中的用户信息，避免日志带出密钥。

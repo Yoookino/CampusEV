@@ -38,6 +38,9 @@ func loadDotEnv(path string) {
 		key = strings.TrimSpace(key)
 		val = strings.TrimSpace(val)
 		val = strings.Trim(val, `"'`)
+		if key == "EV_MIGRATE_AUTHORIZE" {
+			continue
+		}
 		if os.Getenv(key) == "" {
 			_ = os.Setenv(key, val)
 		}

@@ -22,22 +22,19 @@ func Seed(db *store.DB) error {
 		return err
 	}
 	if n > 0 {
-		if err := seedSupplement(db); err != nil {
-			return err
-		}
-	} else {
-		if err := seedAll(db); err != nil {
-			return err
-		}
-		if err := backfillMedia(db); err != nil {
-			return err
-		}
-		if err := seedV5(db); err != nil {
-			return err
-		}
-		if err := padCourseData(db); err != nil {
-			return err
-		}
+		return fmt.Errorf("目标库已有业务数据，seed 只初始化空库，拒绝补写")
+	}
+	if err := seedAll(db); err != nil {
+		return err
+	}
+	if err := backfillMedia(db); err != nil {
+		return err
+	}
+	if err := seedV5(db); err != nil {
+		return err
+	}
+	if err := padCourseData(db); err != nil {
+		return err
 	}
 	if err := repairRefs(db); err != nil {
 		return err

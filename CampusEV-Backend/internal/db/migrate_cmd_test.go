@@ -66,6 +66,13 @@ func TestMigrateResumeAfterInterrupt(t *testing.T) {
 	if done != 2 {
 		t.Fatalf("中断后应完成 2 条，得到 %d", done)
 	}
+	rec, err := database.FindOne(migrationColl, bson.M{"_id": "it_batch"})
+	if err != nil {
+		t.Fatal("中断后应已持久化进度")
+	}
+	if store.Int64(rec, "processed") != 2 {
+		t.Fatalf("中断后进度 processed=%d，SaveProgress 必须真正落盘", store.Int64(rec, "processed"))
+	}
 	opts.StopAfter = 0
 	if err := Up(ctx, database, opts); err != nil {
 		t.Fatal(err)
@@ -74,12 +81,19 @@ func TestMigrateResumeAfterInterrupt(t *testing.T) {
 	if done != 5 {
 		t.Fatalf("续跑后应完成 5 条，得到 %d", done)
 	}
-	again, _ := database.Count("it_batch", bson.M{"done": true})
 	if err := Up(ctx, database, opts); err != nil {
 		t.Fatal(err)
 	}
+	again, _ := database.Count("it_batch", bson.M{"done": true})
 	if again != 5 {
 		t.Fatal("重复执行不应改已完成文档计数")
+	}
+	rec, err = database.FindOne(migrationColl, bson.M{"_id": "it_batch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Str(rec, "status") != "done" {
+		t.Fatalf("重复执行后状态=%s", store.Str(rec, "status"))
 	}
 }
 

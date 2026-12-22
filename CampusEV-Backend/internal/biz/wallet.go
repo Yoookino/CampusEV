@@ -12,6 +12,20 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
+var walletFailpoint string
+
+// SetWalletFailpoint 仅供测试在指定写点注入失败。空字符串表示关闭。
+func SetWalletFailpoint(step string) {
+	walletFailpoint = step
+}
+
+func hitWalletFailpoint(step string) error {
+	if walletFailpoint == step {
+		return fmt.Errorf("wallet-fail:%s", step)
+	}
+	return nil
+}
+
 func WalletBalance(db *store.DB, uid int64) (float64, error) {
 	doc, err := db.FindOne("sys_user", bson.M{"user_id": uid})
 	if err == store.ErrNoDocuments {
@@ -75,6 +89,9 @@ func WalletRechargeTx(ctx context.Context, db *store.DB, uid int64, amount float
 	if err != nil {
 		return 0, "", err
 	}
+	if err = hitWalletFailpoint("after_balance"); err != nil {
+		return 0, "", err
+	}
 	rawAfter := store.SubFloat(updated, "wallet", "balance")
 	after := Round2(rawAfter)
 	before := Round2(after - amount)
@@ -83,6 +100,9 @@ func WalletRechargeTx(ctx context.Context, db *store.DB, uid int64, amount float
 			bson.M{"$set": bson.M{"wallet.balance": after}}); err != nil {
 			return 0, "", err
 		}
+	}
+	if err = hitWalletFailpoint("after_round"); err != nil {
+		return 0, "", err
 	}
 	txnNo = fmt.Sprintf("WR%d%d", uid, now.UnixNano())
 	id, err := db.NextID("ev_wallet_txn")
@@ -95,6 +115,9 @@ func WalletRechargeTx(ctx context.Context, db *store.DB, uid int64, amount float
 		"channel": channel, "ref_type": "", "remark": "余额充值", "create_time": now,
 	}
 	if err = db.InsertCtx(ctx, "ev_wallet_txn", txn); err != nil {
+		return 0, "", err
+	}
+	if err = hitWalletFailpoint("after_txn"); err != nil {
 		return 0, "", err
 	}
 	return after, txnNo, nil
@@ -134,6 +157,9 @@ func WalletDeductTx(ctx context.Context, db *store.DB, uid int64, amount float64
 	if err != nil {
 		return err
 	}
+	if err = hitWalletFailpoint("after_balance"); err != nil {
+		return err
+	}
 	rawAfter := store.SubFloat(updated, "wallet", "balance")
 	after := Round2(rawAfter)
 	before := Round2(after + amount)
@@ -142,6 +168,9 @@ func WalletDeductTx(ctx context.Context, db *store.DB, uid int64, amount float64
 			bson.M{"$set": bson.M{"wallet.balance": after}}); err != nil {
 			return err
 		}
+	}
+	if err = hitWalletFailpoint("after_round"); err != nil {
+		return err
 	}
 	txnNo := fmt.Sprintf("WD%d%d", uid, now.UnixNano())
 	id, err := db.NextID("ev_wallet_txn")
@@ -153,7 +182,10 @@ func WalletDeductTx(ctx context.Context, db *store.DB, uid int64, amount float64
 		"amount": -amount, "balance_before": before, "balance_after": after,
 		"channel": "SYSTEM", "ref_type": refType, "ref_id": refID, "remark": remark, "create_time": now,
 	}
-	return db.InsertCtx(ctx, "ev_wallet_txn", txn)
+	if err = db.InsertCtx(ctx, "ev_wallet_txn", txn); err != nil {
+		return err
+	}
+	return hitWalletFailpoint("after_txn")
 }
 
 func WalletTotals(db *store.DB, uid int64) (totalRecharge, totalSpend float64, err error) {

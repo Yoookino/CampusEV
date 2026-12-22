@@ -14,6 +14,14 @@ import (
 
 func main() {
 	cfg := config.LoadDB()
+	if cfg.MongoDB == "" {
+		fmt.Fprintln(os.Stderr, "缺少 EV_MONGO_DB")
+		os.Exit(1)
+	}
+	if err := localguard.RequireLocalTargets(cfg.MongoURI, cfg.RedisAddr); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	if err := localguard.AllowWrite(cfg.MongoURI, cfg.MongoDB, config.WriteAuthorized()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -26,6 +34,10 @@ func main() {
 		os.Exit(1)
 	}
 	defer database.Close()
+	if err := db.VerifyConnectedLocal(context.Background(), database); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	if err := db.EnsureAdminPassword(database); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
