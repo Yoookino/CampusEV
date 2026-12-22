@@ -980,17 +980,17 @@ func (a *Admin) WeatherSave(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	date := r.FormValue("weather_date")
 	if date == "" {
-		date = time.Now().Format("2006-01-02")
+		date = biz.ShanghaiDate(time.Now())
 	}
 	doc := bson.M{
 		"city": r.FormValue("city"), "weather_date": date, "weather": r.FormValue("weather"),
 		"temperature": r.FormValue("temperature"), "wind": r.FormValue("wind"), "humidity": r.FormValue("humidity"),
 	}
+	if exp, e := biz.WeatherExpireAt(date); e == nil {
+		doc["expire_at"] = exp
+	}
 	var err error
 	if r.FormValue("id") == "" {
-		if t, e := time.ParseInLocation("2006-01-02", date, time.Local); e == nil {
-			doc["expire_at"] = t.AddDate(0, 0, 365)
-		}
 		_, err = a.DB.InsertAuto("ev_weather", "id", doc)
 	} else {
 		_, err = a.DB.Set("ev_weather", bson.M{"id": id64(r.FormValue("id"))}, doc)
