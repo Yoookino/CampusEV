@@ -27,7 +27,7 @@ func (a *API) PassProducts(w http.ResponseWriter, r *http.Request) {
 	for _, doc := range docs {
 		list = append(list, map[string]any{
 			"id": store.Int64(doc, "id"), "name": store.Str(doc, "name"), "count": store.Int64(doc, "count"),
-			"validDays": store.Int64(doc, "valid_days"), "price": store.Float(doc, "price"), "description": store.Str(doc, "description"),
+			"validDays": store.Int64(doc, "valid_days"), "price": biz.Yuan(doc, "price"), "description": store.Str(doc, "description"),
 		})
 	}
 	response.OK(w, "", list)
@@ -54,7 +54,7 @@ func (a *API) PassBuy(w http.ResponseWriter, r *http.Request) {
 	name := store.Str(prod, "name")
 	cnt := int(store.Int64(prod, "count"))
 	days := int(store.Int64(prod, "valid_days"))
-	price := store.Float(prod, "price")
+	price := biz.Yuan(prod, "price")
 	total := biz.Round2(price * float64(body.Quantity))
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	if bal < total {
@@ -150,7 +150,7 @@ func (a *API) RentMonthly(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "车辆已被月租，暂时不可用")
 		return
 	}
-	price := store.Float(car, "monthly_rent_price")
+	price := biz.Yuan(car, "monthly_rent_price")
 	totalPrice := biz.Round2(price * float64(body.Months))
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	if bal < totalPrice {

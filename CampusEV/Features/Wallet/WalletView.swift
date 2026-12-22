@@ -153,8 +153,9 @@ struct WalletView: View {
     }
 
     private func recharge(amount: Double, channel: String) async {
+        let idempotencyKey = UUID().uuidString
         do {
-            let result = try await APIClient.shared.recharge(amount: amount, channel: channel)
+            let result = try await APIClient.shared.recharge(amount: amount, channel: channel, idempotencyKey: idempotencyKey)
             if let bal = result.balance { app.balance = bal }
             await app.refreshProfile()
             await load()

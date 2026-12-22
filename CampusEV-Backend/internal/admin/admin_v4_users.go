@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"campus-ev/internal/biz"
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"fmt"
@@ -37,7 +38,7 @@ func (a *Admin) UsersList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		id := di(doc, "user_id")
-		bal := store.SubFloat(doc, "wallet", "balance")
+		bal := biz.SubYuan(doc, "wallet", "balance")
 		score := int64(100)
 		if credit := store.Sub(doc, "credit"); credit != nil && store.Has(credit, "score") {
 			score = di(credit, "score")
@@ -145,7 +146,7 @@ func (a *Admin) UserSave(w http.ResponseWriter, r *http.Request) {
 			"email": r.FormValue("email"), "sex": r.FormValue("sex"), "status": r.FormValue("status"),
 			"school_id": int64(formInt(r.FormValue("school_id"), 1)), "campus_id": campusID,
 			"avatar": r.FormValue("avatar"), "create_time": now,
-			"wallet": bson.M{"balance": 0.0, "updated_at": now},
+			"wallet": bson.M{"balance": int64(0), "updated_at": now},
 			"credit": bson.M{"score": 100, "academic_year": academicYearNow(), "updated_at": now},
 			"campus": campusSnap,
 		})

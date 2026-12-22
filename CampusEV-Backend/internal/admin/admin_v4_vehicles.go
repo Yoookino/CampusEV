@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"campus-ev/internal/biz"
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"fmt"
@@ -38,7 +39,7 @@ func (a *Admin) VehiclesList(w http.ResponseWriter, r *http.Request) {
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
 				h(strconv.FormatInt(id, 10)), h(ds(doc, "car_name")), h(ds(doc, "car_models")), h(licShow), h(labelsPlateNature(nature)),
-				h(a.vehicleCampusName(doc)), h(owner), h(fmt.Sprintf("%.2f", df(doc, "monthly_rent_price"))),
+				h(a.vehicleCampusName(doc)), h(owner), h(fmt.Sprintf("%.2f", dYuan(doc, "monthly_rent_price"))),
 				h(ds(doc, "condition_label")), h(vehicleStatusLabel(int(di(doc, "status")))),
 			},
 			Actions: template.HTML(acts),
@@ -96,7 +97,7 @@ func (a *Admin) vehicleFormFields(id int) []FormField {
 			v["curb_weight"] = strconv.FormatInt(di(doc, "curb_weight"), 10)
 			v["trunk_volume"] = strconv.FormatInt(di(doc, "trunk_volume"), 10)
 			v["condition_label"] = ds(doc, "condition_label")
-			v["monthly_rent_price"] = fmt.Sprintf("%g", df(doc, "monthly_rent_price"))
+			v["monthly_rent_price"] = fmt.Sprintf("%g", dYuan(doc, "monthly_rent_price"))
 			v["status"] = strconv.FormatInt(di(doc, "status"), 10)
 			v["remark"] = ds(doc, "remark")
 			v["owner_user_id"] = idStr(doc, "owner_user_id")
@@ -199,7 +200,7 @@ func (a *Admin) VehicleSave(w http.ResponseWriter, r *http.Request) {
 		"standard_total_mileage": formInt(r.FormValue("standard_total_mileage"), 80), "drive_type": r.FormValue("drive_type"),
 		"conductor": formInt(r.FormValue("conductor"), 0), "wheelbase": formInt(r.FormValue("wheelbase"), 0),
 		"curb_weight": formInt(r.FormValue("curb_weight"), 0), "trunk_volume": formInt(r.FormValue("trunk_volume"), 0),
-		"condition_label": r.FormValue("condition_label"), "monthly_rent_price": rent, "status": formInt(r.FormValue("status"), 1),
+		"condition_label": r.FormValue("condition_label"), "monthly_rent_price": biz.YuanToFen(rent), "status": formInt(r.FormValue("status"), 1),
 		"owner_user_id": formNull(r.FormValue("owner_user_id")), "current_station_id": formNull(r.FormValue("current_station_id")),
 		"longitude": lon, "latitude": lat, "image_paths": imagesField(r.FormValue("image_paths")), "remark": r.FormValue("remark"), "update_time": now,
 		"campus":  bson.M{"id": campusID, "name": campusName},

@@ -110,7 +110,7 @@ func plantBackfillBaits(t *testing.T, database *store.DB) baitState {
 	paidID := store.Int64(paid, "order_id")
 	if _, err := database.C("ev_charging_order").UpdateOne(context.Background(),
 		bson.M{"order_id": paidID},
-		bson.M{"$set": bson.M{"charged_quantity": 9.99, "payment_amount": 8.88, "total_amount": 8.88, "charging_duration": 40.0}},
+		bson.M{"$set": bson.M{"charged_quantity": 9.99, "payment_amount": int64(888), "total_amount": int64(888), "charging_duration": 40.0}},
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func plantBackfillBaits(t *testing.T, database *store.DB) baitState {
 	}
 
 	return baitState{
-		paidOrderID: paidID, paidQty: 9.99, paidAmount: 8.88, paidTotal: 8.88,
+		paidOrderID: paidID, paidQty: 9.99, paidAmount: 888, paidTotal: 888,
 		activeOrderID: activeID, activeCarID: activeCar,
 		vehicleID: vehicleID, rideID: rideID, rideHasUser: false,
 	}

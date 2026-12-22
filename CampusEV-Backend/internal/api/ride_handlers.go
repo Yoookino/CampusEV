@@ -361,7 +361,7 @@ func (a *API) RideEnd(w http.ResponseWriter, r *http.Request) {
 	}
 	fields := bson.M{
 		"status": finalStatus, "end_station_id": body.StationID, "end_time": now,
-		"duration_min": mins, "distance_km": dist, "amount": amount, "payment_method": payMethod, "fee_mode": actualFeeMode,
+		"duration_min": mins, "distance_km": dist, "amount": biz.YuanToFen(amount), "payment_method": payMethod, "fee_mode": actualFeeMode,
 		"end_station": bson.M{"station_id": body.StationID, "station_name": store.Str(st, "station_name")},
 	}
 	if passID > 0 {
@@ -421,7 +421,7 @@ func (a *API) RidePay(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "订单状态错误")
 		return
 	}
-	amount := store.Float(ride, "amount")
+	amount := biz.Yuan(ride, "amount")
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	if bal < amount {
 		response.BizErr(w, "余额不足，请先充值")
@@ -474,7 +474,7 @@ func (a *API) RideOrders(w http.ResponseWriter, r *http.Request) {
 			"endStationId":     store.Int64(ride, "end_station_id"),
 			"endStationName":   store.SubStr(ride, "end_station", "station_name"),
 			"startTime":        fmtDocTime(ride, "start_time"), "endTime": fmtDocTime(ride, "end_time"),
-			"durationMin": store.Float(ride, "duration_min"), "distanceKm": store.Float(ride, "distance_km"), "amount": store.Float(ride, "amount"),
+			"durationMin": store.Float(ride, "duration_min"), "distanceKm": store.Float(ride, "distance_km"), "amount": biz.Yuan(ride, "amount"),
 			"status": status, "statusLabel": labels.RideStatus(status), "createTime": fmtDocTime(ride, "create_time"),
 			"paymentMethod": payM, "paymentMethodLabel": labels.PaymentMethodLabel(payM),
 			"feeMode": feeM, "feeModeLabel": labels.FeeModeLabel(feeM),

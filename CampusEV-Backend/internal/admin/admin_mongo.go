@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"campus-ev/internal/biz"
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"encoding/json"
@@ -39,6 +40,17 @@ func ds(doc bson.M, key string) string { return store.Str(doc, key) }
 func di(doc bson.M, key string) int64  { return store.Int64(doc, key) }
 func df(doc bson.M, key string) float64 {
 	return store.Float(doc, key)
+}
+
+func dYuan(doc bson.M, key string) float64 {
+	return biz.Yuan(doc, key)
+}
+
+func dPrice(doc bson.M, key string) float64 {
+	if doc == nil {
+		return 0
+	}
+	return biz.PriceJSON(doc[key])
 }
 
 func id64(s string) int64 {
@@ -260,7 +272,7 @@ func (a *Admin) stationSnap(stationID int64) bson.M {
 	}
 	return bson.M{
 		"station_id": stationID, "station_name": ds(st, "station_name"),
-		"electricity_price": df(st, "electricity_price"),
+		"electricity_price": biz.CopyPrice(st["electricity_price"]),
 	}
 }
 
@@ -326,7 +338,7 @@ func (a *Admin) maintPlanSnap(planID int64) bson.M {
 		if di(p, "id") == planID {
 			return bson.M{
 				"id": planID, "plan_name": ds(p, "plan_name"), "maintenance_type": di(p, "maintenance_type"),
-				"price": df(p, "price"), "duration": di(p, "duration"),
+				"price": biz.Fen(p, "price"), "duration": di(p, "duration"),
 			}
 		}
 	}

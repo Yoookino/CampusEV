@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"campus-ev/internal/biz"
 	"campus-ev/internal/store"
 
 	"go.mongodb.org/mongo-driver/bson"
@@ -509,7 +510,7 @@ func snapStationCharge(st bson.M) bson.M {
 	return bson.M{
 		"station_id":        store.Int64(st, "station_id"),
 		"station_name":      store.Str(st, "station_name"),
-		"electricity_price": store.Float(st, "electricity_price"),
+		"electricity_price": biz.CopyPrice(st["electricity_price"]),
 	}
 }
 
