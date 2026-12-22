@@ -9,7 +9,7 @@ import (
 )
 
 // RequiredSchemaVersion 是当前程序启动所需的模式版本。后续迁移版本完成后应更新此常量。
-const RequiredSchemaVersion = "v6_schema"
+const RequiredSchemaVersion = "t_int_long"
 
 const (
 	schemaVersionKey = "schema_version"

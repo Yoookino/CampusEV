@@ -115,7 +115,7 @@ func TestRestoreThenUpDoesNotAllowEmptyStartup(t *testing.T) {
 	if err := Up(ctx, database, opts); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := database.FindOne(migrationColl, bson.M{"_id": "v6_schema"})
+	rec, err := database.FindOne(migrationColl, bson.M{"_id": RequiredSchemaVersion})
 	if err != nil {
 		t.Fatal(err)
 	}

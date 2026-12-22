@@ -118,13 +118,13 @@ func seedV5(db *store.DB) error {
 		}
 	}
 
-	today := now.Format("2006-01-02")
+	today := biz.ShanghaiDate(now)
 	weatherN, _ := db.Count("ev_weather", bson.M{"city": "福州", "weather_date": today})
 	if weatherN == 0 {
 		id := nextSeedID(db, "ev_weather", "id")
 		_ = insertID(db, "ev_weather", "id", id, bson.M{
 			"city": "福州", "weather_date": today, "weather": "小雨", "temperature": "16~22℃", "wind": "东北风3级", "humidity": "82%",
-			"expire_at": now.AddDate(0, 0, 365),
+			"expire_at": weatherExpireOrZero(today),
 		})
 	}
 

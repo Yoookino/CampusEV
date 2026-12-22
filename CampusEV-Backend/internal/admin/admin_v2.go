@@ -13,8 +13,19 @@ import (
 	"strings"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
+
+// CampusRenameFailAfter 仅供测试：校区改名事务在指定写点后失败。
+var CampusRenameFailAfter string
+
+func hitCampusRenameFail(step string) error {
+	if CampusRenameFailAfter != "" && CampusRenameFailAfter == step {
+		return fmt.Errorf("campus rename failpoint %s", step)
+	}
+	return nil
+}
 
 func (a *Admin) registerV2(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/realname", a.AdminRealname)
@@ -450,15 +461,40 @@ func (a *Admin) AdminCampusSave(w http.ResponseWriter, r *http.Request) {
 	if lat == "" {
 		lat = r.FormValue("lat")
 	}
-	school := formInt(r.FormValue("school_id"), 1)
+	school := int64(formInt(r.FormValue("school_id"), 1))
 	id := r.FormValue("id")
-	doc := bson.M{"school_id": school, "name": r.FormValue("name"), "address": addr, "longitude": formFloat(lon, 0), "latitude": formFloat(lat, 0)}
+	name := r.FormValue("name")
+	doc := bson.M{"school_id": school, "name": name, "address": addr, "longitude": formFloat(lon, 0), "latitude": formFloat(lat, 0)}
 	var err error
 	if id == "" {
 		doc["create_time"] = timefmt.Now()
 		_, err = a.DB.InsertAuto("ev_campus", "id", doc)
 	} else {
-		_, err = a.DB.Set("ev_campus", bson.M{"id": id64(id)}, doc)
+		campusID := id64(id)
+		err = a.DB.WithTxn(func(ctx mongo.SessionContext) error {
+			if _, e := a.DB.SetCtx(ctx, "ev_campus", bson.M{"id": campusID}, doc); e != nil {
+				return e
+			}
+			if e := hitCampusRenameFail("after_campus"); e != nil {
+				return e
+			}
+			if _, e := a.DB.SetManyCtx(ctx, "sys_user", bson.M{"campus_id": campusID}, bson.M{"campus.id": campusID, "campus.name": name}); e != nil {
+				return e
+			}
+			if e := hitCampusRenameFail("after_user"); e != nil {
+				return e
+			}
+			if _, e := a.DB.SetManyCtx(ctx, "ev_vehicle", bson.M{"campus_id": campusID}, bson.M{"campus.id": campusID, "campus.name": name}); e != nil {
+				return e
+			}
+			if e := hitCampusRenameFail("after_vehicle"); e != nil {
+				return e
+			}
+			if _, e := a.DB.SetManyCtx(ctx, "ev_station", bson.M{"campus_id": campusID}, bson.M{"campus.id": campusID, "campus.name": name}); e != nil {
+				return e
+			}
+			return hitCampusRenameFail("after_station")
+		})
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/campuses", "保存失败："+err.Error(), false)

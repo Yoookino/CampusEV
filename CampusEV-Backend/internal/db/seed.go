@@ -83,6 +83,14 @@ func seedSupplement(db *store.DB) error {
 	return padCourseData(db)
 }
 
+func weatherExpireOrZero(date string) time.Time {
+	exp, err := biz.WeatherExpireAt(date)
+	if err != nil {
+		return time.Time{}
+	}
+	return exp
+}
+
 func insertID(db *store.DB, coll, key string, id int64, doc bson.M) error {
 	doc[key] = id
 	doc["_id"] = id
@@ -717,7 +725,7 @@ func seedAll(db *store.DB) error {
 			"curb_weight": 55 + rng.Intn(15), "trunk_volume": 20, "the_brand_of_the_vehicle": b.brand,
 			"unique_identification_of_the_vehicle": fmt.Sprintf("UID-%d", i),
 			"image_paths":                          []string{media.BrandImage(b.brand)}, "status": status, "current_station_id": curStation,
-			"longitude": lon, "latitude": lat, "campus_id": campusID, "plate_city": "福州", "plate_nature": plateNature,
+			"longitude": lon, "latitude": lat, "campus_id": campusID, "plate_city": "福州", "plate_nature": int64(plateNature),
 			"monthly_rent_price": rentPrice, "condition_label": condLabel, "owner_user_id": owner, "remark": "",
 			"rent_user_id": nil, "rent_expire_time": nil,
 			"campus": campusDocs[campusID], "station": stationSnap, "health": health,
@@ -1078,7 +1086,7 @@ func seedAll(db *store.DB) error {
 		if err := insertID(db, "ev_weather", "id", int64(d+1), bson.M{
 			"city": "福州", "weather_date": dt.Format("2006-01-02"), "weather": weathers[d],
 			"temperature": fmt.Sprintf("%d~%d℃", 12+d, 22+d), "wind": "东南风3级", "humidity": "70%",
-			"expire_at": dt.AddDate(1, 0, 0),
+			"expire_at": weatherExpireOrZero(dt.Format("2006-01-02")),
 		}); err != nil {
 			return err
 		}

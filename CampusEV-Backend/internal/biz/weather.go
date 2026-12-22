@@ -2,10 +2,34 @@ package biz
 
 import (
 	"campus-ev/internal/store"
+	"fmt"
 	"strings"
+	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 )
+
+func shanghaiLoc() *time.Location {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		return time.FixedZone("CST", 8*3600)
+	}
+	return loc
+}
+
+// ShanghaiDate 返回上海时区的 YYYY-MM-DD。
+func ShanghaiDate(t time.Time) string {
+	return t.In(shanghaiLoc()).Format("2006-01-02")
+}
+
+// WeatherExpireAt 按上海当地 weather_date 加 365 天，得到天气文档的绝对到期时间。
+func WeatherExpireAt(weatherDate string) (time.Time, error) {
+	d, err := time.ParseInLocation("2006-01-02", weatherDate, shanghaiLoc())
+	if err != nil {
+		return time.Time{}, fmt.Errorf("天气日期无法解析")
+	}
+	return d.AddDate(0, 0, 365), nil
+}
 
 type WeatherInfo struct {
 	City        string
