@@ -169,7 +169,7 @@ func (a *Admin) AdminWallet(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		uid := di(doc, "user_id")
-		bal := store.SubFloat(doc, "wallet", "balance")
+		bal := biz.SubYuan(doc, "wallet", "balance")
 		recharge, spend, _ := biz.WalletTotals(a.DB, uid)
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/wallet/transactions?user_id=%d">流水</a>`, uid)
 		d.Rows = append(d.Rows, ListRow{Cells: []template.HTML{
@@ -212,7 +212,7 @@ func (a *Admin) AdminPassProducts(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/pass-products/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/pass-products/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(strconv.FormatInt(di(doc, "count"), 10)), h(strconv.FormatInt(di(doc, "valid_days"), 10)), h(fmt.Sprintf("%.2f", df(doc, "price"))), h(ds(doc, "description")), h(en), h(strconv.FormatInt(di(doc, "sort"), 10))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(strconv.FormatInt(di(doc, "count"), 10)), h(strconv.FormatInt(di(doc, "valid_days"), 10)), h(fmt.Sprintf("%.2f", dYuan(doc, "price"))), h(ds(doc, "description")), h(en), h(strconv.FormatInt(di(doc, "sort"), 10))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -235,7 +235,7 @@ func (a *Admin) AdminPassProductSave(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.FormValue("id")
 	doc := bson.M{
-		"name": r.FormValue("name"), "count": cnt, "valid_days": days, "price": price,
+		"name": r.FormValue("name"), "count": cnt, "valid_days": days, "price": biz.YuanToFen(price),
 		"description": r.FormValue("description"), "active": active, "sort": formInt(r.FormValue("sort"), 0),
 	}
 	var err error
