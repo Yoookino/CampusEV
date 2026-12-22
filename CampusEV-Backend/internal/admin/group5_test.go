@@ -123,7 +123,7 @@ func TestPrivateVehicleEditKeepsPassUser(t *testing.T) {
 		"private_vehicle": bson.M{"id": int64(9), "user_id": int64(201), "plate_no": "OLD", "brand": "品牌", "model": "M", "rfid_pass_id": int64(1), "status": 1},
 	})
 	form := url.Values{
-		"id": {"9"}, "user_id": {"201"}, "plate_city": {"福州"}, "plate_no": {"NEW"},
+		"id": {"9"}, "old_rfid_pass_id": {"1"}, "user_id": {"201"}, "plate_city": {"福州"}, "plate_no": {"NEW"},
 		"brand": {"品牌"}, "model": {"M2"}, "color": {"红"}, "vin": {"V"}, "rfid_pass_id": {"1"},
 	}
 	rec := adminPost(adm, cookie, "/admin/private-vehicles/save", form, adm.PrivateVehicleSave)
@@ -165,7 +165,7 @@ func TestPrivateVehicleRebindRollback(t *testing.T) {
 	})
 
 	form := url.Values{
-		"id": {"19"}, "user_id": {"211"}, "plate_city": {"福州"}, "plate_no": {"CAR"},
+		"id": {"19"}, "old_rfid_pass_id": {"11"}, "user_id": {"211"}, "plate_city": {"福州"}, "plate_no": {"CAR"},
 		"brand": {"品牌"}, "model": {"M"}, "rfid_pass_id": {"12"},
 	}
 	SetAdminFailpoint("after_rebind_old")
@@ -205,13 +205,13 @@ func TestPrivateVehicleRebindRollback(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		<-start
-		f := url.Values{"id": {"19"}, "user_id": {"211"}, "plate_city": {"福州"}, "plate_no": {"CAR"}, "brand": {"品牌"}, "model": {"M"}, "rfid_pass_id": {"12"}}
+		f := url.Values{"id": {"19"}, "old_rfid_pass_id": {"11"}, "user_id": {"211"}, "plate_city": {"福州"}, "plate_no": {"CAR"}, "brand": {"品牌"}, "model": {"M"}, "rfid_pass_id": {"12"}}
 		_ = adminPost(adm, cookie, "/admin/private-vehicles/save", f, adm.PrivateVehicleSave)
 	}()
 	go func() {
 		defer wg.Done()
 		<-start
-		f := url.Values{"id": {"19"}, "user_id": {"211"}, "plate_city": {"福州"}, "plate_no": {"CAR"}, "brand": {"品牌"}, "model": {"M"}, "rfid_pass_id": {"13"}}
+		f := url.Values{"id": {"19"}, "old_rfid_pass_id": {"12"}, "user_id": {"211"}, "plate_city": {"福州"}, "plate_no": {"CAR"}, "brand": {"品牌"}, "model": {"M"}, "rfid_pass_id": {"13"}}
 		_ = adminPost(adm, cookie, "/admin/private-vehicles/save", f, adm.PrivateVehicleSave)
 	}()
 	close(start)

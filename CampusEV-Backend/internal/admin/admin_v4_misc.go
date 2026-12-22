@@ -80,7 +80,7 @@ func (a *Admin) FaultReportSave(w http.ResponseWriter, r *http.Request) {
 		doc["timeline"] = []bson.M{{
 			"status": status, "handler": handler, "remark": r.FormValue("handle_remark"), "time": now,
 		}}
-		_, err = a.DB.InsertAuto("ev_fault_report", "id", doc)
+		_, err = a.DB.InsertAutoForUser("ev_fault_report", "id", uid, doc)
 	} else {
 		_, err = a.DB.C("ev_fault_report").UpdateOne(a.DB.Ctx(), bson.M{"id": id64(r.FormValue("id"))}, bson.M{
 			"$set": doc,
@@ -361,7 +361,7 @@ func (a *Admin) RFIDPassSave(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if r.FormValue("id") == "" {
 		doc["create_time"] = now
-		_, err = a.DB.InsertAuto("ev_rfid_pass", "id", doc)
+		_, err = a.DB.InsertAutoForUser("ev_rfid_pass", "id", formInt64(r.FormValue("user_id")).Int64, doc)
 	} else {
 		_, err = a.DB.Set("ev_rfid_pass", bson.M{"id": id64(r.FormValue("id"))}, doc)
 	}
@@ -466,6 +466,7 @@ func (a *Admin) PrivateVehicleForm(w http.ResponseWriter, r *http.Request) {
 		title = "编辑私人车"
 	}
 	fields := []FormField{ffHidden("id", vals["id"]),
+		ffHidden("old_rfid_pass_id", vals["rfid_pass_id"]),
 		ffSelect("user_id", "用户", vals["user_id"], a.selectUsers()),
 		ff("plate_city", "上牌城市", vals["plate_city"], "text", nil),
 		ff("plate_no", "车牌号*", vals["plate_no"], "text", nil),
@@ -532,6 +533,15 @@ func (a *Admin) PrivateVehicleSave(w http.ResponseWriter, r *http.Request) {
 	}
 	oldPassID := di(oldPass, "id")
 	oldUID := di(oldPass, "user_id")
+	if r.FormValue("old_rfid_pass_id") == "" {
+		redirectList(w, r, "/admin/private-vehicles", "保存失败：缺少打开时的通行证", false)
+		return
+	}
+	openedPassID := formInt64(r.FormValue("old_rfid_pass_id")).Int64
+	if openedPassID != oldPassID {
+		redirectList(w, r, "/admin/private-vehicles", "保存失败：通行证已变化", false)
+		return
+	}
 	if uid != oldUID {
 		redirectList(w, r, "/admin/private-vehicles", "保存失败：表单用户与通行证用户不符", false)
 		return
@@ -565,7 +575,7 @@ func (a *Admin) PrivateVehicleSave(w http.ResponseWriter, r *http.Request) {
 		}
 		err := a.DB.WithTxn(func(ctx mongo.SessionContext) error {
 			res, err := a.DB.C("ev_rfid_pass").UpdateOne(ctx,
-				bson.M{"id": oldPassID, "user_id": oldUID, "private_vehicle.id": id},
+				bson.M{"id": openedPassID, "user_id": oldUID, "private_vehicle.id": id},
 				bson.M{"$unset": bson.M{"private_vehicle": ""}})
 			if err != nil {
 				return err
@@ -595,7 +605,7 @@ func (a *Admin) PrivateVehicleSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := a.DB.C("ev_rfid_pass").UpdateOne(a.DB.Ctx(),
-		bson.M{"private_vehicle.id": id, "user_id": oldUID},
+		bson.M{"id": openedPassID, "private_vehicle.id": id, "user_id": oldUID},
 		bson.M{"$set": bson.M{
 			"private_vehicle.user_id": oldUID, "private_vehicle.plate_city": plateCity,
 			"private_vehicle.plate_no": plateNo, "private_vehicle.brand": brand,
@@ -816,7 +826,7 @@ func (a *Admin) WalletAdjust(w http.ResponseWriter, r *http.Request) {
 			"amount": amount, "balance_before": before, "balance_after": after, "channel": "ADMIN",
 			"remark": r.FormValue("remark"), "create_time": now,
 		}
-		return a.DB.InsertCtx(ctx, "ev_wallet_txn", txn)
+		return a.DB.InsertForUserCtx(ctx, "ev_wallet_txn", uid.Int64, txn)
 	})
 	if err != nil {
 		redirectList(w, r, "/admin/wallet", "调整失败："+err.Error(), false)
@@ -1109,7 +1119,7 @@ func (a *Admin) HomePileSave(w http.ResponseWriter, r *http.Request) {
 	if r.FormValue("id") == "" {
 		doc["create_time"] = timefmt.Now()
 		doc["shares"] = []bson.M{}
-		_, err = a.DB.InsertAuto("ev_home_pile", "id", doc)
+		_, err = a.DB.InsertAutoForUser("ev_home_pile", "id", formInt64(r.FormValue("user_id")).Int64, doc)
 	} else {
 		_, err = a.DB.Set("ev_home_pile", bson.M{"id": id64(r.FormValue("id"))}, doc)
 	}
