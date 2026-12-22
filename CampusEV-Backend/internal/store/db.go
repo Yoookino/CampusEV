@@ -69,26 +69,39 @@ func (d *DB) Ctx() context.Context {
 }
 
 func (d *DB) NextID(coll string) (int64, error) {
+	return d.NextIDCtx(d.Ctx(), coll)
+}
+
+// NextIDCtx 递增计数器。业务事务内取号仍走事务外的 NextID，失败时只留下编号空洞。
+func (d *DB) NextIDCtx(ctx context.Context, coll string) (int64, error) {
 	opts := options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)
 	var out struct {
 		Seq int64 `bson:"seq"`
 	}
-	err := d.C("counters").FindOneAndUpdate(d.Ctx(), bson.M{"_id": coll}, bson.M{"$inc": bson.M{"seq": int64(1)}}, opts).Decode(&out)
+	err := d.C("counters").FindOneAndUpdate(ctx, bson.M{"_id": coll}, bson.M{"$inc": bson.M{"seq": int64(1)}}, opts).Decode(&out)
 	return out.Seq, err
 }
 
 func (d *DB) EnsureSeq(coll string, min int64) error {
-	_, err := d.C("counters").UpdateOne(d.Ctx(), bson.M{"_id": coll}, bson.M{"$max": bson.M{"seq": min}}, options.Update().SetUpsert(true))
+	return d.EnsureSeqCtx(d.Ctx(), coll, min)
+}
+
+func (d *DB) EnsureSeqCtx(ctx context.Context, coll string, min int64) error {
+	_, err := d.C("counters").UpdateOne(ctx, bson.M{"_id": coll}, bson.M{"$max": bson.M{"seq": min}}, options.Update().SetUpsert(true))
 	return err
 }
 
 func (d *DB) WithTxn(fn func(ctx mongo.SessionContext) error) error {
+	return d.WithTxnCtx(context.Background(), fn)
+}
+
+func (d *DB) WithTxnCtx(ctx context.Context, fn func(ctx mongo.SessionContext) error) error {
 	sess, err := d.Client.StartSession()
 	if err != nil {
 		return err
 	}
 	defer sess.EndSession(context.Background())
-	_, err = sess.WithTransaction(context.Background(), func(ctx mongo.SessionContext) (any, error) {
+	_, err = sess.WithTransaction(ctx, func(ctx mongo.SessionContext) (any, error) {
 		return nil, fn(ctx)
 	})
 	return err

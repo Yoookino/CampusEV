@@ -1,0 +1,85 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"time"
+
+	"campus-ev/internal/config"
+	"campus-ev/internal/db"
+	"campus-ev/internal/localguard"
+	"campus-ev/internal/store"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "用法: go run ./cmd/migrate <up|precheck|stamp|backup|restore> [backup-id]")
+		os.Exit(2)
+	}
+	cfg := config.LoadDB()
+	if err := localguard.RequireLocalTargets(cfg.MongoURI, cfg.RedisAddr); err != nil && !config.WriteAuthorized() {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	database, err := store.Open(ctx, cfg.MongoURI, cfg.MongoDB, cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB)
+	cancel()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer database.Close()
+
+	opts := db.Options{
+		MongoURI:  cfg.MongoURI,
+		DBName:    cfg.MongoDB,
+		Authorize: config.WriteAuthorized(),
+	}
+	cmd := os.Args[1]
+	switch cmd {
+	case "precheck":
+		rep, err := db.Precheck(context.Background(), database)
+		if err != nil {
+			fail(err)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+	case "up":
+		if err := db.Up(context.Background(), database, opts); err != nil {
+			fail(err)
+		}
+		fmt.Println("迁移完成，模式版本", db.RequiredSchemaVersion)
+	case "stamp":
+		if err := db.Stamp(database, opts); err != nil {
+			fail(err)
+		}
+		fmt.Println("已登记模式版本", db.RequiredSchemaVersion, "，未改业务数据")
+	case "backup":
+		if err := localguard.AllowWrite(cfg.MongoURI, cfg.MongoDB, config.WriteAuthorized()); err != nil {
+			fail(err)
+		}
+		id, err := db.BackupCollections(context.Background(), database, nil, "database/backups", "manual")
+		if err != nil {
+			fail(err)
+		}
+		fmt.Println(id)
+	case "restore":
+		if len(os.Args) < 3 {
+			fail(fmt.Errorf("用法: go run ./cmd/migrate restore <backup-id>"))
+		}
+		if err := db.RestoreBackup(context.Background(), database, "", os.Args[2], opts); err != nil {
+			fail(err)
+		}
+		fmt.Println("已从备份恢复", os.Args[2])
+	default:
+		fail(fmt.Errorf("未知命令 %s", cmd))
+	}
+}
+
+func fail(err error) {
+	fmt.Fprintln(os.Stderr, err)
+	os.Exit(1)
+}

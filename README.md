@@ -19,7 +19,7 @@
 - MongoDB 6 及以上，单节点副本集 `rs0`
 - Redis 6 及以上
 
-后端首次启动会创建集合、校验器和索引，并在用户集合为空时写入种子数据。每个业务集合至少 20 条。
+后端启动只检查连接和模式版本。空库需要先运行迁移命令和种子命令。每个业务集合至少 20 条。
 
 ## 2. 启动后端
 
@@ -29,11 +29,14 @@
 cd CampusEV-Backend
 ```
 
-先确认 MongoDB 副本集和 Redis 已启动，再创建课程账号：
+先确认 MongoDB 副本集和 Redis 已启动，再创建课程账号、迁移并写入种子：
 
 ```bash
+bash database/testdata/start-local.sh
 bash scripts/mongo_init.sh
 bash scripts/mongo_users.sh
+go run ./cmd/migrate up
+go run ./cmd/seed
 ```
 
 新建本机 `.env`，不要提交这个文件。

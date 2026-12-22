@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -71,9 +72,13 @@ func SubTime(doc bson.M, key, field string) (time.Time, bool) {
 
 // FindPile 在站点文档的 piles 数组中按 pile_id 查找充电桩，返回所属站点与桩子文档。
 func FindPile(d *DB, pileID int64) (bson.M, bson.M, error) {
+	return FindPileCtx(d.Ctx(), d, pileID)
+}
+
+func FindPileCtx(ctx context.Context, d *DB, pileID int64) (bson.M, bson.M, error) {
 	// 读取完整站点文档：调用方还需要 campus_id、station_name、electricity_price 等字段。
 	var st bson.M
-	if err := d.C("ev_station").FindOne(d.Ctx(), bson.M{"piles.pile_id": pileID}).Decode(&st); err != nil {
+	if err := d.C("ev_station").FindOne(ctx, bson.M{"piles.pile_id": pileID}).Decode(&st); err != nil {
 		return nil, nil, err
 	}
 	for _, p := range SubList(st, "piles") {
@@ -86,7 +91,11 @@ func FindPile(d *DB, pileID int64) (bson.M, bson.M, error) {
 
 // SetPileState 用 arrayFilters 更新嵌入数组里指定充电桩的状态。
 func SetPileState(d *DB, pileID int64, state int) (int64, error) {
-	res, err := d.C("ev_station").UpdateOne(d.Ctx(),
+	return SetPileStateCtx(d.Ctx(), d, pileID, state)
+}
+
+func SetPileStateCtx(ctx context.Context, d *DB, pileID int64, state int) (int64, error) {
+	res, err := d.C("ev_station").UpdateOne(ctx,
 		bson.M{"piles.pile_id": pileID},
 		bson.M{"$set": bson.M{"piles.$[p].pile_state": state}},
 		options.Update().SetArrayFilters(options.ArrayFilters{Filters: []any{bson.M{"p.pile_id": pileID}}}),
@@ -99,7 +108,11 @@ func SetPileState(d *DB, pileID int64, state int) (int64, error) {
 
 // CompareSetPileState 原子地把桩从 from 状态改成 to 状态，用于抢占空闲桩。
 func CompareSetPileState(d *DB, pileID int64, from, to int) (int64, error) {
-	res, err := d.C("ev_station").UpdateOne(d.Ctx(),
+	return CompareSetPileStateCtx(d.Ctx(), d, pileID, from, to)
+}
+
+func CompareSetPileStateCtx(ctx context.Context, d *DB, pileID int64, from, to int) (int64, error) {
+	res, err := d.C("ev_station").UpdateOne(ctx,
 		bson.M{"piles": bson.M{"$elemMatch": bson.M{"pile_id": pileID, "pile_state": from}}},
 		bson.M{"$set": bson.M{"piles.$[p].pile_state": to}},
 		options.Update().SetArrayFilters(options.ArrayFilters{Filters: []any{bson.M{"p.pile_id": pileID}}}),
@@ -112,11 +125,15 @@ func CompareSetPileState(d *DB, pileID int64, from, to int) (int64, error) {
 
 // PushArray 向嵌入数组追加元素，slice 为负时只保留最近 |slice| 条（有界数组）。
 func (d *DB) PushArray(coll string, filter bson.M, field string, elem any, slice int) error {
+	return d.PushArrayCtx(d.Ctx(), coll, filter, field, elem, slice)
+}
+
+func (d *DB) PushArrayCtx(ctx context.Context, coll string, filter bson.M, field string, elem any, slice int) error {
 	push := bson.M{"$each": []any{elem}}
 	if slice != 0 {
 		push["$slice"] = slice
 	}
-	_, err := d.C(coll).UpdateOne(d.Ctx(), filter, bson.M{"$push": bson.M{field: push}})
+	_, err := d.C(coll).UpdateOne(ctx, filter, bson.M{"$push": bson.M{field: push}})
 	return err
 }
 

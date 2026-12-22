@@ -7,7 +7,6 @@ import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/config"
 	"campus-ev/internal/db"
-	"campus-ev/internal/media"
 	"campus-ev/internal/response"
 	"campus-ev/internal/store"
 	"context"
@@ -24,26 +23,12 @@ func main() {
 	}
 	cfg := config.Load()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	database, err := store.Open(ctx, cfg.MongoURI, cfg.MongoDB, cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB)
-	cancel()
+	database, err := OpenForServe(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer database.Close()
 
-	if err := db.Migrate(database); err != nil {
-		log.Fatal("migrate:", err)
-	}
-	if err := media.EnsureSeedFiles(); err != nil {
-		log.Fatal("media:", err)
-	}
-	if err := db.Seed(database); err != nil {
-		log.Fatal("seed:", err)
-	}
-	if err := db.EnsureAdminPassword(database); err != nil {
-		log.Fatal("admin password:", err)
-	}
 	biz.StartWeatherSync(database)
 
 	mux := http.NewServeMux()
@@ -69,4 +54,19 @@ func main() {
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// OpenForServe 只连接数据库并检查模式版本，不迁移、不播种、不改业务数据。
+func OpenForServe(cfg config.Config) (*store.DB, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	database, err := store.Open(ctx, cfg.MongoURI, cfg.MongoDB, cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	if err := db.RequireSchemaVersion(database); err != nil {
+		database.Close()
+		return nil, err
+	}
+	return database, nil
 }

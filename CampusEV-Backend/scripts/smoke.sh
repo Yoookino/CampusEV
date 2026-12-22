@@ -36,6 +36,10 @@ echo "== 重置数据库 campus_ev =="
 mongosh --quiet --eval 'db.getSiblingDB("campus_ev").dropDatabase()'
 redis-cli -n "${EV_REDIS_DB:-0}" FLUSHDB
 
+echo "== 迁移与种子 =="
+go run ./cmd/migrate up
+go run ./cmd/seed
+
 echo "== 启动服务 =="
 go build -o /tmp/campus-ev-server ./cmd/server
 : >"$LOG"
