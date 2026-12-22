@@ -33,6 +33,7 @@ type PrecheckReport struct {
 	WalletMismatchUsers  int64            `json:"wallet_mismatch_users"`
 	PaidWithoutDeduct    int64            `json:"paid_without_deduct"`
 	LegacyCounts         map[string]int64 `json:"legacy_counts"`
+	MoneyUnit            string           `json:"money_unit"`
 }
 
 var businessKeys = map[string]string{
@@ -76,6 +77,7 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 		IDMismatches:         map[string]int64{},
 		MoneyOverTwoDecimals: map[string]int64{},
 		LegacyCounts:         map[string]int64{},
+		MoneyUnit:            "yuan",
 	}
 	var hello bson.M
 	if err := db.Client.Database("admin").RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&hello); err != nil {
@@ -137,9 +139,14 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 			return nil, err
 		}
 		var n int64
+		priceField := isElectricityPriceField(mf.field)
 		for _, doc := range docs {
-			for _, v := range nestedFloats(doc, mf.field) {
-				if moneyHasExtraDecimals(v) {
+			for _, v := range nestedMoneyValues(doc, mf.field) {
+				yuan, ok := moneyValueYuan(v, priceField)
+				if !ok {
+					continue
+				}
+				if !priceField && moneyHasExtraDecimals(yuan) {
 					n++
 				}
 			}
@@ -171,7 +178,12 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 					stuCount[stu]++
 				}
 			}
-			bal := store.SubFloat(u, "wallet", "balance")
+			bal := 0.0
+			if w := store.Sub(u, "wallet"); w != nil {
+				if yuan, ok := moneyValueYuan(w["balance"], false); ok {
+					bal = yuan
+				}
+			}
 			sum := 0.0
 			if have["ev_wallet_txn"] {
 				txns, err := db.FindCtx(ctx, "ev_wallet_txn", bson.M{"user_id": store.Int64(u, "user_id")}, nil, 0, 0)
@@ -179,7 +191,9 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 					return nil, err
 				}
 				for _, t := range txns {
-					sum += store.Float(t, "amount")
+					if yuan, ok := moneyValueYuan(t["amount"], false); ok {
+						sum += yuan
+					}
 				}
 			}
 			if moneyFen(bal) != moneyFen(sum) {
@@ -263,7 +277,8 @@ func Precheck(ctx context.Context, db *store.DB) (*PrecheckReport, error) {
 			return nil, err
 		}
 		for _, o := range orders {
-			if store.Float(o, "payment_amount") <= 0 && !store.Has(o, "payment_time") {
+			paidYuan, _ := moneyValueYuan(o["payment_amount"], false)
+			if paidYuan <= 0 && !store.Has(o, "payment_time") {
 				continue
 			}
 			ok, err := hasDeduct(ctx, db, have, store.Int64(o, "user_id"), store.Int64(o, "order_id"), []string{"CHARGE", "CHARGING", "ORDER"})
@@ -301,60 +316,74 @@ func moneyHasExtraDecimals(v float64) bool {
 	return math.Abs(v*100-math.Round(v*100)) > 1e-6
 }
 
-func nestedFloats(doc bson.M, path string) []float64 {
-	parts := strings.Split(path, ".")
-	return collectFloats(doc, parts)
+func isElectricityPriceField(field string) bool {
+	return field == "electricity_price" || strings.HasSuffix(field, ".electricity_price")
 }
 
-func collectFloats(cur any, parts []string) []float64 {
-	if len(parts) == 0 {
-		if v, ok := asFloat(cur); ok {
-			return []float64{v}
-		}
-		return nil
+// moneyValueYuan 把库内金额读成元。已结算金额的 int64 是分，其余数字是元。电价始终按元读取。
+func moneyValueYuan(v any, price bool) (float64, bool) {
+	if v == nil {
+		return 0, false
 	}
-	switch node := cur.(type) {
-	case bson.M:
-		return collectFloats(node[parts[0]], parts[1:])
-	case map[string]any:
-		return collectFloats(node[parts[0]], parts[1:])
-	case bson.A:
-		var out []float64
-		for _, item := range node {
-			out = append(out, collectFloats(item, parts)...)
+	if !price {
+		if fen, ok := v.(int64); ok {
+			return float64(fen) / 100, true
 		}
-		return out
-	case []any:
-		var out []float64
-		for _, item := range node {
-			out = append(out, collectFloats(item, parts)...)
-		}
-		return out
-	case []bson.M:
-		var out []float64
-		for _, item := range node {
-			out = append(out, collectFloats(item, parts)...)
-		}
-		return out
-	default:
-		return nil
 	}
-}
-
-func asFloat(cur any) (float64, bool) {
-	switch n := cur.(type) {
+	switch n := v.(type) {
 	case float64:
 		return n, true
-	case int32:
+	case float32:
 		return float64(n), true
-	case int64:
+	case int32:
 		return float64(n), true
 	case int:
 		return float64(n), true
-	case nil:
-		return 0, false
+	case int64:
+		return float64(n), true
 	default:
-		return store.Float(bson.M{"v": cur}, "v"), true
+		f := store.Float(bson.M{"v": v}, "v")
+		return f, true
+	}
+}
+
+func nestedMoneyValues(doc bson.M, path string) []any {
+	parts := strings.Split(path, ".")
+	return collectMoneyValues(doc, parts)
+}
+
+func collectMoneyValues(cur any, parts []string) []any {
+	if len(parts) == 0 {
+		if cur == nil {
+			return nil
+		}
+		return []any{cur}
+	}
+	switch node := cur.(type) {
+	case bson.M:
+		return collectMoneyValues(node[parts[0]], parts[1:])
+	case map[string]any:
+		return collectMoneyValues(node[parts[0]], parts[1:])
+	case bson.A:
+		var out []any
+		for _, item := range node {
+			out = append(out, collectMoneyValues(item, parts)...)
+		}
+		return out
+	case []any:
+		var out []any
+		for _, item := range node {
+			out = append(out, collectMoneyValues(item, parts)...)
+		}
+		return out
+	case []bson.M:
+		var out []any
+		for _, item := range node {
+			out = append(out, collectMoneyValues(item, parts)...)
+		}
+		return out
+	default:
+		return nil
 	}
 }
 
@@ -394,6 +423,6 @@ func hasDeduct(ctx context.Context, db *store.DB, have map[string]bool, uid, ref
 
 // FormatPrecheck 输出不含个人数据的计数报告。
 func FormatPrecheck(rep *PrecheckReport) string {
-	return fmt.Sprintf("replica_set=%v txn=%v wallet_mismatch_users=%d paid_without_deduct=%d weather_missing_expire=%d missing_pass_usage=%d legacy_collections=%d",
-		rep.ReplicaSetOK, rep.TxnOK, rep.WalletMismatchUsers, rep.PaidWithoutDeduct, rep.WeatherMissingExpire, rep.MissingPassUsage, len(rep.LegacyCounts))
+	return fmt.Sprintf("replica_set=%v txn=%v money_unit=%s wallet_mismatch_users=%d paid_without_deduct=%d weather_missing_expire=%d missing_pass_usage=%d legacy_collections=%d",
+		rep.ReplicaSetOK, rep.TxnOK, rep.MoneyUnit, rep.WalletMismatchUsers, rep.PaidWithoutDeduct, rep.WeatherMissingExpire, rep.MissingPassUsage, len(rep.LegacyCounts))
 }

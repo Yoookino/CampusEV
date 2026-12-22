@@ -125,7 +125,7 @@ func TestHelpersUseCallerContext(t *testing.T) {
 	ctx := context.Background()
 	if _, err := database.C("sys_user").InsertOne(ctx, bson.M{
 		"_id": int64(1001), "user_id": int64(1001), "phonenumber": "13900001001",
-		"wallet": bson.M{"balance": 20.0},
+		"wallet": bson.M{"balance": int64(2000)},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestHelpersUseCallerContext(t *testing.T) {
 		t.Fatal("误用旧 WalletDeduct 的外层事务应失败")
 	}
 	user, _ = database.FindOne("sys_user", bson.M{"user_id": int64(1001)})
-	if store.SubFloat(user, "wallet", "balance") == 20 {
+	if biz.SubFen(user, "wallet", "balance") == 2000 {
 		t.Fatal("误用旧 WalletDeduct 时应能发现扣款落在外层事务外")
 	}
 	n, _ = database.Count("ev_wallet_txn", bson.M{"remark": "legacy-deduct"})
@@ -215,7 +215,7 @@ func TestHelpersUseCallerContext(t *testing.T) {
 		t.Fatal("误用旧 WalletDeduct 时应能发现流水落在外层事务外")
 	}
 
-	if _, err := database.C("sys_user").UpdateOne(ctx, bson.M{"user_id": int64(1001)}, bson.M{"$set": bson.M{"wallet.balance": 20.0}}); err != nil {
+	if _, err := database.C("sys_user").UpdateOne(ctx, bson.M{"user_id": int64(1001)}, bson.M{"$set": bson.M{"wallet.balance": int64(2000)}}); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = database.C("ev_wallet_txn").DeleteMany(ctx, bson.M{"user_id": int64(1001)})
@@ -230,7 +230,7 @@ func TestHelpersUseCallerContext(t *testing.T) {
 		t.Fatal("误用旧 WalletRecharge 的外层事务应失败")
 	}
 	user, _ = database.FindOne("sys_user", bson.M{"user_id": int64(1001)})
-	if store.SubFloat(user, "wallet", "balance") == 20 {
+	if biz.SubFen(user, "wallet", "balance") == 2000 {
 		t.Fatal("误用旧 WalletRecharge 时应能发现充值落在外层事务外")
 	}
 	n, _ = database.Count("ev_wallet_txn", bson.M{"user_id": int64(1001), "txn_type": 1})
@@ -245,8 +245,8 @@ func assertWallet(t *testing.T, database *store.DB, uid int64, balance float64, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if store.SubFloat(user, "wallet", "balance") != balance {
-		t.Fatalf("余额=%v 期望 %v", store.SubFloat(user, "wallet", "balance"), balance)
+	if biz.SubYuan(user, "wallet", "balance") != balance {
+		t.Fatalf("余额=%v 期望 %v", biz.SubYuan(user, "wallet", "balance"), balance)
 	}
 	n, _ := database.Count("ev_wallet_txn", bson.M{"user_id": uid})
 	if n != txns {

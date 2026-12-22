@@ -2,6 +2,7 @@ package admin
 
 import (
 	"campus-ev/internal/auth"
+	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/store"
 	"campus-ev/web"
@@ -270,7 +271,7 @@ func (a *Admin) Dashboard(w http.ResponseWriter, r *http.Request) {
 	}); err == nil && len(rows) > 0 {
 		todayOrders = int(facetCount(rows[0], "today"))
 		if rev := store.SubList(rows[0], "revenue"); len(rev) > 0 {
-			revenue = df(rev[0], "s")
+			revenue = biz.FenToYuan(store.Int64(rev[0], "s"))
 		}
 	}
 
@@ -281,10 +282,10 @@ func (a *Admin) Dashboard(w http.ResponseWriter, r *http.Request) {
 		{"今日充电订单", strconv.Itoa(todayOrders)}, {"累计营收(元)", fmt.Sprintf("%.2f", revenue)},
 	}
 	for _, doc := range a.docs("ev_charging_order", bson.M{}, bson.D{{Key: "order_id", Value: -1}}, 10) {
-		d.ChargeOrders = append(d.ChargeOrders, OrderRow{ds(doc, "order_no"), fmt.Sprintf("%.2f", df(doc, "total_amount")), labels.ChargingOrderType(int(di(doc, "order_type")))})
+		d.ChargeOrders = append(d.ChargeOrders, OrderRow{ds(doc, "order_no"), fmt.Sprintf("%.2f", dYuan(doc, "total_amount")), labels.ChargingOrderType(int(di(doc, "order_type")))})
 	}
 	for _, doc := range a.docs("ev_ride_order", bson.M{}, bson.D{{Key: "ride_id", Value: -1}}, 10) {
-		d.RideOrders = append(d.RideOrders, OrderRow{ds(doc, "ride_no"), fmt.Sprintf("%.2f", df(doc, "amount")), labels.RideStatus(int(di(doc, "status")))})
+		d.RideOrders = append(d.RideOrders, OrderRow{ds(doc, "ride_no"), fmt.Sprintf("%.2f", dYuan(doc, "amount")), labels.RideStatus(int(di(doc, "status")))})
 	}
 	maxC := 1
 	type bar struct {

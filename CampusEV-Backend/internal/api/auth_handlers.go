@@ -147,7 +147,7 @@ func (a *API) Register(w http.ResponseWriter, r *http.Request) {
 		"user_name": phone, "nick_name": nick, "phonenumber": phone, "password": string(hash),
 		"avatar": media.SeedPath("avatar-default.jpg"), "email": "", "sex": "0", "status": "0",
 		"school_id": schoolID, "campus_id": campusID, "create_time": now,
-		"wallet": bson.M{"balance": 0.0, "updated_at": now},
+		"wallet": bson.M{"balance": int64(0), "updated_at": now},
 		"credit": bson.M{"score": 100, "academic_year": biz.CurrentAcademicYear(now), "updated_at": now},
 		"campus": bson.M{"id": campusID, "name": store.Str(campus, "name")},
 	})

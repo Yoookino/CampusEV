@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"campus-ev/internal/biz"
 	"campus-ev/internal/media"
 	"campus-ev/internal/store"
 
@@ -56,7 +57,7 @@ func padCourseData(db *store.DB) error {
 	if err := padUntil(db, "ev_pass_product", "id", func(id int64) bson.M {
 		return bson.M{
 			"name": fmt.Sprintf("扩展次卡%02d", id), "count": 5 + int(id), "valid_days": 7 + int(id%20),
-			"price": 5 + float64(id), "description": "课程补齐卡券产品", "active": 1, "sort": int(id), "create_time": now,
+			"price": biz.YuanToFen(5 + float64(id)), "description": "课程补齐卡券产品", "active": 1, "sort": int(id), "create_time": now,
 		}
 	}); err != nil {
 		return err
@@ -132,7 +133,7 @@ func padUsers(db *store.DB, hash []byte, now time.Time) error {
 			"avatar": media.SeedPath("avatar-default.jpg"), "email": "", "sex": "0", "status": "0",
 			"school_id": int64(1), "campus_id": campusID, "create_time": now,
 			"campus": bson.M{"id": campusID, "name": campusName[campusID]},
-			"wallet": bson.M{"balance": 30.0 + float64(id), "updated_at": now},
+			"wallet": bson.M{"balance": biz.YuanToFen(30.0 + float64(id)), "updated_at": now},
 			"credit": bson.M{"score": 80 + int(id%20), "academic_year": "", "updated_at": now},
 		}
 		if err := insertID(db, "sys_user", "user_id", id, doc); err != nil {
@@ -171,7 +172,7 @@ func padStations(db *store.DB, now time.Time) error {
 		}
 		doc := bson.M{
 			"station_name": name, "address": addr, "longitude": 119.448 + float64(id)*0.0003,
-			"latitude": 26.005 + float64(id)*0.0002, "electricity_price": 1.1, "pic_path": media.StationImage(name),
+			"latitude": 26.005 + float64(id)*0.0002, "electricity_price": biz.DecimalFromFloat(1.1), "pic_path": media.StationImage(name),
 			"status": "0", "campus_id": campus, "covered": int(id % 2), "create_time": now,
 			"campus": bson.M{"id": campus, "name": campusName[campus]},
 			"piles":  []bson.M{pile},
@@ -224,7 +225,7 @@ func padMaintenanceStations(db *store.DB, now time.Time) error {
 		id := nextSeedID(db, "ev_maintenance_station", "id")
 		plan := bson.M{
 			"id": nextPlan, "station_id": id, "plan_name": fmt.Sprintf("扩展维保方案%02d", nextPlan),
-			"maintenance_type": int(nextPlan % 2), "price": 80 + float64(nextPlan)*3,
+			"maintenance_type": int(nextPlan % 2), "price": biz.YuanToFen(80 + float64(nextPlan)*3),
 			"duration": 1 + int(nextPlan%3), "create_time": now,
 		}
 		doc := bson.M{
@@ -256,8 +257,8 @@ func padRelated(db *store.DB, users []bson.M, now time.Time) error {
 	if err := padUntil(db, "ev_wallet_txn", "id", func(id int64) bson.M {
 		u := uid(int(id))
 		return bson.M{
-			"txn_no": fmt.Sprintf("TXNPAD%04d", id), "user_id": u, "txn_type": 1, "amount": 10.0,
-			"balance_before": 20.0, "balance_after": 30.0, "channel": "WECHAT", "ref_type": "", "remark": "课程补齐流水", "create_time": now.Add(-time.Duration(id) * time.Hour),
+			"txn_no": fmt.Sprintf("TXNPAD%04d", id), "user_id": u, "txn_type": 1, "amount": biz.YuanToFen(10.0),
+			"balance_before": biz.YuanToFen(20.0), "balance_after": biz.YuanToFen(30.0), "channel": "WECHAT", "ref_type": "", "remark": "课程补齐流水", "create_time": now.Add(-time.Duration(id) * time.Hour),
 		}
 	}); err != nil {
 		return err
@@ -331,7 +332,7 @@ func padRelated(db *store.DB, users []bson.M, now time.Time) error {
 			"appoint_no": fmt.Sprintf("MAPAD%04d", id), "user_id": u, "car_id": carID,
 			"station_id": stID, "station_name": "扩展维保站", "customer_name": "补齐联系人",
 			"customer_phone": "13800000001", "maintenance_time": now.Add(time.Duration(id) * 24 * time.Hour),
-			"status": int(id % 4), "total_price": 99 + float64(id), "plan_id": nil, "create_time": now,
+			"status": int(id % 4), "total_price": biz.YuanToFen(99 + float64(id)), "plan_id": nil, "create_time": now,
 			"user":    snapUser(userByID[u]),
 			"car":     snapCarBrief(carByID[carID]),
 			"station": snapMaintStation(maintByID[stID]),
@@ -549,7 +550,7 @@ func padHomePileShares(db *store.DB, now time.Time) error {
 		}
 		elem := bson.M{
 			"id": nextID, "home_pile_id": store.Int64(p, "id"), "owner_user_id": store.Int64(p, "user_id"),
-			"address": fmt.Sprintf("宿舍楼%02d", i+1), "price": 1.0, "available": 1, "create_time": now,
+			"address": fmt.Sprintf("宿舍楼%02d", i+1), "price": biz.YuanToFen(1.0), "available": 1, "create_time": now,
 		}
 		if _, err := db.Set("ev_home_pile", bson.M{"id": store.Int64(p, "id")}, bson.M{"shares": []bson.M{elem}}); err != nil {
 			return err

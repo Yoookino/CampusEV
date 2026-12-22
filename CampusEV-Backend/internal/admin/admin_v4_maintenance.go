@@ -63,7 +63,7 @@ func (a *Admin) Maintenance(w http.ResponseWriter, r *http.Request) {
 			Cells: []template.HTML{
 				h(strconv.FormatInt(id, 10)), h(ds(doc, "appoint_no")), h(phone), h(lic), h(sname),
 				h(ds(doc, "customer_name")), h(ds(doc, "customer_phone")), h(docTime(doc, "maintenance_time")),
-				h(maintStatusLabel(int(di(doc, "status")))), h(fmt.Sprintf("%.2f", df(doc, "total_price"))),
+				h(maintStatusLabel(int(di(doc, "status")))), h(fmt.Sprintf("%.2f", dYuan(doc, "total_price"))),
 			},
 			Actions: template.HTML(acts),
 		})
@@ -96,7 +96,7 @@ func (a *Admin) MaintAppointForm(w http.ResponseWriter, r *http.Request) {
 			vals["customer_name"] = ds(doc, "customer_name")
 			vals["customer_phone"] = ds(doc, "customer_phone")
 			vals["status"] = strconv.FormatInt(di(doc, "status"), 10)
-			vals["total_price"] = fmt.Sprintf("%.2f", df(doc, "total_price"))
+			vals["total_price"] = fmt.Sprintf("%.2f", dYuan(doc, "total_price"))
 			vals["maintenance_time"] = dtDoc(doc, "maintenance_time")
 			vals["id"] = strconv.Itoa(id)
 		}
@@ -156,7 +156,7 @@ func (a *Admin) MaintAppointSave(w http.ResponseWriter, r *http.Request) {
 		"station_id": stationID, "station_name": flatStationName,
 		"customer_name": r.FormValue("customer_name"), "customer_phone": r.FormValue("customer_phone"),
 		"maintenance_time": formTime(r.FormValue("maintenance_time")), "status": formInt(r.FormValue("status"), 0),
-		"total_price": formFloat(r.FormValue("total_price"), 0),
+		"total_price": biz.YuanToFen(formFloat(r.FormValue("total_price"), 0)),
 		"user":        a.userSnap(uid), "car": a.carBriefSnap(carID),
 		"station": stationSnap, "plan": planSnap,
 	}
@@ -338,7 +338,7 @@ func (a *Admin) MaintPlanList(w http.ResponseWriter, r *http.Request) {
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
 				h(strconv.FormatInt(id, 10)), h(row.stationName),
-				h(ds(doc, "plan_name")), h(tlabel), h(fmt.Sprintf("%.2f", df(doc, "price"))), h(strconv.FormatInt(di(doc, "duration"), 10)),
+				h(ds(doc, "plan_name")), h(tlabel), h(fmt.Sprintf("%.2f", dYuan(doc, "price"))), h(strconv.FormatInt(di(doc, "duration"), 10)),
 			},
 			Actions: template.HTML(acts),
 		})
@@ -362,7 +362,7 @@ func (a *Admin) MaintPlanForm(w http.ResponseWriter, r *http.Request) {
 				}
 				vals["plan_name"] = ds(doc, "plan_name")
 				vals["maintenance_type"] = strconv.FormatInt(di(doc, "maintenance_type"), 10)
-				vals["price"] = fmt.Sprintf("%.2f", df(doc, "price"))
+				vals["price"] = fmt.Sprintf("%.2f", dYuan(doc, "price"))
 				vals["duration"] = strconv.FormatInt(di(doc, "duration"), 10)
 				vals["id"] = strconv.Itoa(id)
 				break
@@ -391,7 +391,7 @@ func (a *Admin) MaintPlanSave(w http.ResponseWriter, r *http.Request) {
 	target := formInt64(r.FormValue("station_id")).Int64
 	doc := bson.M{
 		"station_id": target, "plan_name": r.FormValue("plan_name"),
-		"maintenance_type": formInt(r.FormValue("maintenance_type"), 0), "price": formFloat(r.FormValue("price"), 0),
+		"maintenance_type": formInt(r.FormValue("maintenance_type"), 0), "price": biz.YuanToFen(formFloat(r.FormValue("price"), 0)),
 		"duration": formInt(r.FormValue("duration"), 1),
 	}
 	if a.one("ev_maintenance_station", bson.M{"id": target}) == nil {
