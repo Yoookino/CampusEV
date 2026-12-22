@@ -45,6 +45,9 @@ func EnsureDocModelV6(db *store.DB) error {
 		}
 	}
 	if legacy {
+		if err := refuseExistingLegacyTargets(db, have); err != nil {
+			return err
+		}
 		if err := migrateLegacyV6(db, have); err != nil {
 			return err
 		}
@@ -962,8 +965,7 @@ func backfillSnapshotsV6(db *store.DB) error {
 	return nil
 }
 
-func renameLegacyCollections(db *store.DB, have map[string]bool) error {
-	dbName := db.MDB.Name()
+func refuseExistingLegacyTargets(db *store.DB, have map[string]bool) error {
 	names, err := db.MDB.ListCollectionNames(db.Ctx(), bson.M{})
 	if err != nil {
 		return err
@@ -981,10 +983,31 @@ func renameLegacyCollections(db *store.DB, have map[string]bool) error {
 			_ = recordV6Anomaly(db, name, fmt.Sprintf("目标集合 %s 已存在，停止改名", target))
 			return fmt.Errorf("目标集合 %s 已存在，停止改名且不删除已有目标", target)
 		}
+	}
+	return nil
+}
+
+func renameLegacyCollections(db *store.DB, have map[string]bool) error {
+	if err := refuseExistingLegacyTargets(db, have); err != nil {
+		return err
+	}
+	dbName := db.MDB.Name()
+	names, err := db.MDB.ListCollectionNames(db.Ctx(), bson.M{})
+	if err != nil {
+		return err
+	}
+	current := map[string]bool{}
+	for _, n := range names {
+		current[n] = true
+	}
+	for _, name := range legacyCollections {
+		if !have[name] && !current[name] {
+			continue
+		}
+		target := "legacy_" + name
 		cmd := bson.D{
 			{Key: "renameCollection", Value: dbName + "." + name},
 			{Key: "to", Value: dbName + "." + target},
-			{Key: "dropTarget", Value: false},
 		}
 		// renameCollection 只能对 admin 库执行，命名空间里写完整目标库名。
 		if err := db.Client.Database("admin").RunCommand(db.Ctx(), cmd).Err(); err != nil {

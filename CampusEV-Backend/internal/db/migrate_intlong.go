@@ -31,31 +31,83 @@ func intLongFields() []typeField {
 	}
 }
 
+func bsonFieldTypeIs(path, typ string) bson.M {
+	return bson.M{"$expr": bson.M{"$eq": bson.A{bson.M{"$type": "$" + path}, typ}}}
+}
+
+func intLongPending() map[string]bson.M {
+	return map[string]bson.M{
+		"sys_user": {"$or": bson.A{
+			bsonFieldTypeIs("campus_id", "int"),
+			bsonFieldTypeIs("school_id", "int"),
+		}},
+		"ev_vehicle": {"$or": bson.A{
+			bsonFieldTypeIs("campus_id", "int"),
+			bsonFieldTypeIs("plate_nature", "int"),
+			bsonFieldTypeIs("image_paths", "string"),
+		}},
+		"ev_ride_order":     bsonFieldTypeIs("car.plate_nature", "int"),
+		"ev_charging_order": bsonFieldTypeIs("car.plate_nature", "int"),
+	}
+}
+
 func intLongVersion() Version {
 	return Version{
 		ID:          versionIntLong,
 		Collections: []string{"sys_user", "ev_vehicle", "ev_ride_order", "ev_charging_order"},
 		Apply:       applyIntLongCleanup,
+		Pending:     intLongPending(),
 	}
 }
 
 func applyIntLongCleanup(ctx context.Context, db *store.DB, run *Run) error {
-	resetScanProgress(run)
 	if err := countIntLongTypes(ctx, db); err != nil {
 		return err
 	}
+	pending := intLongPending()
+	for _, coll := range []string{"sys_user", "ev_vehicle", "ev_ride_order", "ev_charging_order"} {
+		exists, err := collectionExists(ctx, db, coll)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		for {
+			docs, err := run.NextBatch(ctx, coll, pending[coll])
+			if err != nil {
+				return err
+			}
+			if len(docs) == 0 {
+				break
+			}
+			blocked := false
+			for _, doc := range docs {
+				stop, err := convertPendingDoc(ctx, db, run, coll, doc)
+				if err != nil {
+					return err
+				}
+				if stop {
+					blocked = true
+				}
+			}
+			if blocked {
+				return fmt.Errorf("类型清洗仍有无法转换的文档")
+			}
+			if err := run.MarkBatch(docs); err != nil {
+				return err
+			}
+		}
+	}
 	for _, field := range intLongFields() {
-		if err := cleanTypeField(ctx, db, run, field); err != nil {
+		if err := reportDirtyTypes(ctx, db, run, field); err != nil {
 			return err
 		}
 	}
+	if run.Anomalies > 0 {
+		return fmt.Errorf("类型清洗仍有未决异常")
+	}
 	return nil
-}
-
-func resetScanProgress(run *Run) {
-	run.Progress = map[string]collProgress{}
-	run.LastID = nil
-	run.LastColl = ""
 }
 
 func countIntLongTypes(ctx context.Context, db *store.DB) error {
@@ -68,7 +120,7 @@ func countIntLongTypes(ctx context.Context, db *store.DB) error {
 			continue
 		}
 		for _, typ := range []string{"int", "long", "string", "array", "double"} {
-			if _, err := db.CountCtx(ctx, field.coll, bson.M{field.path: bson.M{"$type": typ}}); err != nil {
+			if _, err := db.CountCtx(ctx, field.coll, bsonFieldTypeIs(field.path, typ)); err != nil {
 				return err
 			}
 		}
@@ -76,110 +128,55 @@ func countIntLongTypes(ctx context.Context, db *store.DB) error {
 	return nil
 }
 
-func cleanTypeField(ctx context.Context, db *store.DB, run *Run, field typeField) error {
-	progressKey := field.coll + "." + field.path
-	for {
-		filter := bson.M{field.path: bson.M{"$type": "int"}}
-		if field.image {
-			filter = bson.M{field.path: bson.M{"$type": "string"}}
+func convertPendingDoc(ctx context.Context, db *store.DB, run *Run, coll string, doc bson.M) (bool, error) {
+	blocked := false
+	for _, field := range intLongFields() {
+		if field.coll != coll {
+			continue
 		}
-		docs, err := nextTypeBatch(ctx, db, run, field, progressKey, filter)
+		stop, err := convertTypeDoc(ctx, db, run, field, doc)
 		if err != nil {
-			return err
+			return true, err
 		}
-		if len(docs) == 0 {
-			break
-		}
-		for _, doc := range docs {
-			if err := convertTypeDoc(ctx, db, run, field, doc); err != nil {
-				return err
-			}
-		}
-		if err := markTypeBatch(run, progressKey, docs); err != nil {
-			return err
+		if stop {
+			blocked = true
 		}
 	}
-	return reportDirtyTypes(ctx, db, run, field)
+	return blocked, nil
 }
 
-func nextTypeBatch(ctx context.Context, db *store.DB, run *Run, field typeField, progressKey string, filter bson.M) ([]bson.M, error) {
-	if p, ok := run.Progress[progressKey]; ok && p.LastID != nil {
-		filter = bson.M{"$and": bson.A{filter, bson.M{"_id": bson.M{"$gt": p.LastID}}}}
-	}
-	exists, err := collectionExists(ctx, db, field.coll)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, nil
-	}
-	docs, err := db.FindCtx(ctx, field.coll, filter, bson.D{{Key: "_id", Value: 1}}, 0, int64(run.BatchSize))
-	if err != nil {
-		return nil, err
-	}
-	run.LastColl = progressKey
-	if len(docs) == 0 {
-		return docs, nil
-	}
-	ids := make([]any, 0, len(docs))
-	for _, doc := range docs {
-		ids = append(ids, doc["_id"])
-	}
-	run.InFlightColl = progressKey
-	run.InFlightIDs = ids
-	if err := run.SaveProgress(); err != nil {
-		return nil, err
-	}
-	return docs, nil
-}
-
-func markTypeBatch(run *Run, progressKey string, docs []bson.M) error {
-	if len(docs) == 0 {
-		return nil
-	}
-	last := docs[len(docs)-1]["_id"]
-	p := run.Progress[progressKey]
-	p.LastID = last
-	p.Processed += int64(len(docs))
-	if run.Progress == nil {
-		run.Progress = map[string]collProgress{}
-	}
-	run.Progress[progressKey] = p
-	run.LastID = last
-	run.LastColl = progressKey
-	run.Processed += int64(len(docs))
-	run.batchesRun++
-	run.InFlightColl = ""
-	run.InFlightIDs = nil
-	if err := run.SaveProgress(); err != nil {
-		return err
-	}
-	if run.StopAfter > 0 && run.batchesRun >= run.StopAfter {
-		return ErrInterrupted
-	}
-	return nil
-}
-
-func convertTypeDoc(ctx context.Context, db *store.DB, run *Run, field typeField, doc bson.M) error {
+func convertTypeDoc(ctx context.Context, db *store.DB, run *Run, field typeField, doc bson.M) (bool, error) {
 	if field.image {
+		if _, ok := doc["image_paths"].(string); !ok {
+			return false, nil
+		}
 		raw := store.Str(doc, "image_paths")
 		arr := imagePathsFromString(raw)
-		_, err := db.C(field.coll).UpdateOne(ctx,
-			bson.M{"_id": doc["_id"], "image_paths": bson.M{"$type": "string"}},
+		err := conditionalUpdate(ctx, db, field.coll,
+			bson.M{"$and": bson.A{bson.M{"_id": doc["_id"]}, bsonFieldTypeIs("image_paths", "string")}},
 			bson.M{"$set": bson.M{"image_paths": arr}},
 		)
-		return err
+		return false, err
 	}
 	cur := nestedValue(doc, field.path)
+	if cur == nil {
+		return false, nil
+	}
+	if _, already := cur.(int64); already {
+		return false, nil
+	}
 	n, ok := asInt32(cur)
 	if !ok {
-		return run.LogAnomaly(doc["_id"], fmt.Sprintf("%s.%s 不是可转换的 int", field.coll, field.path))
+		if err := run.LogAnomaly(doc["_id"], fmt.Sprintf("%s.%s 不是可转换的 int", field.coll, field.path)); err != nil {
+			return true, err
+		}
+		return true, nil
 	}
-	_, err := db.C(field.coll).UpdateOne(ctx,
-		bson.M{"_id": doc["_id"], field.path: bson.M{"$type": "int"}},
+	err := conditionalUpdate(ctx, db, field.coll,
+		bson.M{"$and": bson.A{bson.M{"_id": doc["_id"]}, bsonFieldTypeIs(field.path, "int")}},
 		bson.M{"$set": bson.M{field.path: int64(n)}},
 	)
-	return err
+	return false, err
 }
 
 func reportDirtyTypes(ctx context.Context, db *store.DB, run *Run, field typeField) error {
@@ -190,9 +187,10 @@ func reportDirtyTypes(ctx context.Context, db *store.DB, run *Run, field typeFie
 	if err != nil || !exists {
 		return err
 	}
-	docs, err := db.FindCtx(ctx, field.coll, bson.M{
-		field.path: bson.M{"$exists": true, "$nin": bson.A{nil}, "$not": bson.M{"$type": bson.A{"int", "long"}}},
-	}, bson.D{{Key: "_id", Value: 1}}, 0, 0)
+	docs, err := db.FindCtx(ctx, field.coll, bson.M{"$and": bson.A{
+		bson.M{field.path: bson.M{"$exists": true, "$nin": bson.A{nil}}},
+		bson.M{"$nor": bson.A{bsonFieldTypeIs(field.path, "int"), bsonFieldTypeIs(field.path, "long")}},
+	}}, bson.D{{Key: "_id", Value: 1}}, 0, 0)
 	if err != nil {
 		return err
 	}

@@ -103,6 +103,7 @@ func indexesVersion() Version {
 		ID:          versionIndexes,
 		Collections: indexVersionCollections(),
 		Apply:       applyIndexesVersion,
+		Pending:     map[string]bson.M{},
 	}
 }
 
@@ -157,28 +158,35 @@ func applyIndexesVersion(ctx context.Context, db *store.DB, run *Run) error {
 		if err := ensureIndexSpec(ctx, db, spec); err != nil {
 			return err
 		}
-		run.LastColl = "indexes"
-		run.LastID = spec.name
-		p := run.Progress["indexes"]
-		p.LastID = spec.name
-		p.Processed++
-		if run.Progress == nil {
-			run.Progress = map[string]collProgress{}
-		}
-		run.Progress["indexes"] = p
-		run.Processed++
-		run.batchesRun++
-		if err := run.SaveProgress(); err != nil {
+		if err := markIndexProgress(run, spec.name); err != nil {
 			return err
-		}
-		if run.StopAfter > 0 && run.batchesRun >= run.StopAfter {
-			return ErrInterrupted
 		}
 	}
 	if err := applyLooseValidators(ctx, db); err != nil {
 		return err
 	}
 	return refuseLockTTL(ctx, db)
+}
+
+func markIndexProgress(run *Run, name string) error {
+	run.LastColl = "indexes"
+	run.LastID = name
+	p := run.Progress["indexes"]
+	p.LastID = name
+	p.Processed++
+	if run.Progress == nil {
+		run.Progress = map[string]collProgress{}
+	}
+	run.Progress["indexes"] = p
+	run.Processed++
+	run.batchesRun++
+	if err := run.SaveProgress(); err != nil {
+		return err
+	}
+	if run.StopAfter > 0 && run.batchesRun >= run.StopAfter {
+		return ErrInterrupted
+	}
+	return nil
 }
 
 func findDuplicateKeys(ctx context.Context, db *store.DB, coll string, filter bson.M, group any) ([]string, error) {

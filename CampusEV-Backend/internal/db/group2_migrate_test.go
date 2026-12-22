@@ -31,6 +31,25 @@ func insertDoc(t *testing.T, db *store.DB, coll string, doc bson.M) {
 	}
 }
 
+func TestRegisteredVersionsDeclarePending(t *testing.T) {
+	want := []string{"v6_schema", versionIndexes, versionWeatherExpire, versionPassUsage, versionIntLong}
+	got := registeredVersions()
+	if len(got) != len(want) {
+		t.Fatalf("登记版本数=%d want %d", len(got), len(want))
+	}
+	for i, ver := range got {
+		if ver.ID != want[i] {
+			t.Fatalf("登记顺序[%d]=%s want %s", i, ver.ID, want[i])
+		}
+		if ver.Pending == nil {
+			t.Fatalf("版本 %s 未声明 Pending", ver.ID)
+		}
+	}
+	if len(indexesVersion().Pending) != 0 {
+		t.Fatal("只建索引和改校验器的版本应使用空 Pending map")
+	}
+}
+
 func TestBusinessIDIndexesExplain(t *testing.T) {
 	database := testdb.Open(t)
 	ctx := context.Background()
@@ -194,9 +213,7 @@ func TestIndexMigrationResumeAndRollback(t *testing.T) {
 	if err := Up(ctx, missing, bad); err != nil {
 		t.Fatal(err)
 	}
-	rec, _ := missing.FindOne(migrationColl, bson.M{"_id": versionIndexes})
-	backupID := store.Str(rec, "backup_id")
-	if err := RestoreBackup(ctx, missing, bad.BackupRoot, backupID, Options{MongoURI: testdb.DefaultMongoURI, DBName: missing.MDB.Name()}); err != nil {
+	if err := Down(ctx, missing, Options{MongoURI: testdb.DefaultMongoURI, DBName: missing.MDB.Name(), BackupRoot: bad.BackupRoot, Versions: bad.Versions, ConfirmDown: true}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -288,8 +305,11 @@ func TestPassUsageBackfillResume(t *testing.T) {
 	if store.SubInt(ride, "pass_usage", "user_pass_id") != 1 {
 		t.Fatal("续跑后应补齐 pass_usage")
 	}
-	rec, _ := database.FindOne(migrationColl, bson.M{"_id": versionPassUsage})
-	if err := RestoreBackup(ctx, database, opts.BackupRoot, store.Str(rec, "backup_id"), Options{MongoURI: testdb.DefaultMongoURI, DBName: database.MDB.Name()}); err != nil {
+	if n, _ := database.Count("ev_ride_order", passUsagePendingFilter()); n != 0 {
+		t.Fatal("完成后仍有符合迁移前条件的骑行单")
+	}
+	opts.ConfirmDown = true
+	if err := Down(ctx, database, opts); err != nil {
 		t.Fatal(err)
 	}
 	restored, _ := database.FindOne("ev_ride_order", bson.M{"ride_id": int64(1)})
@@ -338,9 +358,16 @@ func TestWeatherExpireBackfillResume(t *testing.T) {
 		t.Fatal("非法日期应记异常并阻止完成")
 	}
 
-	rec, _ := database.FindOne(migrationColl, bson.M{"_id": versionWeatherExpire})
-	if err := RestoreBackup(ctx, database, opts.BackupRoot, store.Str(rec, "backup_id"), Options{MongoURI: testdb.DefaultMongoURI, DBName: database.MDB.Name()}); err != nil {
+	if n, _ := database.Count("ev_weather", weatherExpirePending()); n != 0 {
+		t.Fatal("完成后仍有缺少 expire_at 的天气文档")
+	}
+	opts.ConfirmDown = true
+	if err := Down(ctx, database, opts); err != nil {
 		t.Fatal(err)
+	}
+	rolled, _ := database.FindOne("ev_weather", bson.M{"id": int64(1)})
+	if store.Has(rolled, "expire_at") {
+		t.Fatal("down 后应回到回填前")
 	}
 }
 
@@ -348,17 +375,39 @@ func TestV6RenameStopsWhenLegacyExists(t *testing.T) {
 	database := testdb.Open(t)
 	ctx := context.Background()
 	insertDoc(t, database, "sys_user", bson.M{"_id": int64(1), "user_id": int64(1), "phonenumber": "13900001001"})
-	insertDoc(t, database, "ev_wallet", bson.M{"_id": int64(1), "user_id": int64(1), "balance": 1.0})
-	insertDoc(t, database, "legacy_ev_wallet", bson.M{"_id": int64(9), "keep": true})
-	err := EnsureDocModelV6(database)
+	insertDoc(t, database, "ev_wallet", bson.M{"_id": int64(1), "user_id": int64(1), "balance": 1.0, "mark": "old-wallet"})
+	insertDoc(t, database, "legacy_ev_wallet", bson.M{"_id": int64(9), "keep": true, "mark": "legacy-wallet"})
+	beforeOld, err := database.FindOne("ev_wallet", bson.M{"_id": int64(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeLegacy, err := database.FindOne("legacy_ev_wallet", bson.M{"_id": int64(9)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = Migrate(database)
 	if err == nil {
 		t.Fatal("目标 legacy 已存在时应停止")
 	}
-	if n, _ := database.Count("legacy_ev_wallet", bson.M{"keep": true}); n != 1 {
-		t.Fatal("已有 legacy 目标被删除或覆盖")
+	afterOld, err := database.FindOne("ev_wallet", bson.M{"_id": int64(1)})
+	if err != nil {
+		t.Fatal("旧名集合 ev_wallet 应保持存在")
+	}
+	afterLegacy, err := database.FindOne("legacy_ev_wallet", bson.M{"_id": int64(9)})
+	if err != nil {
+		t.Fatal("已有 legacy_ev_wallet 应保持存在")
+	}
+	if fmt.Sprint(beforeOld) != fmt.Sprint(afterOld) {
+		t.Fatalf("ev_wallet 数据被改动: before=%v after=%v", beforeOld, afterOld)
+	}
+	if fmt.Sprint(beforeLegacy) != fmt.Sprint(afterLegacy) {
+		t.Fatalf("legacy_ev_wallet 数据被改动: before=%v after=%v", beforeLegacy, afterLegacy)
 	}
 	if n, _ := database.Count("ev_wallet", bson.M{}); n != 1 {
-		t.Fatal("停止后旧集合应保持")
+		t.Fatal("停止后旧集合文档数应保持")
+	}
+	if n, _ := database.Count("legacy_ev_wallet", bson.M{}); n != 1 {
+		t.Fatal("停止后 legacy 集合文档数应保持")
 	}
 	_ = ctx
 }
@@ -424,6 +473,11 @@ func TestIntLongCleanupResume(t *testing.T) {
 	if len(imgs) != 1 || imgs[0] != "a.png" {
 		t.Fatalf("image_paths=%v", car["image_paths"])
 	}
+	for coll, filter := range intLongPending() {
+		if n, _ := database.Count(coll, filter); n != 0 {
+			t.Fatalf("%s 完成后仍有 %d 条符合迁移前条件", coll, n)
+		}
+	}
 }
 
 func TestIntLongCleanupRollback(t *testing.T) {
@@ -435,8 +489,8 @@ func TestIntLongCleanupRollback(t *testing.T) {
 	if err := Up(ctx, database, opts); err != nil {
 		t.Fatal(err)
 	}
-	rec, _ := database.FindOne(migrationColl, bson.M{"_id": versionIntLong})
-	if err := RestoreBackup(ctx, database, opts.BackupRoot, store.Str(rec, "backup_id"), Options{MongoURI: testdb.DefaultMongoURI, DBName: database.MDB.Name()}); err != nil {
+	opts.ConfirmDown = true
+	if err := Down(ctx, database, opts); err != nil {
 		t.Fatal(err)
 	}
 	u1, _ := database.FindOne("sys_user", bson.M{"user_id": int64(1)})
