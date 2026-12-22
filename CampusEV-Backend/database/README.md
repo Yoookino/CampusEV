@@ -36,7 +36,7 @@ go run ./cmd/server
    - 对每条文档按原状态、原类型做条件更新，并核对匹配数；零匹配视为本条已被处理或已被别人改过，不要用旧文档整份覆盖。
    - 整批成功后调用 `run.MarkBatch(docs)`。`SaveProgress` 只保存当前进度，不推进水位，不能代替 `MarkBatch`。
    - 重放不能保证无条件 `$inc` 只执行一次。
-   - 如能写出迁移前条件，填到 `Version.Pending`。完成前框架会核对仍符合该条件的文档数为 0，不为 0 就不能标记完成。
+   - 必须填写 `Version.Pending`。`Pending` 为 nil 时 `up` 拒绝执行该版本。没有待迁文档时，例如只建索引或改校验器，写成空 map。有待迁文档时按集合给出迁移前过滤条件；完成前框架会逐项计数，任何一项不为 0 都不能标记完成。
    - 异常用 `Run.LogAnomaly` 记录，异常未清零前不要把版本标成完成。
 2. 在 `internal/db/migrate_runner.go` 的 `registeredVersions()` 里追加该版本，版本号排在已有版本之后。
 3. 把 `internal/db/schema_version.go` 的 `RequiredSchemaVersion` 改成新版本号。启动检查会要求这个版本。

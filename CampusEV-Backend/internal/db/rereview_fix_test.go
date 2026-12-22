@@ -285,6 +285,7 @@ func TestResumeDoesNotOverwriteUnrelatedEdit(t *testing.T) {
 	crash := true
 	ver := Version{
 		ID: "it_unrelated", Collections: []string{"it_batch"},
+		Pending: map[string]bson.M{"it_batch": {"applied": int64(0)}},
 		Apply: func(ctx context.Context, db *store.DB, run *Run) error {
 			docs, err := run.NextBatch(ctx, "it_batch", bson.M{})
 			if err != nil {
@@ -323,6 +324,7 @@ func TestAnomalyClearRetriesOnce(t *testing.T) {
 	ctx := context.Background()
 	ver := Version{
 		ID: "it_clean", Collections: []string{"it_batch"},
+		Pending: map[string]bson.M{},
 		Apply: func(ctx context.Context, db *store.DB, run *Run) error {
 			n, err := db.Count("it_batch", bson.M{})
 			if err != nil {
@@ -569,6 +571,7 @@ func TestResumeStepInterruptsStayConsistent(t *testing.T) {
 			}
 			ver := Version{
 				ID: "it_resume_step", Collections: []string{"it_batch"},
+				Pending: map[string]bson.M{"it_batch": {"applied": int64(0)}},
 				Apply: func(ctx context.Context, db *store.DB, run *Run) error {
 					for {
 						docs, err := run.NextBatch(ctx, "it_batch", bson.M{})

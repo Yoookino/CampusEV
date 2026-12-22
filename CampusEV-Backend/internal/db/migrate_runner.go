@@ -16,7 +16,8 @@ import (
 )
 
 // Version 描述一个可执行的迁移版本。后续组按同样结构追加。
-// Pending 可选：完成前仍符合迁移前条件的文档过滤器，按集合给出。不填则不做这项核对。
+// Pending 必填。nil 表示未声明，Up 拒绝执行。空 map 表示没有待迁文档，例如只建索引或改校验器。
+// 有集合和过滤条件时，完成前逐项计数，任何一项不为 0 都不能标成 done。
 type Version struct {
 	ID          string
 	Collections []string
@@ -79,6 +80,7 @@ func v6SchemaVersion() Version {
 	return Version{
 		ID:          "v6_schema",
 		Collections: append([]string{}, collections...),
+		Pending:     map[string]bson.M{},
 		Apply: func(ctx context.Context, db *store.DB, run *Run) error {
 			_ = ctx
 			if err := refuseUnsafeV6Rename(db); err != nil {
@@ -244,6 +246,9 @@ func Up(ctx context.Context, db *store.DB, opts Options) error {
 		return err
 	}
 	if err := classifyAndGuardUp(db, opts, customVersions); err != nil {
+		return err
+	}
+	if err := requireDeclaredPending(opts.Versions); err != nil {
 		return err
 	}
 	st, err := loadControlState(db)
@@ -440,6 +445,15 @@ func runVersion(ctx context.Context, db *store.DB, ver Version, opts Options, ct
 	return backupID, nil
 }
 
+func requireDeclaredPending(versions []Version) error {
+	for _, ver := range versions {
+		if ver.Pending == nil {
+			return fmt.Errorf("版本 %s 未声明 Pending，拒绝执行。没有待迁文档时请显式写成空 map；有待迁文档时按集合给出迁移前过滤条件", ver.ID)
+		}
+	}
+	return nil
+}
+
 func acceptVersion(ctx context.Context, db *store.DB, ver Version, backupID, backupRoot string) error {
 	legacy, err := listLegacyCounts(ctx, db)
 	if err != nil {
@@ -458,6 +472,9 @@ func acceptVersion(ctx context.Context, db *store.DB, ver Version, backupID, bac
 				return fmt.Errorf("版本 %s 验收失败：legacy 集合 %s 文档数变化", ver.ID, name)
 			}
 		}
+	}
+	if ver.Pending == nil {
+		return fmt.Errorf("版本 %s 未声明 Pending，不能标记完成", ver.ID)
 	}
 	for coll, filter := range ver.Pending {
 		n, err := db.CountCtx(ctx, coll, filter)

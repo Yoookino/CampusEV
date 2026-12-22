@@ -180,6 +180,10 @@ func TestMigrateResumeAcrossCollections(t *testing.T) {
 	}
 	ver := Version{
 		ID: "it_multi", Collections: []string{"it_a", "it_b"},
+		Pending: map[string]bson.M{
+			"it_a": {"done": bson.M{"$ne": true}},
+			"it_b": {"done": bson.M{"$ne": true}},
+		},
 		Apply: func(ctx context.Context, db *store.DB, run *Run) error {
 			for _, coll := range []string{"it_a", "it_b"} {
 				for {
@@ -273,6 +277,7 @@ func TestMigrateWriteBeforeCheckpointIsIdempotent(t *testing.T) {
 	crash := true
 	ver := Version{
 		ID: "it_crash", Collections: []string{"it_batch"},
+		Pending: map[string]bson.M{"it_batch": {"applied": int64(0)}},
 		Apply: func(ctx context.Context, db *store.DB, run *Run) error {
 			docs, err := run.NextBatch(ctx, "it_batch", bson.M{})
 			if err != nil {
@@ -333,6 +338,7 @@ func TestStampCannotClearBlockedAnomalies(t *testing.T) {
 	}
 	ver := Version{
 		ID: "v6_schema", Collections: []string{"sys_user"},
+		Pending: map[string]bson.M{},
 		Apply: func(ctx context.Context, db *store.DB, run *Run) error {
 			return run.LogAnomaly(int64(1), "blocked")
 		},

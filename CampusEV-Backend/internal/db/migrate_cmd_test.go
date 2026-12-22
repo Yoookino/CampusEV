@@ -34,6 +34,7 @@ func TestMigrateResumeAfterInterrupt(t *testing.T) {
 	ver := Version{
 		ID:          "it_batch",
 		Collections: []string{"it_batch"},
+		Pending:     map[string]bson.M{"it_batch": {"done": bson.M{"$ne": true}}},
 		Apply: func(ctx context.Context, db *store.DB, run *Run) error {
 			for {
 				docs, err := run.NextBatch(ctx, "it_batch", bson.M{"done": bson.M{"$ne": true}})
