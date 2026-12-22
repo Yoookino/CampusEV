@@ -92,16 +92,18 @@ func confirmRealnameStillActive(ctx context.Context, db *store.DB, snap bson.M) 
 	if status != 0 && status != 1 {
 		return nil
 	}
-	statusVal, ok := realname["status"]
-	if !ok {
-		return nil
+	if realnameScanAfterRead != nil {
+		realnameScanAfterRead()
 	}
-	// 条件更新：仅当文档仍处于迁移前有效域时才匹配。写回当前状态，不改业务含义。
-	_, err = db.C("sys_user").UpdateOne(ctx, bson.M{
-		"_id":             live["_id"],
-		"realname.status": bson.M{"$in": []int{0, 1}},
-	}, bson.M{"$set": bson.M{"realname.status": statusVal}})
-	return err
+	// 只读确认：重读后仍在有效域即可，不写回扫描时的状态。
+	return nil
+}
+
+var realnameScanAfterRead func()
+
+// SetRealnameScanAfterRead 仅供测试在扫描重读后插入并发审核。
+func SetRealnameScanAfterRead(fn func()) {
+	realnameScanAfterRead = fn
 }
 
 func rejectRealnameDuplicates(ctx context.Context, db *store.DB, run *Run, field string) error {
@@ -125,6 +127,62 @@ func rejectRealnameDuplicates(ctx context.Context, db *store.DB, run *Run, field
 	return cur.Err()
 }
 
+func realnameIndexMatches(idx bson.M, field string) bool {
+	if !indexKeyIs(idx["key"], field) {
+		return false
+	}
+	if unique, ok := idx["unique"].(bool); !ok || !unique {
+		return false
+	}
+	filter, _ := idx["partialFilterExpression"].(bson.M)
+	if filter == nil {
+		if raw, ok := idx["partialFilterExpression"].(bson.D); ok {
+			filter = raw.Map()
+		}
+	}
+	if filter == nil {
+		return false
+	}
+	status, _ := filter["realname.status"].(bson.M)
+	if status == nil {
+		if raw, ok := filter["realname.status"].(bson.D); ok {
+			status = raw.Map()
+		}
+	}
+	fieldFilter, _ := filter[field].(bson.M)
+	if fieldFilter == nil {
+		if raw, ok := filter[field].(bson.D); ok {
+			fieldFilter = raw.Map()
+		}
+	}
+	return statusIn01(status) && fieldFilter != nil && fmt.Sprint(fieldFilter["$gt"]) == ""
+}
+
+func indexKeyIs(raw any, field string) bool {
+	switch key := raw.(type) {
+	case bson.M:
+		return len(key) == 1 && store.Int64(bson.M{"v": key[field]}, "v") == 1
+	case bson.D:
+		return len(key) == 1 && key[0].Key == field && store.Int64(bson.M{"v": key[0].Value}, "v") == 1
+	default:
+		return false
+	}
+}
+
+func statusIn01(status bson.M) bool {
+	if status == nil {
+		return false
+	}
+	switch in := status["$in"].(type) {
+	case bson.A:
+		return len(in) == 2 && store.Int64(bson.M{"v": in[0]}, "v") == 0 && store.Int64(bson.M{"v": in[1]}, "v") == 1
+	case []any:
+		return len(in) == 2 && store.Int64(bson.M{"v": in[0]}, "v") == 0 && store.Int64(bson.M{"v": in[1]}, "v") == 1
+	default:
+		return false
+	}
+}
+
 func createRealnamePartialUnique(ctx context.Context, db *store.DB, field, name string) error {
 	cur, err := db.C("sys_user").Indexes().List(ctx)
 	if err != nil {
@@ -135,9 +193,13 @@ func createRealnamePartialUnique(ctx context.Context, db *store.DB, field, name 
 		return err
 	}
 	for _, idx := range existing {
-		if store.Str(idx, "name") == name {
-			return nil
+		if store.Str(idx, "name") != name {
+			continue
 		}
+		if !realnameIndexMatches(idx, field) {
+			return fmt.Errorf("index sys_user.%s: 同名索引键或选项不一致", name)
+		}
+		return nil
 	}
 	_, err = db.C("sys_user").Indexes().CreateOne(ctx, mongo.IndexModel{
 		Keys: bson.D{{Key: field, Value: 1}},

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
@@ -99,13 +100,14 @@ func (a *Admin) MaintAppointForm(w http.ResponseWriter, r *http.Request) {
 			vals["total_price"] = fmt.Sprintf("%.2f", df(doc, "total_price"))
 			vals["maintenance_time"] = dtDoc(doc, "maintenance_time")
 			vals["id"] = strconv.Itoa(id)
+			vals["old_status"] = strconv.FormatInt(di(doc, "status"), 10)
 		}
 	}
 	title := "新增维保预约"
 	if id > 0 {
 		title = "编辑维保预约"
 	}
-	fields := []FormField{ffHidden("id", vals["id"]),
+	fields := []FormField{ffHidden("id", vals["id"]), ffHidden("old_status", vals["old_status"]),
 		ff("appoint_no", "预约号(空则自动)", vals["appoint_no"], "text", nil),
 		ffSelect("user_id", "用户", vals["user_id"], a.selectUsers()),
 		ffSelect("car_id", "车辆", vals["car_id"], a.selectVehicles()),
@@ -152,11 +154,7 @@ func (a *Admin) MaintAppointSave(w http.ResponseWriter, r *http.Request) {
 		planID = pid.Int64
 	}
 	mt := formTime(r.FormValue("maintenance_time"))
-	if raw := strings.TrimSpace(r.FormValue("maintenance_time")); raw != "" && mt == nil {
-		redirectList(w, r, "/admin/maintenance", "保存失败：预约时间无效", false)
-		return
-	}
-	if r.FormValue("id") == "" && mt == nil {
+	if mt == nil {
 		redirectList(w, r, "/admin/maintenance", "保存失败：预约时间无效", false)
 		return
 	}
@@ -175,9 +173,34 @@ func (a *Admin) MaintAppointSave(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if r.FormValue("id") == "" {
 		doc["create_time"] = timefmt.Now()
-		_, err = a.DB.InsertAuto("ev_maintenance_appointment", "id", doc)
+		_, err = a.DB.InsertAutoForUser("ev_maintenance_appointment", "id", uid, doc)
 	} else {
-		_, err = a.DB.Set("ev_maintenance_appointment", bson.M{"id": id64(r.FormValue("id"))}, doc)
+		if r.FormValue("old_status") == "" {
+			redirectList(w, r, "/admin/maintenance", "保存失败：缺少打开时的状态", false)
+			return
+		}
+		var n int64
+		setErr := a.DB.WithTxn(func(ctx mongo.SessionContext) error {
+			if uid > 0 {
+				if err := a.DB.GuardUserRef(ctx, uid); err != nil {
+					return err
+				}
+			}
+			var e error
+			n, e = a.DB.SetCtx(ctx, "ev_maintenance_appointment", bson.M{"id": id64(r.FormValue("id")), "status": formInt(r.FormValue("old_status"), -1)}, doc)
+			return e
+		})
+		if setErr != nil {
+			redirectList(w, r, "/admin/maintenance", "保存失败："+setErr.Error(), false)
+			return
+		}
+		if n == 0 {
+			redirectList(w, r, "/admin/maintenance", "保存失败：状态已变化", false)
+			return
+		}
+		biz.SyncVehicleOpsStatus(a.DB, formInt64(r.FormValue("car_id")).Int64)
+		redirectList(w, r, "/admin/maintenance", "保存成功", true)
+		return
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/maintenance", "保存失败："+err.Error(), false)

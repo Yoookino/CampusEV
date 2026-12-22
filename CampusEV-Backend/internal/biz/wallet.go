@@ -114,7 +114,7 @@ func WalletRechargeTx(ctx context.Context, db *store.DB, uid int64, amount float
 		"amount": amount, "balance_before": before, "balance_after": after,
 		"channel": channel, "ref_type": "", "remark": "余额充值", "create_time": now,
 	}
-	if err = db.InsertCtx(ctx, "ev_wallet_txn", txn); err != nil {
+	if err = db.InsertForUserCtx(ctx, "ev_wallet_txn", uid, txn); err != nil {
 		return 0, "", err
 	}
 	if err = hitWalletFailpoint("after_txn"); err != nil {
@@ -182,7 +182,7 @@ func WalletDeductTx(ctx context.Context, db *store.DB, uid int64, amount float64
 		"amount": -amount, "balance_before": before, "balance_after": after,
 		"channel": "SYSTEM", "ref_type": refType, "ref_id": refID, "remark": remark, "create_time": now,
 	}
-	if err = db.InsertCtx(ctx, "ev_wallet_txn", txn); err != nil {
+	if err = db.InsertForUserCtx(ctx, "ev_wallet_txn", uid, txn); err != nil {
 		return err
 	}
 	return hitWalletFailpoint("after_txn")

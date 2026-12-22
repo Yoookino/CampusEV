@@ -50,6 +50,14 @@ func insertAdminUser(t *testing.T, database *store.DB, uid int64, phone string) 
 	}
 }
 
+func adminGet(adm *Admin, cookie *http.Cookie, path string, h http.HandlerFunc) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.AddCookie(cookie)
+	rec := httptest.NewRecorder()
+	h(rec, req)
+	return rec
+}
+
 func adminPost(adm *Admin, cookie *http.Cookie, path string, form url.Values, h http.HandlerFunc) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

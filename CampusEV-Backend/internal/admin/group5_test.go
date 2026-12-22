@@ -290,7 +290,8 @@ func TestAdminChargeOrderSaveRequiresOldStatus(t *testing.T) {
 	_, _ = database.C("ev_station").UpdateOne(database.Ctx(), bson.M{"station_id": int64(1)}, bson.M{"$set": bson.M{"station_name": "已改站名", "electricity_price": 9.9}})
 
 	form := url.Values{
-		"id": {"50"}, "old_order_type": {"3"}, "order_no": {"CO50"},
+		"id": {"50"}, "old_order_type": {"3"}, "old_user_id": {"301"}, "old_car_id": {"1"},
+		"old_station_id": {"1"}, "old_pile_id": {"1"}, "order_no": {"CO50"},
 		"user_id": {"301"}, "car_id": {"1"}, "station_id": {"1"}, "pile_id": {"1"},
 		"order_type": {"4"}, "total_amount": {"8.8"}, "payment_amount": {"8.8"},
 		"electricity_cost": {"7"}, "service_fee": {"1.8"},
@@ -325,7 +326,8 @@ func TestAdminChargeOrderSaveRewritesSnapshotOnlyWhenIDChanges(t *testing.T) {
 	adm, database, cookie := openAdmin(t)
 	seedChargeOrder(t, database)
 	form := url.Values{
-		"id": {"50"}, "old_order_type": {"3"}, "order_no": {"CO50"},
+		"id": {"50"}, "old_order_type": {"3"}, "old_user_id": {"301"}, "old_car_id": {"1"},
+		"old_station_id": {"1"}, "old_pile_id": {"1"}, "order_no": {"CO50"},
 		"user_id": {"301"}, "car_id": {"1"}, "station_id": {"2"}, "pile_id": {"2"},
 		"order_type": {"3"}, "total_amount": {"2.1"}, "payment_amount": {"2.1"},
 		"electricity_cost": {"1.8"}, "service_fee": {"0.3"},
@@ -368,7 +370,9 @@ func TestAdminRideOrderSaveRequiresOldStatus(t *testing.T) {
 	_, _ = database.C("ev_campus").UpdateOne(ctx, bson.M{"id": int64(1)}, bson.M{"$set": bson.M{"name": "已改校区"}})
 
 	form := url.Values{
-		"id": {"80"}, "old_status": {"3"}, "ride_no": {"RD80"},
+		"id": {"80"}, "old_status": {"3"}, "old_user_id": {"401"}, "old_car_id": {"8"},
+		"old_campus_id": {"1"}, "old_start_station_id": {"8"}, "old_end_station_id": {"8"}, "old_user_pass_id": {""},
+		"ride_no": {"RD80"},
 		"user_id": {"401"}, "car_id": {"8"}, "campus_id": {"1"},
 		"start_station_id": {"8"}, "end_station_id": {"8"},
 		"status": {"4"}, "amount": {"6.6"}, "fee_mode": {"BALANCE"},

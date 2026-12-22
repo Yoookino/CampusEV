@@ -94,7 +94,7 @@ func (a *API) FaultReport(w http.ResponseWriter, r *http.Request) {
 	} else {
 		doc["longitude"] = nil
 	}
-	id, err := a.DB.InsertAuto("ev_fault_report", "id", doc)
+	id, err := a.DB.InsertAutoForUser("ev_fault_report", "id", uid, doc)
 	if err != nil {
 		response.BizErr(w, "申报失败")
 		return

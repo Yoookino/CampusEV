@@ -111,17 +111,12 @@ func (a *API) RealnameSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().In(time.Local)
 	var id int64
-	var createTime time.Time = now
+	createTime := now
 	if has && store.Has(existing, "id") {
 		id = store.Int64(existing, "id")
 	}
 	if id == 0 {
 		id, _ = a.DB.NextID("ev_realname")
-	}
-	if has {
-		if ct, ok := store.TimeVal(existing, "create_time"); ok {
-			createTime = ct
-		}
 	}
 	subdoc := bson.M{
 		"id": id, "id_type": body.IDType, "real_name": body.RealName, "id_number": body.IDNumber,

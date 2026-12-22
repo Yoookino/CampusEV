@@ -208,7 +208,7 @@ func (a *API) OrdersCreate(w http.ResponseWriter, r *http.Request) {
 	now := timefmt.Now()
 	ono := fmt.Sprintf("CO%d%d", uid, time.Now().UnixNano())
 	user, _ := a.one("sys_user", bson.M{"user_id": uid})
-	id, err := a.DB.InsertAuto("ev_charging_order", "order_id", bson.M{
+	id, err := a.DB.InsertAutoForUser("ev_charging_order", "order_id", uid, bson.M{
 		"order_no": ono, "user_id": uid, "car_id": body.CarID, "station_id": pileStation,
 		"pile_id": body.ChargingPileID, "order_type": 1, "begin_time": now, "create_time": now,
 		"user": bson.M{

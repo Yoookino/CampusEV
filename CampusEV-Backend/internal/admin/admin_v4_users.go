@@ -254,7 +254,7 @@ func (a *Admin) UserDelete(w http.ResponseWriter, r *http.Request) {
 		phone = a.phoneOf(uid)
 	}
 	err = a.DB.WithTxn(func(ctx mongo.SessionContext) error {
-		if _, err := a.DB.SetCtx(ctx, "sys_user", bson.M{"user_id": uid}, bson.M{"_delete_guard": timefmt.Now()}); err != nil {
+		if err := a.DB.GuardUserRef(ctx, uid); err != nil {
 			return err
 		}
 		if err := hitAdminFailpoint("after_user_guard"); err != nil {
@@ -278,18 +278,6 @@ func (a *Admin) UserDelete(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		redirectList(w, r, "/admin/users", "删除失败："+err.Error(), false)
-		return
-	}
-	if _, err := a.DB.CountCtx(a.DB.Ctx(), "sys_user", bson.M{"user_id": uid}); err == nil {
-		if left := a.one("sys_user", bson.M{"user_id": uid}); left != nil {
-			redirectList(w, r, "/admin/users", "删除失败：记录仍在", false)
-			return
-		}
-	}
-	blocked, err = a.userHasBlockingRefs(a.DB.Ctx(), uid)
-	if err != nil || blocked {
-		_, _ = a.DB.C("sys_user").InsertOne(a.DB.Ctx(), user)
-		redirectList(w, r, "/admin/users", "该用户仍有关联记录，无法删除", false)
 		return
 	}
 	if phone != "" {

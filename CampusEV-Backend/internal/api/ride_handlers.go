@@ -182,7 +182,7 @@ func (a *API) RideStart(w http.ResponseWriter, r *http.Request) {
 	if campusName == "" {
 		campusName = store.NameOf(a.DB, "ev_campus", "id", campusID, "name")
 	}
-	rid, err := a.DB.InsertAuto("ev_ride_order", "ride_id", bson.M{
+	rid, err := a.DB.InsertAutoForUser("ev_ride_order", "ride_id", uid, bson.M{
 		"ride_no": rno, "user_id": uid, "car_id": body.CarID, "campus_id": campusID,
 		"start_station_id": body.StationID, "start_time": bt, "status": 1, "fee_mode": feeMode,
 		"user_pass_id": userPass, "create_time": bt,

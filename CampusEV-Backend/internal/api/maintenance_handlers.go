@@ -139,7 +139,7 @@ func (a *API) MaintAppointment(w http.ResponseWriter, r *http.Request) {
 			"price": planPrice, "duration": duration,
 		}
 	}
-	id, err := a.DB.InsertAuto("ev_maintenance_appointment", "id", bson.M{
+	id, err := a.DB.InsertAutoForUser("ev_maintenance_appointment", "id", uid, bson.M{
 		"appoint_no": no, "user_id": uid, "car_id": body.CarID, "station_id": stationID,
 		"station_name": flatStationName, "customer_name": body.CustomerName, "customer_phone": body.CustomerPhone,
 		"maintenance_time": mt, "status": 0, "total_price": totalPrice, "plan_id": docPlanID, "create_time": now,

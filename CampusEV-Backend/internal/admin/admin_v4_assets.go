@@ -239,7 +239,7 @@ func (a *Admin) BatterySwapSave(w http.ResponseWriter, r *http.Request) {
 	}
 	var err error
 	if r.FormValue("id") == "" {
-		_, err = a.DB.InsertAuto("ev_battery_swap", "swap_id", doc)
+		_, err = a.DB.InsertAutoForUser("ev_battery_swap", "swap_id", uid, doc)
 	} else {
 		_, err = a.DB.Set("ev_battery_swap", bson.M{"swap_id": id64(r.FormValue("id"))}, doc)
 	}

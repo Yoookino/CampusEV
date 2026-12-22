@@ -76,9 +76,15 @@ func resetAcademicYear(db *store.DB, uid int64, year string) error {
 			return nil
 		}
 		before := creditScoreOf(doc)
-		n, err := db.SetCtx(ctx, "sys_user", bson.M{
-			"user_id": uid, "credit.academic_year": ay,
-		}, bson.M{
+		filter := bson.M{"user_id": uid, "credit.academic_year": ay}
+		if ay == "" {
+			filter = bson.M{"user_id": uid, "$or": bson.A{
+				bson.M{"credit.academic_year": bson.M{"$exists": false}},
+				bson.M{"credit.academic_year": ""},
+				bson.M{"credit": bson.M{"$exists": false}},
+			}}
+		}
+		n, err := db.SetCtx(ctx, "sys_user", filter, bson.M{
 			"credit.score": 100, "credit.academic_year": year, "credit.updated_at": timefmt.Now(),
 		})
 		if err != nil {
@@ -88,6 +94,9 @@ func resetAcademicYear(db *store.DB, uid int64, year string) error {
 			return nil
 		}
 		if err := hitGroup5Failpoint("after_reset_score"); err != nil {
+			return err
+		}
+		if err := db.GuardUserRef(ctx, uid); err != nil {
 			return err
 		}
 		_, err = db.InsertAutoCtx(ctx, "ev_credit_log", "id", bson.M{
@@ -204,6 +213,9 @@ func CompleteLearning(db *store.DB, uid, videoID int64, title string, videoPoint
 			if err := hitGroup5Failpoint("after_learn_score"); err != nil {
 				return err
 			}
+			if err := db.GuardUserRef(ctx, uid); err != nil {
+				return err
+			}
 			_, err = db.InsertAutoCtx(ctx, "ev_credit_log", "id", bson.M{
 				"user_id": uid, "change_amount": gain, "before_score": score, "after_score": after,
 				"type": 2, "reason": "完成学习：" + title, "create_time": timefmt.Now(),
@@ -242,6 +254,9 @@ func CompleteLearning(db *store.DB, uid, videoID int64, title string, videoPoint
 
 // DeductCredit 按读到的旧分数扣减，最低为 0，并与信用日志同一事务。
 func DeductCredit(db *store.DB, uid int64, pts int64, reason, operator string) error {
+	if pts < 0 {
+		return fmt.Errorf("扣分不能为负数")
+	}
 	if _, err := EnsureCreditAccount(db, uid); err != nil {
 		return err
 	}
@@ -266,6 +281,9 @@ func DeductCredit(db *store.DB, uid int64, pts int64, reason, operator string) e
 				return errCreditConflict
 			}
 			if err := hitGroup5Failpoint("after_deduct_score"); err != nil {
+				return err
+			}
+			if err := db.GuardUserRef(ctx, uid); err != nil {
 				return err
 			}
 			_, err = db.InsertAutoCtx(ctx, "ev_credit_log", "id", bson.M{
