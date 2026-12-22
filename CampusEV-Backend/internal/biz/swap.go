@@ -152,7 +152,7 @@ func PerformSwap(db *store.DB, uid, carID, cabinetID int64) (map[string]any, err
 	no := fmt.Sprintf("SW%d%d", uid, time.Now().UnixNano())
 	swapID, err := db.InsertAutoForUser("ev_battery_swap", "swap_id", uid, bson.M{
 		"swap_no": no, "user_id": uid, "vehicle_id": carID, "old_battery_id": oldID, "new_battery_id": newID,
-		"station_id": stID, "cabinet_id": cabinetID, "amount": amount, "payment_method": payMethod, "status": 1, "swap_time": now,
+		"station_id": stID, "cabinet_id": cabinetID, "amount": YuanToFen(amount), "payment_method": payMethod, "status": 1, "swap_time": now,
 		"user": userSnap, "car": carSnap, "station": stationSnap, "cabinet": cabSnap,
 		"old_battery": oldSnap, "new_battery": newSnap,
 	})

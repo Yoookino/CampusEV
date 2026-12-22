@@ -59,6 +59,9 @@ func RequireSchemaVersion(database *store.DB) error {
 		return err
 	}
 	if got == RequiredSchemaVersion {
+		if err := RequireSettledMoneyTypes(database); err != nil {
+			return err
+		}
 		return nil
 	}
 	if got == "" {

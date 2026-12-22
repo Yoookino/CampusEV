@@ -46,6 +46,8 @@ go run ./cmd/server
 
 版本进度写在 `ev_schema_migration`，异常写在 `ev_migrate_anomaly`。当前模式版本写在 `ev_schema_flag` 的 `schema_version`。权威运行状态写在 `ev_migrate_control` 的一条记录里，取值只有 `idle`、`migrating`、`restoring`。服务只在 `idle` 且版本符合要求时启动。控制集合不存在时按 `idle` 处理。
 
+当前登记顺序：`v6_schema` → `b_indexes` → `m_weather_expire` → `g_pass_usage` → `t_int_long`。已完成 V6 的库先 `stamp`，再 `up` 执行后续版本。`b_indexes` 会创建业务编号、查询和部分唯一索引，并把校验器设为 moderate。实名证件号/学号唯一索引和流水幂等键索引不在本组。
+
 ## 新增一个集成测试
 
 1. 先运行 `bash database/testdata/start-local.sh`。

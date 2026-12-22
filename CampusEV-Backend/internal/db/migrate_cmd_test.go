@@ -199,14 +199,14 @@ func TestStampDoesNotMutateBusinessData(t *testing.T) {
 		t.Fatal("stamp 改动了业务数据")
 	}
 	if err := RequireSchemaVersion(database); err == nil {
-		t.Fatal("stamp 只登记 V6，后续版本完成前不应允许启动")
+		t.Fatal("stamp 只登记 v6_schema，后续版本完成前不能按新版本启动")
 	}
 	if err := Up(ctx, database, Options{MongoURI: testdb.DefaultMongoURI, DBName: database.MDB.Name(), BackupRoot: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}
 	doc, _ = database.FindOne("sys_user", bson.M{"user_id": int64(1)})
 	if store.Str(doc, "mark") != "keep" {
-		t.Fatal("stamp 后的 up 改动了业务数据")
+		t.Fatal("stamp 之后的后续迁移改动了无关业务字段")
 	}
 	if err := RequireSchemaVersion(database); err != nil {
 		t.Fatal(err)

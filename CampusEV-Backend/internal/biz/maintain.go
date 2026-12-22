@@ -32,7 +32,7 @@ func ResolveMaintPlan(db *store.DB, stationID, planID int64, maintType int) (id 
 			if st, err := db.FindOne("ev_maintenance_station", bson.M{"id": stationID}); err == nil {
 				for _, p := range store.SubList(st, "plans") {
 					if store.Int64(p, "id") == planID {
-						return store.Int64(p, "id"), store.Float(p, "price"), store.Str(p, "plan_name")
+						return store.Int64(p, "id"), Yuan(p, "price"), store.Str(p, "plan_name")
 					}
 				}
 			}
@@ -41,7 +41,7 @@ func ResolveMaintPlan(db *store.DB, stationID, planID int64, maintType int) (id 
 		for _, st := range stations {
 			for _, p := range store.SubList(st, "plans") {
 				if store.Int64(p, "id") == planID {
-					return store.Int64(p, "id"), store.Float(p, "price"), store.Str(p, "plan_name")
+					return store.Int64(p, "id"), Yuan(p, "price"), store.Str(p, "plan_name")
 				}
 			}
 		}
@@ -66,10 +66,10 @@ func ResolveMaintPlan(db *store.DB, stationID, planID int64, maintType int) (id 
 		}
 	}
 	if bestByType != nil {
-		return store.Int64(bestByType, "id"), store.Float(bestByType, "price"), store.Str(bestByType, "plan_name")
+		return store.Int64(bestByType, "id"), Yuan(bestByType, "price"), store.Str(bestByType, "plan_name")
 	}
 	if bestAny != nil {
-		return store.Int64(bestAny, "id"), store.Float(bestAny, "price"), store.Str(bestAny, "plan_name")
+		return store.Int64(bestAny, "id"), Yuan(bestAny, "price"), store.Str(bestAny, "plan_name")
 	}
 	return 0, 99, "常规维保"
 }
@@ -131,7 +131,7 @@ func PayMaint(db *store.DB, uid, appointID int64) (map[string]any, error) {
 	if store.Int64(doc, "status") != 2 {
 		return nil, fmt.Errorf("当前预约无需支付")
 	}
-	price := store.Float(doc, "total_price")
+	price := Yuan(doc, "total_price")
 	if price < 0 {
 		price = 0
 	}

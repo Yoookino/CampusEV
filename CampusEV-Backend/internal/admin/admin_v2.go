@@ -13,8 +13,19 @@ import (
 	"strings"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
+
+// CampusRenameFailAfter 仅供测试：校区改名事务在指定写点后失败。
+var CampusRenameFailAfter string
+
+func hitCampusRenameFail(step string) error {
+	if CampusRenameFailAfter != "" && CampusRenameFailAfter == step {
+		return fmt.Errorf("campus rename failpoint %s", step)
+	}
+	return nil
+}
 
 func (a *Admin) registerV2(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/realname", a.AdminRealname)
@@ -160,7 +171,7 @@ func (a *Admin) AdminWallet(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		uid := di(doc, "user_id")
-		bal := store.SubFloat(doc, "wallet", "balance")
+		bal := biz.SubYuan(doc, "wallet", "balance")
 		recharge, spend, _ := biz.WalletTotals(a.DB, uid)
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/wallet/transactions?user_id=%d">流水</a>`, uid)
 		d.Rows = append(d.Rows, ListRow{Cells: []template.HTML{
@@ -203,7 +214,7 @@ func (a *Admin) AdminPassProducts(w http.ResponseWriter, r *http.Request) {
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/pass-products/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/pass-products/delete", "id", strconv.FormatInt(id, 10))
 		d.Rows = append(d.Rows, ListRow{
-			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(strconv.FormatInt(di(doc, "count"), 10)), h(strconv.FormatInt(di(doc, "valid_days"), 10)), h(fmt.Sprintf("%.2f", df(doc, "price"))), h(ds(doc, "description")), h(en), h(strconv.FormatInt(di(doc, "sort"), 10))},
+			Cells:   []template.HTML{h(strconv.FormatInt(id, 10)), h(ds(doc, "name")), h(strconv.FormatInt(di(doc, "count"), 10)), h(strconv.FormatInt(di(doc, "valid_days"), 10)), h(fmt.Sprintf("%.2f", dYuan(doc, "price"))), h(ds(doc, "description")), h(en), h(strconv.FormatInt(di(doc, "sort"), 10))},
 			Actions: template.HTML(acts),
 		})
 	}
@@ -226,7 +237,7 @@ func (a *Admin) AdminPassProductSave(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.FormValue("id")
 	doc := bson.M{
-		"name": r.FormValue("name"), "count": cnt, "valid_days": days, "price": price,
+		"name": r.FormValue("name"), "count": cnt, "valid_days": days, "price": biz.YuanToFen(price),
 		"description": r.FormValue("description"), "active": active, "sort": formInt(r.FormValue("sort"), 0),
 	}
 	var err error
@@ -438,15 +449,40 @@ func (a *Admin) AdminCampusSave(w http.ResponseWriter, r *http.Request) {
 	if lat == "" {
 		lat = r.FormValue("lat")
 	}
-	school := formInt(r.FormValue("school_id"), 1)
+	school := int64(formInt(r.FormValue("school_id"), 1))
 	id := r.FormValue("id")
-	doc := bson.M{"school_id": school, "name": r.FormValue("name"), "address": addr, "longitude": formFloat(lon, 0), "latitude": formFloat(lat, 0)}
+	name := r.FormValue("name")
+	doc := bson.M{"school_id": school, "name": name, "address": addr, "longitude": formFloat(lon, 0), "latitude": formFloat(lat, 0)}
 	var err error
 	if id == "" {
 		doc["create_time"] = timefmt.Now()
 		_, err = a.DB.InsertAuto("ev_campus", "id", doc)
 	} else {
-		_, err = a.DB.Set("ev_campus", bson.M{"id": id64(id)}, doc)
+		campusID := id64(id)
+		err = a.DB.WithTxn(func(ctx mongo.SessionContext) error {
+			if _, e := a.DB.SetCtx(ctx, "ev_campus", bson.M{"id": campusID}, doc); e != nil {
+				return e
+			}
+			if e := hitCampusRenameFail("after_campus"); e != nil {
+				return e
+			}
+			if _, e := a.DB.SetManyCtx(ctx, "sys_user", bson.M{"campus_id": campusID}, bson.M{"campus.id": campusID, "campus.name": name}); e != nil {
+				return e
+			}
+			if e := hitCampusRenameFail("after_user"); e != nil {
+				return e
+			}
+			if _, e := a.DB.SetManyCtx(ctx, "ev_vehicle", bson.M{"campus_id": campusID}, bson.M{"campus.id": campusID, "campus.name": name}); e != nil {
+				return e
+			}
+			if e := hitCampusRenameFail("after_vehicle"); e != nil {
+				return e
+			}
+			if _, e := a.DB.SetManyCtx(ctx, "ev_station", bson.M{"campus_id": campusID}, bson.M{"campus.id": campusID, "campus.name": name}); e != nil {
+				return e
+			}
+			return hitCampusRenameFail("after_station")
+		})
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/campuses", "保存失败："+err.Error(), false)

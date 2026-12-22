@@ -1,6 +1,7 @@
 package api
 
 import (
+	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
@@ -35,7 +36,7 @@ func (a *API) vehicleV2Map(doc bson.M, uid int64) map[string]any {
 	return map[string]any{
 		"plateCity": store.Str(doc, "plate_city"), "plateNature": store.Int64(doc, "plate_nature"),
 		"plateNatureLabel": labels.PlateNature(int(store.Int64(doc, "plate_nature"))),
-		"monthlyRentPrice": store.Float(doc, "monthly_rent_price"), "conditionLabel": store.Str(doc, "condition_label"),
+		"monthlyRentPrice": biz.Yuan(doc, "monthly_rent_price"), "conditionLabel": store.Str(doc, "condition_label"),
 		"campusId": store.Int64(doc, "campus_id"), "rentedByMe": rented, "rentExpireTime": retExp,
 		"longitude": store.Float(doc, "longitude"), "latitude": store.Float(doc, "latitude"),
 	}

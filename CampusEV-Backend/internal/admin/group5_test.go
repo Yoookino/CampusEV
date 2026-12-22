@@ -99,7 +99,7 @@ func TestDeleteUserKeepsLedger(t *testing.T) {
 		defer wg.Done()
 		<-start
 		_, _ = database.C("sys_user").UpdateOne(database.Ctx(), bson.M{"user_id": int64(107)}, bson.M{"$inc": bson.M{"wallet.balance": 1}})
-		_, _ = database.C("ev_wallet_txn").InsertOne(database.Ctx(), bson.M{"_id": int64(7), "id": int64(7), "user_id": int64(107), "txn_no": "T7", "amount": 1.0})
+		_ = database.InsertForUserCtx(database.Ctx(), "ev_wallet_txn", int64(107), bson.M{"_id": int64(7), "id": int64(7), "user_id": int64(107), "txn_no": "T7", "amount": 1.0})
 	}()
 	close(start)
 	wg.Wait()
@@ -272,7 +272,7 @@ func seedChargeOrder(t *testing.T, database *store.DB) {
 	_, err := database.C("ev_charging_order").InsertOne(ctx, bson.M{
 		"_id": int64(50), "order_id": int64(50), "order_no": "CO50", "user_id": int64(301), "car_id": int64(1),
 		"station_id": int64(1), "pile_id": int64(1), "order_type": 3,
-		"electricity_cost": 1.8, "service_fee": 0.3, "total_amount": 2.1, "payment_amount": 2.1,
+		"electricity_cost": int64(180), "service_fee": int64(30), "total_amount": int64(210), "payment_amount": int64(210),
 		"user":    bson.M{"user_id": int64(301), "nick_name": "历史用户", "phonenumber": "13900000301"},
 		"car":     bson.M{"car_id": int64(1), "car_name": "历史车", "license_tag": "HIST-CAR"},
 		"station": bson.M{"station_id": int64(1), "station_name": "历史站", "electricity_price": 1.11},
@@ -314,7 +314,7 @@ func TestAdminChargeOrderSaveRequiresOldStatus(t *testing.T) {
 		t.Fatalf("匹配旧状态时应能改金额和状态: %s", flashMsg(rec))
 	}
 	doc, _ = database.FindOne("ev_charging_order", bson.M{"order_id": int64(50)})
-	if store.Int64(doc, "order_type") != 4 || store.Float(doc, "total_amount") != 8.8 {
+	if store.Int64(doc, "order_type") != 4 || store.Int64(doc, "total_amount") != 880 {
 		t.Fatalf("状态和金额应已更新: %+v", doc)
 	}
 	if store.SubStr(doc, "user", "nick_name") != "历史用户" || store.SubStr(doc, "station", "station_name") != "历史站" {
@@ -357,7 +357,7 @@ func TestAdminRideOrderSaveRequiresOldStatus(t *testing.T) {
 	_, _ = database.C("ev_station").InsertOne(ctx, bson.M{"_id": int64(9), "station_id": int64(9), "station_name": "终点新", "campus_id": int64(1)})
 	_, err := database.C("ev_ride_order").InsertOne(ctx, bson.M{
 		"_id": int64(80), "ride_id": int64(80), "ride_no": "RD80", "user_id": int64(401), "car_id": int64(8),
-		"campus_id": int64(1), "status": 3, "amount": 1.5, "start_station_id": int64(8), "end_station_id": int64(8),
+		"campus_id": int64(1), "status": 3, "amount": int64(150), "start_station_id": int64(8), "end_station_id": int64(8),
 		"user":          bson.M{"user_id": int64(401), "nick_name": "历史骑行用户", "phonenumber": "13900000401"},
 		"car":           bson.M{"car_id": int64(8), "license_tag": "HIST-RIDE"},
 		"campus":        bson.M{"id": int64(1), "name": "历史校区"},
@@ -393,7 +393,7 @@ func TestAdminRideOrderSaveRequiresOldStatus(t *testing.T) {
 		t.Fatalf("匹配旧状态应能改金额和状态: %s", flashMsg(rec))
 	}
 	doc, _ = database.FindOne("ev_ride_order", bson.M{"ride_id": int64(80)})
-	if store.Int64(doc, "status") != 4 || store.Float(doc, "amount") != 6.6 {
+	if store.Int64(doc, "status") != 4 || store.Int64(doc, "amount") != 660 {
 		t.Fatal("骑行单状态和金额应更新")
 	}
 	if store.SubStr(doc, "campus", "name") != "历史校区" || store.SubStr(doc, "user", "nick_name") != "历史骑行用户" {

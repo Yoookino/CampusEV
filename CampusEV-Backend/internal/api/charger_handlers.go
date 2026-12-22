@@ -108,7 +108,7 @@ func (a *API) StationAllList(w http.ResponseWriter, r *http.Request) {
 		data = append(data, map[string]any{
 			"chargingStationId": id, "chargingStationName": store.Str(st, "station_name"), "chargingStationAddr": store.Str(st, "address"),
 			"longitude": store.Float(st, "longitude"), "latitude": store.Float(st, "latitude"),
-			"electricityPrice": store.Float(st, "electricity_price"), "picPath": store.Str(st, "pic_path"),
+			"electricityPrice": biz.PriceJSON(st["electricity_price"]), "picPath": store.Str(st, "pic_path"),
 			"distance": 0, "campusId": store.Int64(st, "campus_id"), "bsChargingPileList": piles,
 			"covered": store.Int64(st, "covered") == 1, "idleCount": idleMap[id],
 		})

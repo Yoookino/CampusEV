@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
@@ -70,7 +71,7 @@ func (a *Admin) ChargingOrders(w http.ResponseWriter, r *http.Request) {
 				h(strconv.FormatInt(id, 10)), h(ds(doc, "order_no")), h(phone), h(plate),
 				h(stationName + "/" + pileNo),
 				h(fmt.Sprintf("%.2f", df(doc, "charged_quantity"))), h(fmt.Sprintf("%.2f", df(doc, "charging_duration"))),
-				h(fmt.Sprintf("%.2f", df(doc, "total_amount"))), h(labels.ChargingOrderType(int(di(doc, "order_type")))),
+				h(fmt.Sprintf("%.2f", dYuan(doc, "total_amount"))), h(labels.ChargingOrderType(int(di(doc, "order_type")))),
 				h(a.lockExpire("charging", id)), h(docTime(doc, "create_time")),
 			},
 			Actions: template.HTML(acts),
@@ -96,10 +97,10 @@ func (a *Admin) chargingOrderFormFields(id int) []FormField {
 			vals["charged_quantity"] = fmt.Sprintf("%g", df(doc, "charged_quantity"))
 			vals["charging_duration"] = fmt.Sprintf("%g", df(doc, "charging_duration"))
 			vals["estimated_remaining_duration"] = fmt.Sprintf("%g", df(doc, "estimated_remaining_duration"))
-			vals["electricity_cost"] = fmt.Sprintf("%g", df(doc, "electricity_cost"))
-			vals["service_fee"] = fmt.Sprintf("%g", df(doc, "service_fee"))
-			vals["total_amount"] = fmt.Sprintf("%g", df(doc, "total_amount"))
-			vals["payment_amount"] = fmt.Sprintf("%g", df(doc, "payment_amount"))
+			vals["electricity_cost"] = fmt.Sprintf("%g", dYuan(doc, "electricity_cost"))
+			vals["service_fee"] = fmt.Sprintf("%g", dYuan(doc, "service_fee"))
+			vals["total_amount"] = fmt.Sprintf("%g", dYuan(doc, "total_amount"))
+			vals["payment_amount"] = fmt.Sprintf("%g", dYuan(doc, "payment_amount"))
 			vals["payment_method"] = ds(doc, "payment_method")
 			vals["cancel_reason"] = ds(doc, "cancel_reason")
 			vals["begin_time"] = dtDoc(doc, "begin_time")
@@ -177,8 +178,8 @@ func (a *Admin) ChargingOrderDetail(w http.ResponseWriter, r *http.Request) {
 		{"站点ID", strconv.FormatInt(di(doc, "station_id"), 10)}, {"桩ID", strconv.FormatInt(di(doc, "pile_id"), 10)},
 		{"状态", labels.ChargingOrderType(int(di(doc, "order_type")))},
 		{"电量", fmt.Sprintf("%.2f", df(doc, "charged_quantity"))}, {"时长", fmt.Sprintf("%.2f", df(doc, "charging_duration"))},
-		{"电费", fmt.Sprintf("%.2f", df(doc, "electricity_cost"))}, {"服务费", fmt.Sprintf("%.2f", df(doc, "service_fee"))},
-		{"总额", fmt.Sprintf("%.2f", df(doc, "total_amount"))}, {"实付", fmt.Sprintf("%.2f", df(doc, "payment_amount"))},
+		{"电费", fmt.Sprintf("%.2f", dYuan(doc, "electricity_cost"))}, {"服务费", fmt.Sprintf("%.2f", dYuan(doc, "service_fee"))},
+		{"总额", fmt.Sprintf("%.2f", dYuan(doc, "total_amount"))}, {"实付", fmt.Sprintf("%.2f", dYuan(doc, "payment_amount"))},
 		{"支付方式", ds(doc, "payment_method")},
 		{"开始", docTime(doc, "begin_time")}, {"结束", docTime(doc, "end_time")}, {"支付时间", docTime(doc, "payment_time")},
 		{"取消时间", docTime(doc, "cancel_time")}, {"取消原因", ds(doc, "cancel_reason")}, {"创建时间", docTime(doc, "create_time")},
@@ -206,8 +207,8 @@ func (a *Admin) ChargingOrderSave(w http.ResponseWriter, r *http.Request) {
 		"order_type":       formInt(r.FormValue("order_type"), 1),
 		"charged_quantity": formFloat(r.FormValue("charged_quantity"), 0), "charging_duration": formFloat(r.FormValue("charging_duration"), 0),
 		"estimated_remaining_duration": formFloat(r.FormValue("estimated_remaining_duration"), 0),
-		"electricity_cost":             formFloat(r.FormValue("electricity_cost"), 0), "service_fee": formFloat(r.FormValue("service_fee"), 0),
-		"total_amount": formFloat(r.FormValue("total_amount"), 0), "payment_amount": formFloat(r.FormValue("payment_amount"), 0),
+		"electricity_cost":             biz.YuanToFen(formFloat(r.FormValue("electricity_cost"), 0)), "service_fee": biz.YuanToFen(formFloat(r.FormValue("service_fee"), 0)),
+		"total_amount": biz.YuanToFen(formFloat(r.FormValue("total_amount"), 0)), "payment_amount": biz.YuanToFen(formFloat(r.FormValue("payment_amount"), 0)),
 		"payment_method": r.FormValue("payment_method"),
 		"begin_time":     formTime(r.FormValue("begin_time")), "end_time": formTime(r.FormValue("end_time")),
 		"payment_time": formTime(r.FormValue("payment_time")), "cancel_time": formTime(r.FormValue("cancel_time")),
@@ -348,7 +349,7 @@ func (a *Admin) RideOrders(w http.ResponseWriter, r *http.Request) {
 				h(strconv.FormatInt(id, 10)), h(ds(doc, "ride_no")), h(phone), h(lic),
 				h(campusName), h(startName), h(endName),
 				h(fmt.Sprintf("%.2f", df(doc, "duration_min"))), h(fmt.Sprintf("%.2f", df(doc, "distance_km"))),
-				h(fmt.Sprintf("%.2f", df(doc, "amount"))), h(labels.RideStatus(int(di(doc, "status")))),
+				h(fmt.Sprintf("%.2f", dYuan(doc, "amount"))), h(labels.RideStatus(int(di(doc, "status")))),
 				h(labels.FeeModeLabel(ds(doc, "fee_mode"))), h(ds(doc, "payment_method")),
 				h(a.lockExpire("ride", id)), h(docTime(doc, "start_time")),
 			},
@@ -372,7 +373,7 @@ func (a *Admin) rideOrderFormFields(id int) []FormField {
 			vals["campus_id"] = strconv.FormatInt(di(doc, "campus_id"), 10)
 			vals["duration_min"] = fmt.Sprintf("%g", df(doc, "duration_min"))
 			vals["distance_km"] = fmt.Sprintf("%g", df(doc, "distance_km"))
-			vals["amount"] = fmt.Sprintf("%g", df(doc, "amount"))
+			vals["amount"] = fmt.Sprintf("%g", dYuan(doc, "amount"))
 			vals["status"] = strconv.FormatInt(di(doc, "status"), 10)
 			vals["fee_mode"] = ds(doc, "fee_mode")
 			vals["payment_method"] = ds(doc, "payment_method")
@@ -453,7 +454,7 @@ func (a *Admin) RideOrderDetail(w http.ResponseWriter, r *http.Request) {
 		{"订单号", ds(doc, "ride_no")}, {"用户ID", strconv.FormatInt(di(doc, "user_id"), 10)}, {"车辆ID", strconv.FormatInt(di(doc, "car_id"), 10)}, {"校区ID", strconv.FormatInt(di(doc, "campus_id"), 10)},
 		{"起点站", strconv.FormatInt(di(doc, "start_station_id"), 10)}, {"终点站", strconv.FormatInt(di(doc, "end_station_id"), 10)},
 		{"开始", docTime(doc, "start_time")}, {"结束", docTime(doc, "end_time")},
-		{"时长", fmt.Sprintf("%.2f", df(doc, "duration_min"))}, {"里程", fmt.Sprintf("%.2f", df(doc, "distance_km"))}, {"金额", fmt.Sprintf("%.2f", df(doc, "amount"))},
+		{"时长", fmt.Sprintf("%.2f", df(doc, "duration_min"))}, {"里程", fmt.Sprintf("%.2f", df(doc, "distance_km"))}, {"金额", fmt.Sprintf("%.2f", dYuan(doc, "amount"))},
 		{"状态", labels.RideStatus(int(di(doc, "status")))}, {"计费", labels.FeeModeLabel(ds(doc, "fee_mode"))}, {"支付", ds(doc, "payment_method")},
 		{"支付时间", docTime(doc, "payment_time")}, {"次卡ID", idStr(doc, "user_pass_id")},
 		{"取消时间", docTime(doc, "cancel_time")}, {"取消原因", ds(doc, "cancel_reason")}, {"创建", docTime(doc, "create_time")},
@@ -490,7 +491,7 @@ func (a *Admin) RideOrderSave(w http.ResponseWriter, r *http.Request) {
 		"end_station_id": endID,
 		"start_time":     formTime(r.FormValue("start_time")), "end_time": formTime(r.FormValue("end_time")),
 		"duration_min": formFloat(r.FormValue("duration_min"), 0), "distance_km": formFloat(r.FormValue("distance_km"), 0),
-		"amount": formFloat(r.FormValue("amount"), 0), "status": formInt(r.FormValue("status"), 1),
+		"amount": biz.YuanToFen(formFloat(r.FormValue("amount"), 0)), "status": formInt(r.FormValue("status"), 1),
 		"fee_mode": r.FormValue("fee_mode"), "payment_method": r.FormValue("payment_method"),
 		"payment_time": formTime(r.FormValue("payment_time")), "user_pass_id": formNull(r.FormValue("user_pass_id")),
 		"cancel_time": formTime(r.FormValue("cancel_time")), "cancel_reason": r.FormValue("cancel_reason"),

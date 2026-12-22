@@ -15,7 +15,6 @@ import (
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 func (a *Admin) FaultReportForm(w http.ResponseWriter, r *http.Request) {
@@ -127,7 +126,7 @@ func (a *Admin) PassProductForm(w http.ResponseWriter, r *http.Request) {
 			vals["name"] = ds(doc, "name")
 			vals["count"] = strconv.FormatInt(di(doc, "count"), 10)
 			vals["valid_days"] = strconv.FormatInt(di(doc, "valid_days"), 10)
-			vals["price"] = fmt.Sprintf("%g", df(doc, "price"))
+			vals["price"] = fmt.Sprintf("%g", dYuan(doc, "price"))
 			vals["description"] = ds(doc, "description")
 			vals["sort"] = strconv.FormatInt(di(doc, "sort"), 10)
 			vals["active"] = strconv.FormatInt(di(doc, "active"), 10)
@@ -756,8 +755,8 @@ func (a *Admin) WalletTransactions(w http.ResponseWriter, r *http.Request) {
 		}
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
-				h(ds(doc, "txn_no")), h(labels.WalletTxnType(int(di(doc, "txn_type")))), h(fmt.Sprintf("%.2f", df(doc, "amount"))),
-				h(fmt.Sprintf("%.2f", df(doc, "balance_before"))), h(fmt.Sprintf("%.2f", df(doc, "balance_after"))),
+				h(ds(doc, "txn_no")), h(labels.WalletTxnType(int(di(doc, "txn_type")))), h(fmt.Sprintf("%.2f", dYuan(doc, "amount"))),
+				h(fmt.Sprintf("%.2f", dYuan(doc, "balance_before"))), h(fmt.Sprintf("%.2f", dYuan(doc, "balance_after"))),
 				h(labels.WalletChannel(ds(doc, "channel"))), h(ds(doc, "remark")), h(docTime(doc, "create_time")),
 			},
 		})
@@ -788,45 +787,7 @@ func (a *Admin) WalletAdjust(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unlock()
 	err := a.DB.WithTxn(func(ctx mongo.SessionContext) error {
-		now := time.Now().In(time.Local)
-		col := a.DB.C("sys_user")
-		if _, e := col.UpdateOne(ctx,
-			bson.M{"user_id": uid.Int64, "wallet": bson.M{"$exists": false}},
-			bson.M{"$set": bson.M{"wallet": bson.M{"balance": 0.0, "updated_at": now}}}); e != nil {
-			return e
-		}
-		filter := bson.M{"user_id": uid.Int64}
-		if amount < 0 {
-			filter["wallet.balance"] = bson.M{"$gte": -amount}
-		}
-		var afterDoc bson.M
-		e := col.FindOneAndUpdate(ctx, filter,
-			bson.M{
-				"$inc": bson.M{"wallet.balance": amount},
-				"$set": bson.M{"wallet.updated_at": now},
-			},
-			options.FindOneAndUpdate().SetReturnDocument(options.After)).Decode(&afterDoc)
-		if e != nil {
-			if e == mongo.ErrNoDocuments {
-				if amount < 0 {
-					return fmt.Errorf("余额不足，无法扣减")
-				}
-				return fmt.Errorf("用户不存在")
-			}
-			return e
-		}
-		after := biz.Round2(store.SubFloat(afterDoc, "wallet", "balance"))
-		before := biz.Round2(after - amount)
-		id, e := a.DB.NextID("ev_wallet_txn")
-		if e != nil {
-			return e
-		}
-		txn := bson.M{
-			"_id": id, "id": id, "txn_no": fmt.Sprintf("WA%d", now.UnixNano()), "user_id": uid.Int64, "txn_type": 4,
-			"amount": amount, "balance_before": before, "balance_after": after, "channel": "ADMIN",
-			"remark": r.FormValue("remark"), "create_time": now,
-		}
-		return a.DB.InsertForUserCtx(ctx, "ev_wallet_txn", uid.Int64, txn)
+		return biz.WalletAdjustTx(ctx, a.DB, uid.Int64, amount, r.FormValue("remark"))
 	})
 	if err != nil {
 		redirectList(w, r, "/admin/wallet", "调整失败："+err.Error(), false)
@@ -1014,17 +975,17 @@ func (a *Admin) WeatherSave(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	date := r.FormValue("weather_date")
 	if date == "" {
-		date = time.Now().Format("2006-01-02")
+		date = biz.ShanghaiDate(time.Now())
 	}
 	doc := bson.M{
 		"city": r.FormValue("city"), "weather_date": date, "weather": r.FormValue("weather"),
 		"temperature": r.FormValue("temperature"), "wind": r.FormValue("wind"), "humidity": r.FormValue("humidity"),
 	}
+	if exp, e := biz.WeatherExpireAt(date); e == nil {
+		doc["expire_at"] = exp
+	}
 	var err error
 	if r.FormValue("id") == "" {
-		if t, e := time.ParseInLocation("2006-01-02", date, time.Local); e == nil {
-			doc["expire_at"] = t.AddDate(0, 0, 365)
-		}
 		_, err = a.DB.InsertAuto("ev_weather", "id", doc)
 	} else {
 		_, err = a.DB.Set("ev_weather", bson.M{"id": id64(r.FormValue("id"))}, doc)

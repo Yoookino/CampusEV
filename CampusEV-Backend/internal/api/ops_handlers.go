@@ -177,7 +177,7 @@ func (a *API) SwapRecords(w http.ResponseWriter, r *http.Request) {
 			"carName": store.Str(car, "car_name"), "licenseTag": store.Str(car, "license_tag"),
 			"cabinetId": anyID(s, "cabinet_id"), "cabinetName": cabName,
 			"oldBatteryId": store.Int64(s, "old_battery_id"), "newBatteryId": store.Int64(s, "new_battery_id"),
-			"amount": store.Float(s, "amount"), "paymentMethod": pay, "paymentMethodLabel": labels.PaymentMethodLabel(pay),
+			"amount": biz.Yuan(s, "amount"), "paymentMethod": pay, "paymentMethodLabel": labels.PaymentMethodLabel(pay),
 			"swapTime": fmtDocTime(s, "swap_time"),
 		})
 	}
@@ -291,7 +291,7 @@ func (a *API) MaintPlans(w http.ResponseWriter, r *http.Request) {
 		}
 		list = append(list, map[string]any{
 			"id": store.Int64(doc, "id"), "stationId": row.stationID, "planName": store.Str(doc, "plan_name"),
-			"maintenanceType": mt, "maintenanceTypeLabel": typeLabel, "price": store.Float(doc, "price"), "duration": store.Int64(doc, "duration"),
+			"maintenanceType": mt, "maintenanceTypeLabel": typeLabel, "price": biz.Yuan(doc, "price"), "duration": store.Int64(doc, "duration"),
 		})
 	}
 	response.OK(w, "", list)

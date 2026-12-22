@@ -83,6 +83,14 @@ func seedSupplement(db *store.DB) error {
 	return padCourseData(db)
 }
 
+func weatherExpireOrZero(date string) time.Time {
+	exp, err := biz.WeatherExpireAt(date)
+	if err != nil {
+		return time.Time{}
+	}
+	return exp
+}
+
 func insertID(db *store.DB, coll, key string, id int64, doc bson.M) error {
 	doc[key] = id
 	doc["_id"] = id
@@ -241,7 +249,7 @@ func backfillEBikeScale(db *store.DB) error {
 			battery = store.Float(car, "battery_capacity")
 		}
 		if st, err := db.FindOne("ev_station", bson.M{"station_id": store.Int64(r, "station_id")}); err == nil {
-			price = store.Float(st, "electricity_price")
+			price = biz.DocPrice(st, "electricity_price")
 		}
 		qty := biz.SessionKWh(store.Float(r, "charging_duration"), biz.PilePowerKW(rate, capacity), battery)
 		if math.Abs(qty-store.Float(r, "charged_quantity")) < 0.01 {
@@ -250,12 +258,13 @@ func backfillEBikeScale(db *store.DB) error {
 		elec := math.Round(qty*price*100) / 100
 		svc := math.Round(qty*0.2*100) / 100
 		total := math.Round((elec+svc)*100) / 100
-		paid := store.Float(r, "payment_amount")
-		if paid > 0 {
-			paid = total
+		paidFen := biz.Fen(r, "payment_amount")
+		elecFen, svcFen, totalFen := biz.YuanToFen(elec), biz.YuanToFen(svc), biz.YuanToFen(total)
+		if paidFen > 0 {
+			paidFen = totalFen
 		}
 		_, _ = db.Set("ev_charging_order", bson.M{"order_id": store.Int64(r, "order_id")}, bson.M{
-			"charged_quantity": qty, "electricity_cost": elec, "service_fee": svc, "total_amount": total, "payment_amount": paid,
+			"charged_quantity": qty, "electricity_cost": elecFen, "service_fee": svcFen, "total_amount": totalFen, "payment_amount": paidFen,
 		})
 	}
 	return nil
@@ -374,7 +383,7 @@ func seedAll(db *store.DB) error {
 			balance = 200.0
 		}
 		balance = float64(int(balance*100+0.5)) / 100
-		doc["wallet"] = bson.M{"balance": balance, "updated_at": now}
+		doc["wallet"] = bson.M{"balance": biz.YuanToFen(balance), "updated_at": now}
 
 		score := 100
 		if u.phone == "13800000001" {
@@ -400,8 +409,8 @@ func seedAll(db *store.DB) error {
 
 		txnID++
 		if err := insertID(db, "ev_wallet_txn", "id", txnID, bson.M{
-			"txn_no": fmt.Sprintf("TXNINIT%d", uid), "user_id": uid, "txn_type": 1, "amount": balance,
-			"balance_before": 0.0, "balance_after": balance, "channel": "WECHAT", "ref_type": "", "ref_id": nil,
+			"txn_no": fmt.Sprintf("TXNINIT%d", uid), "user_id": uid, "txn_type": 1, "amount": biz.YuanToFen(balance),
+			"balance_before": int64(0), "balance_after": biz.YuanToFen(balance), "channel": "WECHAT", "ref_type": "", "ref_id": nil,
 			"remark": "种子数据初始充值", "create_time": now,
 		}); err != nil {
 			return err
@@ -446,7 +455,7 @@ func seedAll(db *store.DB) error {
 	}
 	for i, p := range passProducts {
 		if err := insertID(db, "ev_pass_product", "id", int64(i+1), bson.M{
-			"name": p.name, "count": p.count, "valid_days": p.validDays, "price": p.price,
+			"name": p.name, "count": p.count, "valid_days": p.validDays, "price": biz.YuanToFen(p.price),
 			"description": p.desc, "active": 1, "sort": p.sort, "create_time": now,
 		}); err != nil {
 			return err
@@ -570,7 +579,7 @@ func seedAll(db *store.DB) error {
 		sid := int64(si + 1)
 		doc := bson.M{
 			"station_name": s.name, "address": s.addr, "longitude": s.lon, "latitude": s.lat,
-			"electricity_price": s.price, "pic_path": media.StationImage(s.name), "status": "0",
+			"electricity_price": biz.DecimalFromFloat(s.price), "pic_path": media.StationImage(s.name), "status": "0",
 			"campus_id": s.campusID, "covered": 0, "create_time": now,
 			"campus": campusDocs[s.campusID],
 		}
@@ -717,8 +726,8 @@ func seedAll(db *store.DB) error {
 			"curb_weight": 55 + rng.Intn(15), "trunk_volume": 20, "the_brand_of_the_vehicle": b.brand,
 			"unique_identification_of_the_vehicle": fmt.Sprintf("UID-%d", i),
 			"image_paths":                          []string{media.BrandImage(b.brand)}, "status": status, "current_station_id": curStation,
-			"longitude": lon, "latitude": lat, "campus_id": campusID, "plate_city": "福州", "plate_nature": plateNature,
-			"monthly_rent_price": rentPrice, "condition_label": condLabel, "owner_user_id": owner, "remark": "",
+			"longitude": lon, "latitude": lat, "campus_id": campusID, "plate_city": "福州", "plate_nature": int64(plateNature),
+			"monthly_rent_price": biz.YuanToFen(rentPrice), "condition_label": condLabel, "owner_user_id": owner, "remark": "",
 			"rent_user_id": nil, "rent_expire_time": nil,
 			"campus": campusDocs[campusID], "station": stationSnap, "health": health,
 			"create_time": now, "update_time": now,
@@ -779,7 +788,7 @@ func seedAll(db *store.DB) error {
 		if err := insertID(db, "ev_battery_swap", "swap_id", int64(i), bson.M{
 			"swap_no": fmt.Sprintf("SW%06d", i), "user_id": uid, "vehicle_id": car,
 			"old_battery_id": int64(i), "new_battery_id": int64(i + 1), "station_id": sid,
-			"cabinet_id": nil, "amount": 0.0, "payment_method": "", "status": 1,
+			"cabinet_id": nil, "amount": int64(0), "payment_method": "", "status": 1,
 			"swap_time":   now.Add(-time.Duration(i) * 24 * time.Hour),
 			"user":        snapUser(userDocs[uid]),
 			"car":         snapCarBrief(carDocs[car]),
@@ -828,7 +837,7 @@ func seedAll(db *store.DB) error {
 			"order_no": fmt.Sprintf("CO%s%03d", now.Format("20060102"), k+1), "user_id": uidPick, "car_id": car,
 			"station_id": sid, "pile_id": pid, "order_type": 1,
 			"charged_quantity": 0.0, "charging_duration": 0.0, "estimated_remaining_duration": 0.0,
-			"electricity_cost": 0.0, "service_fee": 0.0, "total_amount": 0.0, "payment_amount": 0.0,
+			"electricity_cost": int64(0), "service_fee": int64(0), "total_amount": int64(0), "payment_amount": int64(0),
 			"payment_method": "", "begin_time": bt, "end_time": nil, "payment_time": nil, "cancel_time": nil,
 			"cancel_reason": "", "create_time": bt,
 			"user":    snapUser(userDocs[uidPick]),
@@ -870,7 +879,7 @@ func seedAll(db *store.DB) error {
 			battery = store.Float(carDoc, "battery_capacity")
 		}
 		qty := biz.SessionKWh(dur, biz.PilePowerKW(rate, capacity), battery)
-		price := store.Float(stationDocs[sid], "electricity_price")
+		price := biz.DocPrice(stationDocs[sid], "electricity_price")
 		if price == 0 {
 			price = 1.2
 		}
@@ -891,7 +900,7 @@ func seedAll(db *store.DB) error {
 		if err := insertID(db, "ev_charging_order", "order_id", orderID, bson.M{
 			"order_no": fmt.Sprintf("COH%05d", i), "user_id": uid, "car_id": car, "station_id": sid, "pile_id": pid,
 			"order_type": ot, "charged_quantity": qty, "charging_duration": dur, "estimated_remaining_duration": 0.0,
-			"electricity_cost": elec, "service_fee": svc, "total_amount": total, "payment_amount": payAmt,
+			"electricity_cost": biz.YuanToFen(elec), "service_fee": biz.YuanToFen(svc), "total_amount": biz.YuanToFen(total), "payment_amount": biz.YuanToFen(payAmt),
 			"payment_method": payM, "begin_time": bt, "end_time": et, "payment_time": payT, "cancel_time": nil,
 			"cancel_reason": "", "create_time": bt,
 			"user":    snapUser(userDocs[uid]),
@@ -986,7 +995,7 @@ func seedAll(db *store.DB) error {
 		if err := insertID(db, "ev_ride_order", "ride_id", int64(i+1), bson.M{
 			"ride_no": fmt.Sprintf("RD%06d", i), "user_id": uid, "car_id": car, "campus_id": campusID,
 			"start_station_id": stt, "end_station_id": endSt, "start_time": start, "end_time": end,
-			"duration_min": dur, "distance_km": dist, "amount": amt, "status": st, "fee_mode": feeMode,
+			"duration_min": dur, "distance_km": dist, "amount": biz.YuanToFen(amt), "status": st, "fee_mode": feeMode,
 			"payment_method": payMethod, "user_pass_id": nil, "payment_time": payT, "cancel_time": nil,
 			"cancel_reason": "", "create_time": start,
 			"user":          snapUser(userDocs[uid]),
@@ -1019,7 +1028,7 @@ func seedAll(db *store.DB) error {
 			planID++
 			plans = append(plans, bson.M{
 				"id": planID, "station_id": id, "plan_name": fmt.Sprintf("方案%d-%d", i+1, j), "maintenance_type": mt,
-				"price": float64(99 + j*50), "duration": 1 + j, "create_time": now,
+				"price": biz.YuanToFen(float64(99 + j*50)), "duration": 1 + j, "create_time": now,
 			})
 		}
 		doc := bson.M{
@@ -1038,7 +1047,7 @@ func seedAll(db *store.DB) error {
 			"appoint_no": fmt.Sprintf("MA%04d", i), "user_id": uid1, "car_id": carIDs[i], "station_id": sid,
 			"station_name": maintStations[i%4].name, "customer_name": "张伟", "customer_phone": "13800000001",
 			"maintenance_time": now.Add(time.Duration(i+3) * 24 * time.Hour), "status": i % 4,
-			"total_price": float64(99 + i*20), "plan_id": nil, "payment_method": "", "payment_time": nil,
+			"total_price": biz.YuanToFen(float64(99 + i*20)), "plan_id": nil, "payment_method": "", "payment_time": nil,
 			"repair_note": "", "create_time": now,
 			"user":    snapUser(userDocs[uid1]),
 			"car":     snapCarBrief(carDocs[carIDs[i]]),
@@ -1078,7 +1087,7 @@ func seedAll(db *store.DB) error {
 		if err := insertID(db, "ev_weather", "id", int64(d+1), bson.M{
 			"city": "福州", "weather_date": dt.Format("2006-01-02"), "weather": weathers[d],
 			"temperature": fmt.Sprintf("%d~%d℃", 12+d, 22+d), "wind": "东南风3级", "humidity": "70%",
-			"expire_at": dt.AddDate(1, 0, 0),
+			"expire_at": weatherExpireOrZero(dt.Format("2006-01-02")),
 		}); err != nil {
 			return err
 		}

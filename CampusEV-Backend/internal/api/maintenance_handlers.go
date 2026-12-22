@@ -124,7 +124,7 @@ func (a *API) MaintAppointment(w http.ResponseWriter, r *http.Request) {
 			if store.Has(planDoc, "maintenance_type") {
 				maintType = int(store.Int64(planDoc, "maintenance_type"))
 			}
-			planPrice = store.Float(planDoc, "price")
+			planPrice = biz.Yuan(planDoc, "price")
 			duration = store.Int64(planDoc, "duration")
 			totalPrice = planPrice
 		} else {
@@ -136,13 +136,13 @@ func (a *API) MaintAppointment(w http.ResponseWriter, r *http.Request) {
 		}
 		planSnap = bson.M{
 			"id": planID, "plan_name": planNameSnap, "maintenance_type": maintType,
-			"price": planPrice, "duration": duration,
+			"price": biz.YuanToFen(planPrice), "duration": duration,
 		}
 	}
 	id, err := a.DB.InsertAutoForUser("ev_maintenance_appointment", "id", uid, bson.M{
 		"appoint_no": no, "user_id": uid, "car_id": body.CarID, "station_id": stationID,
 		"station_name": flatStationName, "customer_name": body.CustomerName, "customer_phone": body.CustomerPhone,
-		"maintenance_time": mt, "status": 0, "total_price": totalPrice, "plan_id": docPlanID, "create_time": now,
+		"maintenance_time": mt, "status": 0, "total_price": biz.YuanToFen(totalPrice), "plan_id": docPlanID, "create_time": now,
 		"user": bson.M{
 			"user_id": uid, "nick_name": store.Str(user, "nick_name"), "phonenumber": store.Str(user, "phonenumber"),
 		},
@@ -181,7 +181,7 @@ func (a *API) MaintAppointmentList(w http.ResponseWriter, r *http.Request) {
 			"stationId": store.Int64(doc, "station_id"), "stationName": store.Str(doc, "station_name"),
 			"customerName": store.Str(doc, "customer_name"), "customerPhone": store.Str(doc, "customer_phone"),
 			"maintenanceTime": fmtDocTime(doc, "maintenance_time"), "status": status, "statusLabel": biz.MaintStatusLabel(status),
-			"totalPrice": store.Float(doc, "total_price"), "createTime": fmtDocTime(doc, "create_time"),
+			"totalPrice": biz.Yuan(doc, "total_price"), "createTime": fmtDocTime(doc, "create_time"),
 		})
 	}
 	response.OK(w, "", list)

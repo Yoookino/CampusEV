@@ -5,7 +5,9 @@ import (
 	"campus-ev/internal/timefmt"
 	"context"
 	"fmt"
+	"strings"
 	"time"
+	"unicode"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -34,7 +36,7 @@ func WalletBalance(db *store.DB, uid int64) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return store.SubFloat(doc, "wallet", "balance"), nil
+	return SubYuan(doc, "wallet", "balance"), nil
 }
 
 func EnsureWallet(db *store.DB, uid int64) error {
@@ -52,12 +54,21 @@ func EnsureWalletCtx(ctx context.Context, db *store.DB, uid int64) error {
 	if store.Sub(user, "wallet") != nil {
 		return nil
 	}
-	_, err = db.SetIfMissingCtx(ctx, "sys_user", bson.M{"user_id": uid}, "wallet", bson.M{"balance": 0.0, "updated_at": timefmt.Now()})
+	_, err = db.SetIfMissingCtx(ctx, "sys_user", bson.M{"user_id": uid}, "wallet", bson.M{"balance": int64(0), "updated_at": timefmt.Now()})
 	return err
 }
 
 func WalletRecharge(db *store.DB, uid int64, amount float64, channel string) (balance float64, txnNo string, err error) {
+	return WalletRechargeKeyed(db, uid, amount, channel, "")
+}
+
+// WalletRechargeKeyed 充值。idemHeader 为空时行为与原来相同；非空时同一键只入账一次。
+func WalletRechargeKeyed(db *store.DB, uid int64, amount float64, channel, idemHeader string) (balance float64, txnNo string, err error) {
 	amount = Round2(amount)
+	key, err := RechargeIdempotencyKey(uid, idemHeader)
+	if err != nil {
+		return 0, "", err
+	}
 	if err = EnsureWallet(db, uid); err != nil {
 		return
 	}
@@ -68,20 +79,64 @@ func WalletRecharge(db *store.DB, uid int64, amount float64, channel string) (ba
 	defer unlock()
 	err = db.WithTxn(func(ctx mongo.SessionContext) error {
 		var e error
-		balance, txnNo, e = WalletRechargeTx(ctx, db, uid, amount, channel)
+		balance, txnNo, e = WalletRechargeTxKeyed(ctx, db, uid, amount, channel, key)
 		return e
 	})
+	if err != nil && key != "" && store.IsDup(err) {
+		return confirmRechargeOutsideTxn(db, uid, amount, channel, key)
+	}
 	return
+}
+
+// RechargeIdempotencyKey 把头值收成流水幂等键。空值按未传处理。
+func RechargeIdempotencyKey(uid int64, header string) (string, error) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return "", nil
+	}
+	if len(header) < 1 || len(header) > 128 {
+		return "", fmt.Errorf("Idempotency-Key 无效")
+	}
+	for _, r := range header {
+		if r > unicode.MaxASCII || !unicode.IsPrint(r) {
+			return "", fmt.Errorf("Idempotency-Key 无效")
+		}
+	}
+	return fmt.Sprintf("RECHARGE:%d:%s", uid, header), nil
+}
+
+func confirmRechargeOutsideTxn(db *store.DB, uid int64, amount float64, channel, key string) (float64, string, error) {
+	txn, err := db.FindOne("ev_wallet_txn", bson.M{"idempotency_key": key})
+	if err != nil {
+		return 0, "", fmt.Errorf("充值失败")
+	}
+	if store.Int64(txn, "user_id") != uid {
+		return 0, "", fmt.Errorf("充值失败")
+	}
+	if Fen(txn, "amount") != YuanToFen(amount) || store.Str(txn, "channel") != channel {
+		return 0, "", fmt.Errorf("同一幂等键的金额或渠道不一致")
+	}
+	bal, err := WalletBalance(db, uid)
+	if err != nil {
+		return 0, "", err
+	}
+	return bal, store.Str(txn, "txn_no"), nil
 }
 
 // WalletRechargeTx 在调用方事务内增加余额并插入流水。不开启事务，也不获取 Redis 支付锁。
 func WalletRechargeTx(ctx context.Context, db *store.DB, uid int64, amount float64, channel string) (balance float64, txnNo string, err error) {
+	return WalletRechargeTxKeyed(ctx, db, uid, amount, channel, "")
+}
+
+// WalletRechargeTxKeyed 在调用方事务内充值。idemKey 非空时写入流水幂等键。
+func WalletRechargeTxKeyed(ctx context.Context, db *store.DB, uid int64, amount float64, channel, idemKey string) (balance float64, txnNo string, err error) {
 	amount = Round2(amount)
+	fen := YuanToFen(amount)
 	now := time.Now().In(time.Local)
 	var updated bson.M
 	err = db.C("sys_user").FindOneAndUpdate(ctx, bson.M{"user_id": uid},
 		bson.M{
-			"$inc": bson.M{"wallet.balance": amount},
+			"$inc": bson.M{"wallet.balance": fen},
 			"$set": bson.M{"wallet.updated_at": now},
 		},
 		options.FindOneAndUpdate().SetReturnDocument(options.After),
@@ -92,15 +147,8 @@ func WalletRechargeTx(ctx context.Context, db *store.DB, uid int64, amount float
 	if err = hitWalletFailpoint("after_balance"); err != nil {
 		return 0, "", err
 	}
-	rawAfter := store.SubFloat(updated, "wallet", "balance")
-	after := Round2(rawAfter)
-	before := Round2(after - amount)
-	if rawAfter != after {
-		if _, err = db.C("sys_user").UpdateOne(ctx, bson.M{"user_id": uid},
-			bson.M{"$set": bson.M{"wallet.balance": after}}); err != nil {
-			return 0, "", err
-		}
-	}
+	afterFen := SubFen(updated, "wallet", "balance")
+	beforeFen := afterFen - fen
 	if err = hitWalletFailpoint("after_round"); err != nil {
 		return 0, "", err
 	}
@@ -111,8 +159,12 @@ func WalletRechargeTx(ctx context.Context, db *store.DB, uid int64, amount float
 	}
 	txn := bson.M{
 		"_id": id, "id": id, "txn_no": txnNo, "user_id": uid, "txn_type": 1,
-		"amount": amount, "balance_before": before, "balance_after": after,
+		"amount": fen, "balance_before": beforeFen, "balance_after": afterFen,
 		"channel": channel, "ref_type": "", "remark": "余额充值", "create_time": now,
+	}
+	if idemKey != "" {
+		txn["idempotency_key"] = idemKey
+		txn["ref_type"] = "RECHARGE"
 	}
 	if err = db.InsertForUserCtx(ctx, "ev_wallet_txn", uid, txn); err != nil {
 		return 0, "", err
@@ -120,7 +172,7 @@ func WalletRechargeTx(ctx context.Context, db *store.DB, uid int64, amount float
 	if err = hitWalletFailpoint("after_txn"); err != nil {
 		return 0, "", err
 	}
-	return after, txnNo, nil
+	return FenToYuan(afterFen), txnNo, nil
 }
 
 func WalletDeduct(db *store.DB, uid int64, amount float64, refType string, refID int64, remark string) error {
@@ -141,12 +193,13 @@ func WalletDeduct(db *store.DB, uid int64, amount float64, refType string, refID
 // WalletDeductTx 在调用方事务内条件扣减余额并插入流水。不开启事务，也不获取 Redis 支付锁。
 func WalletDeductTx(ctx context.Context, db *store.DB, uid int64, amount float64, refType string, refID int64, remark string) error {
 	amount = Round2(amount)
+	fen := YuanToFen(amount)
 	now := time.Now().In(time.Local)
 	var updated bson.M
 	err := db.C("sys_user").FindOneAndUpdate(ctx,
-		bson.M{"user_id": uid, "wallet.balance": bson.M{"$gte": amount}},
+		bson.M{"user_id": uid, "wallet.balance": bson.M{"$gte": fen}},
 		bson.M{
-			"$inc": bson.M{"wallet.balance": -amount},
+			"$inc": bson.M{"wallet.balance": -fen},
 			"$set": bson.M{"wallet.updated_at": now},
 		},
 		options.FindOneAndUpdate().SetReturnDocument(options.After),
@@ -160,15 +213,8 @@ func WalletDeductTx(ctx context.Context, db *store.DB, uid int64, amount float64
 	if err = hitWalletFailpoint("after_balance"); err != nil {
 		return err
 	}
-	rawAfter := store.SubFloat(updated, "wallet", "balance")
-	after := Round2(rawAfter)
-	before := Round2(after + amount)
-	if rawAfter != after {
-		if _, err = db.C("sys_user").UpdateOne(ctx, bson.M{"user_id": uid},
-			bson.M{"$set": bson.M{"wallet.balance": after}}); err != nil {
-			return err
-		}
-	}
+	afterFen := SubFen(updated, "wallet", "balance")
+	beforeFen := afterFen + fen
 	if err = hitWalletFailpoint("after_round"); err != nil {
 		return err
 	}
@@ -179,7 +225,7 @@ func WalletDeductTx(ctx context.Context, db *store.DB, uid int64, amount float64
 	}
 	txn := bson.M{
 		"_id": id, "id": id, "txn_no": txnNo, "user_id": uid, "txn_type": 2,
-		"amount": -amount, "balance_before": before, "balance_after": after,
+		"amount": -fen, "balance_before": beforeFen, "balance_after": afterFen,
 		"channel": "SYSTEM", "ref_type": refType, "ref_id": refID, "remark": remark, "create_time": now,
 	}
 	if err = db.InsertForUserCtx(ctx, "ev_wallet_txn", uid, txn); err != nil {
@@ -189,22 +235,80 @@ func WalletDeductTx(ctx context.Context, db *store.DB, uid int64, amount float64
 }
 
 func WalletTotals(db *store.DB, uid int64) (totalRecharge, totalSpend float64, err error) {
-	docs, err := db.Find("ev_wallet_txn", bson.M{"user_id": uid}, nil, 0, 0)
+	rows, err := db.Aggregate("ev_wallet_txn", mongo.Pipeline{
+		{{Key: "$match", Value: bson.M{"user_id": uid}}},
+		{{Key: "$group", Value: bson.M{
+			"_id": nil,
+			"recharge": bson.M{"$sum": bson.M{"$cond": bson.A{
+				bson.M{"$eq": bson.A{"$txn_type", 1}}, "$amount", 0,
+			}}},
+			"spend": bson.M{"$sum": bson.M{"$cond": bson.A{
+				bson.M{"$eq": bson.A{"$txn_type", 2}},
+				bson.M{"$cond": bson.A{bson.M{"$lt": bson.A{"$amount", 0}}, bson.M{"$multiply": bson.A{"$amount", -1}}, "$amount"}},
+				0,
+			}}},
+		}}},
+	})
 	if err != nil {
 		return 0, 0, err
 	}
-	for _, doc := range docs {
-		amt := store.Float(doc, "amount")
-		switch store.Int64(doc, "txn_type") {
-		case 1:
-			totalRecharge += amt
-		case 2:
-			if amt < 0 {
-				totalSpend += -amt
-			} else {
-				totalSpend += amt
-			}
-		}
+	if len(rows) == 0 {
+		return 0, 0, nil
 	}
-	return Round2(totalRecharge), Round2(totalSpend), nil
+	return FenToYuan(AggFen(rows[0], "recharge")), FenToYuan(AggFen(rows[0], "spend")), nil
+}
+
+// WalletAdjustTx 管理员调账。amountYuan 为正充值、为负扣减。金额按整数分写入。
+func WalletAdjustTx(ctx context.Context, db *store.DB, uid int64, amountYuan float64, remark string) error {
+	amountYuan = Round2(amountYuan)
+	fen := YuanToFen(amountYuan)
+	if fen == 0 {
+		return fmt.Errorf("调整金额无效")
+	}
+	now := time.Now().In(time.Local)
+	if err := EnsureWalletCtx(ctx, db, uid); err != nil {
+		return err
+	}
+	if err := hitWalletFailpoint("after_init"); err != nil {
+		return err
+	}
+	filter := bson.M{"user_id": uid}
+	if fen < 0 {
+		filter["wallet.balance"] = bson.M{"$gte": -fen}
+	}
+	var afterDoc bson.M
+	err := db.C("sys_user").FindOneAndUpdate(ctx, filter,
+		bson.M{
+			"$inc": bson.M{"wallet.balance": fen},
+			"$set": bson.M{"wallet.updated_at": now},
+		},
+		options.FindOneAndUpdate().SetReturnDocument(options.After),
+	).Decode(&afterDoc)
+	if err == mongo.ErrNoDocuments {
+		if fen < 0 {
+			return fmt.Errorf("余额不足，无法扣减")
+		}
+		return fmt.Errorf("用户不存在")
+	}
+	if err != nil {
+		return err
+	}
+	if err = hitWalletFailpoint("after_balance"); err != nil {
+		return err
+	}
+	afterFen := SubFen(afterDoc, "wallet", "balance")
+	beforeFen := afterFen - fen
+	id, err := db.NextID("ev_wallet_txn")
+	if err != nil {
+		return err
+	}
+	txn := bson.M{
+		"_id": id, "id": id, "txn_no": fmt.Sprintf("WA%d", now.UnixNano()), "user_id": uid, "txn_type": 4,
+		"amount": fen, "balance_before": beforeFen, "balance_after": afterFen, "channel": "ADMIN",
+		"remark": remark, "create_time": now,
+	}
+	if err = db.InsertForUserCtx(ctx, "ev_wallet_txn", uid, txn); err != nil {
+		return err
+	}
+	return hitWalletFailpoint("after_txn")
 }

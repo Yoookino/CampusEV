@@ -38,7 +38,7 @@ func (a *API) WalletTransactions(w http.ResponseWriter, r *http.Request) {
 		ch := store.Str(doc, "channel")
 		list = append(list, map[string]any{
 			"id": store.Int64(doc, "id"), "txnNo": store.Str(doc, "txn_no"), "txnType": tt, "txnTypeLabel": labels.WalletTxnType(tt),
-			"amount": store.Float(doc, "amount"), "balanceBefore": store.Float(doc, "balance_before"), "balanceAfter": store.Float(doc, "balance_after"),
+			"amount": biz.Yuan(doc, "amount"), "balanceBefore": biz.Yuan(doc, "balance_before"), "balanceAfter": biz.Yuan(doc, "balance_after"),
 			"channel": ch, "channelLabel": labels.WalletChannel(ch),
 			"remark": store.Str(doc, "remark"), "createTime": fmtDocTime(doc, "create_time"),
 		})
@@ -68,10 +68,11 @@ func (a *API) WalletRecharge(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "支付渠道无效")
 		return
 	}
-	bal, txnNo, err := biz.WalletRecharge(a.DB, uid, body.Amount, ch)
+	bal, txnNo, err := biz.WalletRechargeKeyed(a.DB, uid, body.Amount, ch, r.Header.Get("Idempotency-Key"))
 	if err != nil {
 		msg := "充值失败"
-		if err.Error() == "支付处理中，请勿重复提交" {
+		switch err.Error() {
+		case "支付处理中，请勿重复提交", "Idempotency-Key 无效", "同一幂等键的金额或渠道不一致":
 			msg = err.Error()
 		}
 		response.BizErr(w, msg)

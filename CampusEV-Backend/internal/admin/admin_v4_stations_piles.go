@@ -44,7 +44,7 @@ func (a *Admin) StationsList(w http.ResponseWriter, r *http.Request) {
 				h(strconv.FormatInt(id, 10)), h(ds(doc, "station_name")), h(ds(doc, "address")),
 				h(campusName),
 				h(fmt.Sprintf("%.6f", df(doc, "longitude"))), h(fmt.Sprintf("%.6f", df(doc, "latitude"))),
-				h(fmt.Sprintf("%.2f", df(doc, "electricity_price"))), h(stLabel),
+				h(biz.PriceText(doc["electricity_price"])), h(stLabel),
 				h(strconv.FormatInt(int64(len(store.SubList(doc, "piles"))), 10)),
 			},
 			Actions: template.HTML(acts),
@@ -67,7 +67,7 @@ func (a *Admin) StationForm(w http.ResponseWriter, r *http.Request) {
 			vals["campus_id"] = strconv.FormatInt(di(doc, "campus_id"), 10)
 			vals["longitude"] = fmt.Sprintf("%f", df(doc, "longitude"))
 			vals["latitude"] = fmt.Sprintf("%f", df(doc, "latitude"))
-			vals["electricity_price"] = fmt.Sprintf("%.2f", df(doc, "electricity_price"))
+			vals["electricity_price"] = biz.PriceText(doc["electricity_price"])
 			vals["pic_path"] = ds(doc, "pic_path")
 			vals["status"] = ds(doc, "status")
 			if vals["status"] == "" {
@@ -108,10 +108,19 @@ func (a *Admin) StationSave(w http.ResponseWriter, r *http.Request) {
 		status = "0"
 	}
 	campusID := int64(formInt(r.FormValue("campus_id"), 1))
+	priceText := strings.TrimSpace(r.FormValue("electricity_price"))
+	if priceText == "" {
+		priceText = "1.2"
+	}
+	priceDec, errPrice := biz.DecimalFromText(priceText)
+	if errPrice != nil {
+		redirectList(w, r, "/admin/stations", "保存失败：电价无效", false)
+		return
+	}
 	doc := bson.M{
 		"station_name": name, "address": r.FormValue("address"), "campus_id": campusID,
 		"longitude": formFloat(r.FormValue("longitude"), 119.447887), "latitude": formFloat(r.FormValue("latitude"), 26.005046),
-		"electricity_price": formFloat(r.FormValue("electricity_price"), 1.2), "pic_path": r.FormValue("pic_path"), "status": status,
+		"electricity_price": priceDec, "pic_path": r.FormValue("pic_path"), "status": status,
 		"campus": bson.M{"id": campusID, "name": a.nameOf("ev_campus", "id", campusID, "name")},
 	}
 	var err error
