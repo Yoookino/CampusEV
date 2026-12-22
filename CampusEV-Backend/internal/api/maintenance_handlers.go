@@ -61,7 +61,11 @@ func (a *API) MaintAppointment(w http.ResponseWriter, r *http.Request) {
 	}
 	now := timefmt.Now()
 	no := fmt.Sprintf("MA%d", time.Now().UnixNano())
-	mt, _ := timefmt.ParseLocal(body.MaintenanceTime)
+	mt, err := biz.ParseMaintTime(body.MaintenanceTime)
+	if err != nil {
+		response.BizErr(w, "预约时间无效")
+		return
+	}
 	planID, price, planName := biz.ResolveMaintPlan(a.DB, body.MaintenanceServiceStationID, body.PlanID, body.Type)
 	user, _ := a.one("sys_user", bson.M{"user_id": uid})
 	carDoc, _ := a.one("ev_vehicle", bson.M{"car_id": body.CarID})

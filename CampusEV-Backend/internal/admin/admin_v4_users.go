@@ -3,6 +3,7 @@ package admin
 import (
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
+	"context"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -184,34 +186,114 @@ func (a *Admin) UserSave(w http.ResponseWriter, r *http.Request) {
 	redirectList(w, r, "/admin/users", "保存成功", true)
 }
 
+func userRefChecks() []store.RefRule {
+	out := make([]store.RefRule, 0, len(store.RefRules))
+	for _, rule := range store.RefRules {
+		if rule.Parent == "sys_user" {
+			out = append(out, rule)
+		}
+	}
+	return out
+}
+
+func (a *Admin) userHasBlockingRefs(ctx context.Context, uid int64) (blocked bool, err error) {
+	n, err := a.DB.CountCtx(ctx, "ev_ride_order", bson.M{"user_id": uid, "status": bson.M{"$in": []int{1, 2}}})
+	if err != nil {
+		return false, err
+	}
+	if n > 0 {
+		return true, nil
+	}
+	n, err = a.DB.CountCtx(ctx, "ev_charging_order", bson.M{"user_id": uid, "order_type": bson.M{"$in": []int{1, 2}}})
+	if err != nil {
+		return false, err
+	}
+	if n > 0 {
+		return true, nil
+	}
+	for _, rule := range userRefChecks() {
+		n, err = a.DB.CountCtx(ctx, rule.Coll, bson.M{rule.Field: uid})
+		if err != nil {
+			return false, err
+		}
+		if n > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (a *Admin) UserDelete(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.require(w, r); !ok {
 		return
 	}
 	_ = r.ParseForm()
 	uid := id64(r.FormValue("id"))
-	if a.count("ev_ride_order", bson.M{"user_id": uid, "status": bson.M{"$in": []int{1, 2}}}) > 0 {
-		redirectList(w, r, "/admin/users", "该用户存在进行中骑行/待支付订单，无法删除", false)
+	user := a.one("sys_user", bson.M{"user_id": uid})
+	if user == nil {
+		redirectList(w, r, "/admin/users", "记录不存在", false)
 		return
 	}
-	if a.count("ev_charging_order", bson.M{"user_id": uid, "order_type": bson.M{"$in": []int{1, 2}}}) > 0 {
-		redirectList(w, r, "/admin/users", "该用户存在进行中充电订单，无法删除", false)
-		return
-	}
-	phone := a.phoneOf(uid)
-	_, _ = a.DB.DeleteMany("ev_wallet_txn", bson.M{"user_id": uid})
-	_, _ = a.DB.DeleteMany("ev_credit_log", bson.M{"user_id": uid})
-	if phone != "" {
-		_, _ = a.DB.DeleteMany("ev_sms_code", bson.M{"phone": phone})
-	}
-	n, err := a.DB.DeleteOne("sys_user", bson.M{"user_id": uid})
+	blocked, err := a.userHasBlockingRefs(a.DB.Ctx(), uid)
 	if err != nil {
 		redirectList(w, r, "/admin/users", "删除失败："+err.Error(), false)
 		return
 	}
-	if n == 0 {
-		redirectList(w, r, "/admin/users", "记录不存在", false)
+	if blocked {
+		msg := "该用户仍有关联记录，无法删除"
+		if n, e := a.DB.CountCtx(a.DB.Ctx(), "ev_ride_order", bson.M{"user_id": uid, "status": bson.M{"$in": []int{1, 2}}}); e == nil && n > 0 {
+			msg = "该用户存在进行中骑行/待支付订单，无法删除"
+		} else if n, e := a.DB.CountCtx(a.DB.Ctx(), "ev_charging_order", bson.M{"user_id": uid, "order_type": bson.M{"$in": []int{1, 2}}}); e == nil && n > 0 {
+			msg = "该用户存在进行中充电订单，无法删除"
+		}
+		redirectList(w, r, "/admin/users", msg, false)
 		return
+	}
+	phone := store.Str(user, "phonenumber")
+	if phone == "" {
+		phone = a.phoneOf(uid)
+	}
+	err = a.DB.WithTxn(func(ctx mongo.SessionContext) error {
+		if _, err := a.DB.SetCtx(ctx, "sys_user", bson.M{"user_id": uid}, bson.M{"_delete_guard": timefmt.Now()}); err != nil {
+			return err
+		}
+		if err := hitAdminFailpoint("after_user_guard"); err != nil {
+			return err
+		}
+		blocked, err := a.userHasBlockingRefs(ctx, uid)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			return fmt.Errorf("该用户仍有关联记录，无法删除")
+		}
+		n, err := a.DB.DeleteOneCtx(ctx, "sys_user", bson.M{"user_id": uid})
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("记录不存在")
+		}
+		return hitAdminFailpoint("after_user_delete")
+	})
+	if err != nil {
+		redirectList(w, r, "/admin/users", "删除失败："+err.Error(), false)
+		return
+	}
+	if _, err := a.DB.CountCtx(a.DB.Ctx(), "sys_user", bson.M{"user_id": uid}); err == nil {
+		if left := a.one("sys_user", bson.M{"user_id": uid}); left != nil {
+			redirectList(w, r, "/admin/users", "删除失败：记录仍在", false)
+			return
+		}
+	}
+	blocked, err = a.userHasBlockingRefs(a.DB.Ctx(), uid)
+	if err != nil || blocked {
+		_, _ = a.DB.C("sys_user").InsertOne(a.DB.Ctx(), user)
+		redirectList(w, r, "/admin/users", "该用户仍有关联记录，无法删除", false)
+		return
+	}
+	if phone != "" {
+		_, _ = a.DB.DeleteMany("ev_sms_code", bson.M{"phone": phone})
 	}
 	redirectList(w, r, "/admin/users", "已删除", true)
 }

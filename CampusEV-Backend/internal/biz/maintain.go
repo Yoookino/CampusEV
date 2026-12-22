@@ -4,6 +4,7 @@ import (
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"fmt"
+	"time"
 
 	"go.mongodb.org/mongo-driver/bson"
 )
@@ -94,12 +95,32 @@ func AdvanceMaint(db *store.DB, uid, appointID int64, toStatus int, admin bool) 
 	if toStatus == 4 && status != 0 && status != 1 {
 		return fmt.Errorf("当前状态不可取消")
 	}
-	_, err = db.Set("ev_maintenance_appointment", bson.M{"id": appointID}, bson.M{"status": toStatus})
+	n, err := db.Set("ev_maintenance_appointment", bson.M{"id": appointID, "status": status}, bson.M{"status": toStatus})
 	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("状态已变化")
+	}
+	if err := hitGroup5Failpoint("after_maint_advance"); err != nil {
 		return err
 	}
 	SyncVehicleOpsStatus(db, store.Int64(doc, "car_id"))
 	return nil
+}
+
+// ParseMaintTime 解析预约时间。空值或无法解析时返回错误，不写入零值时间。
+func ParseMaintTime(s string) (time.Time, error) {
+	if s == "" {
+		return time.Time{}, fmt.Errorf("预约时间无效")
+	}
+	layouts := []string{"2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02T15:04", "2006-01-02"}
+	for _, layout := range layouts {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("预约时间无效")
 }
 
 func PayMaint(db *store.DB, uid, appointID int64) (map[string]any, error) {

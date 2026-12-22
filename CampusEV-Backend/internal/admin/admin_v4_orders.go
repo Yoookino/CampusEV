@@ -98,10 +98,12 @@ func (a *Admin) chargingOrderFormFields(id int) []FormField {
 			vals["payment_time"] = dtDoc(doc, "payment_time")
 			vals["cancel_time"] = dtDoc(doc, "cancel_time")
 			vals["id"] = strconv.Itoa(id)
+			vals["old_order_type"] = strconv.FormatInt(di(doc, "order_type"), 10)
 		}
 	}
 	return []FormField{
 		ffHidden("id", vals["id"]),
+		ffHidden("old_order_type", vals["old_order_type"]),
 		ff("order_no", "订单号(空则自动生成)", vals["order_no"], "text", nil),
 		ffSelect("user_id", "用户", vals["user_id"], a.selectUsers()),
 		ffSelect("car_id", "车辆", vals["car_id"], a.selectVehicles()),
@@ -197,17 +199,49 @@ func (a *Admin) ChargingOrderSave(w http.ResponseWriter, r *http.Request) {
 		"begin_time":     formTime(r.FormValue("begin_time")), "end_time": formTime(r.FormValue("end_time")),
 		"payment_time": formTime(r.FormValue("payment_time")), "cancel_time": formTime(r.FormValue("cancel_time")),
 		"cancel_reason": r.FormValue("cancel_reason"),
-		"user":          a.userSnap(uid),
-		"car":           a.carSnap(carID, true),
-		"station":       a.stationSnap(stationID),
-		"pile":          a.pileSnap(pileID),
 	}
 	var err error
 	if id == "" {
+		doc["user"] = a.userSnap(uid)
+		doc["car"] = a.carSnap(carID, true)
+		doc["station"] = a.stationSnap(stationID)
+		doc["pile"] = a.pileSnap(pileID)
 		doc["create_time"] = timefmt.Now()
 		_, err = a.DB.InsertAuto("ev_charging_order", "order_id", doc)
 	} else {
-		_, err = a.DB.Set("ev_charging_order", bson.M{"order_id": id64(id)}, doc)
+		old := a.one("ev_charging_order", bson.M{"order_id": id64(id)})
+		if old == nil {
+			redirectList(w, r, "/admin/charging-orders", "保存失败：订单不存在", false)
+			return
+		}
+		if r.FormValue("old_order_type") == "" {
+			redirectList(w, r, "/admin/charging-orders", "保存失败：缺少打开时的状态", false)
+			return
+		}
+		oldType := formInt(r.FormValue("old_order_type"), -1)
+		if di(old, "user_id") != uid {
+			doc["user"] = a.userSnap(uid)
+		}
+		if di(old, "car_id") != carID {
+			doc["car"] = a.carSnap(carID, true)
+		}
+		if di(old, "station_id") != stationID {
+			doc["station"] = a.stationSnap(stationID)
+		}
+		if di(old, "pile_id") != pileID {
+			doc["pile"] = a.pileSnap(pileID)
+		}
+		n, setErr := a.DB.Set("ev_charging_order", bson.M{"order_id": id64(id), "order_type": oldType}, doc)
+		if setErr != nil {
+			redirectList(w, r, "/admin/charging-orders", "保存失败："+setErr.Error(), false)
+			return
+		}
+		if n == 0 {
+			redirectList(w, r, "/admin/charging-orders", "保存失败：状态已变化", false)
+			return
+		}
+		redirectList(w, r, "/admin/charging-orders", "保存成功", true)
+		return
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/charging-orders", "保存失败："+err.Error(), false)
@@ -321,10 +355,12 @@ func (a *Admin) rideOrderFormFields(id int) []FormField {
 			vals["payment_time"] = dtDoc(doc, "payment_time")
 			vals["cancel_time"] = dtDoc(doc, "cancel_time")
 			vals["id"] = strconv.Itoa(id)
+			vals["old_status"] = strconv.FormatInt(di(doc, "status"), 10)
 		}
 	}
 	return []FormField{
 		ffHidden("id", vals["id"]),
+		ffHidden("old_status", vals["old_status"]),
 		ff("ride_no", "订单号(空则自动)", vals["ride_no"], "text", nil),
 		ffSelect("user_id", "用户", vals["user_id"], a.selectUsers()),
 		ffSelect("car_id", "车辆", vals["car_id"], a.selectVehicles()),
@@ -410,26 +446,65 @@ func (a *Admin) RideOrderSave(w http.ResponseWriter, r *http.Request) {
 	if es := formInt64(r.FormValue("end_station_id")); es.Valid && es.Int64 > 0 {
 		endSnap = a.stationBriefSnap(es.Int64)
 	}
+	startID := formNull(r.FormValue("start_station_id"))
+	endID := formNull(r.FormValue("end_station_id"))
 	doc := bson.M{
 		"ride_no": rideNo, "user_id": uid, "car_id": carID,
-		"campus_id": campusID, "start_station_id": formNull(r.FormValue("start_station_id")),
-		"end_station_id": formNull(r.FormValue("end_station_id")),
+		"campus_id": campusID, "start_station_id": startID,
+		"end_station_id": endID,
 		"start_time":     formTime(r.FormValue("start_time")), "end_time": formTime(r.FormValue("end_time")),
 		"duration_min": formFloat(r.FormValue("duration_min"), 0), "distance_km": formFloat(r.FormValue("distance_km"), 0),
 		"amount": formFloat(r.FormValue("amount"), 0), "status": formInt(r.FormValue("status"), 1),
 		"fee_mode": r.FormValue("fee_mode"), "payment_method": r.FormValue("payment_method"),
 		"payment_time": formTime(r.FormValue("payment_time")), "user_pass_id": formNull(r.FormValue("user_pass_id")),
 		"cancel_time": formTime(r.FormValue("cancel_time")), "cancel_reason": r.FormValue("cancel_reason"),
-		"user": a.userSnap(uid), "car": a.carSnap(carID, false),
-		"campus":        bson.M{"id": campusID, "name": campusName},
-		"start_station": startSnap, "end_station": endSnap,
 	}
 	var err error
 	if id == "" {
+		doc["user"] = a.userSnap(uid)
+		doc["car"] = a.carSnap(carID, false)
+		doc["campus"] = bson.M{"id": campusID, "name": campusName}
+		doc["start_station"] = startSnap
+		doc["end_station"] = endSnap
 		doc["create_time"] = timefmt.Now()
 		_, err = a.DB.InsertAuto("ev_ride_order", "ride_id", doc)
 	} else {
-		_, err = a.DB.Set("ev_ride_order", bson.M{"ride_id": id64(id)}, doc)
+		old := a.one("ev_ride_order", bson.M{"ride_id": id64(id)})
+		if old == nil {
+			redirectList(w, r, "/admin/ride-orders", "保存失败：订单不存在", false)
+			return
+		}
+		if r.FormValue("old_status") == "" {
+			redirectList(w, r, "/admin/ride-orders", "保存失败：缺少打开时的状态", false)
+			return
+		}
+		oldStatus := formInt(r.FormValue("old_status"), -1)
+		if di(old, "user_id") != uid {
+			doc["user"] = a.userSnap(uid)
+		}
+		if di(old, "car_id") != carID {
+			doc["car"] = a.carSnap(carID, false)
+		}
+		if di(old, "campus_id") != campusID {
+			doc["campus"] = bson.M{"id": campusID, "name": campusName}
+		}
+		if store.Int64(old, "start_station_id") != formInt64(r.FormValue("start_station_id")).Int64 {
+			doc["start_station"] = startSnap
+		}
+		if store.Int64(old, "end_station_id") != formInt64(r.FormValue("end_station_id")).Int64 {
+			doc["end_station"] = endSnap
+		}
+		n, setErr := a.DB.Set("ev_ride_order", bson.M{"ride_id": id64(id), "status": oldStatus}, doc)
+		if setErr != nil {
+			redirectList(w, r, "/admin/ride-orders", "保存失败："+setErr.Error(), false)
+			return
+		}
+		if n == 0 {
+			redirectList(w, r, "/admin/ride-orders", "保存失败：状态已变化", false)
+			return
+		}
+		redirectList(w, r, "/admin/ride-orders", "保存成功", true)
+		return
 	}
 	if err != nil {
 		redirectList(w, r, "/admin/ride-orders", "保存失败："+err.Error(), false)

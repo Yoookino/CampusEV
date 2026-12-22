@@ -100,10 +100,12 @@ func (a *API) RealnameSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if a.count("sys_user", bson.M{
-		"user_id": bson.M{"$ne": uid}, "realname.status": bson.M{"$ne": 2},
-		"$or": []bson.M{{"realname.id_number": body.IDNumber}, {"realname.student_no": body.StudentNo}},
-	}) > 0 {
+	occupied, err := biz.RealnameOccupied(a.DB, uid, body.IDNumber, body.StudentNo)
+	if err != nil {
+		response.BizErr(w, "提交失败")
+		return
+	}
+	if occupied {
 		response.BizErr(w, "该证件或学号已被其他账号绑定")
 		return
 	}
@@ -128,7 +130,12 @@ func (a *API) RealnameSubmit(w http.ResponseWriter, r *http.Request) {
 		"status": 0, "reject_reason": "", "reviewer": "", "reviewed_at": nil,
 		"create_time": createTime, "update_time": now,
 	}
-	if _, err := a.DB.Set("sys_user", bson.M{"user_id": uid}, bson.M{"realname": subdoc}); err != nil {
+	resubmit := has && store.Int64(existing, "status") == 2
+	if err := biz.SubmitRealname(a.DB, uid, subdoc, resubmit); err != nil {
+		if err.Error() == "该证件或学号已被其他账号绑定" {
+			response.BizErr(w, err.Error())
+			return
+		}
 		response.BizErr(w, "提交失败")
 		return
 	}
@@ -218,7 +225,11 @@ func (a *API) LicenseSubmit(w http.ResponseWriter, r *http.Request) {
 		"reject_reason": "", "reviewer": "", "reviewed_at": nil,
 		"create_time": now, "update_time": now,
 	}
-	if _, err := a.DB.Set("sys_user", bson.M{"user_id": uid}, bson.M{"driver_license": subdoc}); err != nil {
+	if err := biz.SubmitLicense(a.DB, uid, subdoc); err != nil {
+		if err.Error() == "审核中，请稍候" {
+			response.BizErr(w, err.Error())
+			return
+		}
 		response.BizErr(w, "提交失败")
 		return
 	}

@@ -29,7 +29,7 @@ func ProcessPendingAutoReviews(db *store.DB, uid int64) {
 	if err == nil {
 		if rn := store.Sub(user, "realname"); rn != nil && store.Int64(rn, "status") == 0 {
 			if ct, ok := store.TimeVal(rn, "create_time"); ok && now.Sub(ct) >= 10*time.Second {
-				_, _ = db.Set("sys_user", bson.M{"user_id": uid}, bson.M{
+				_, _ = db.Set("sys_user", bson.M{"user_id": uid, "realname.id": store.Int64(rn, "id"), "realname.status": 0}, bson.M{
 					"realname.status": 1, "realname.reviewer": "自动审核", "realname.reviewed_at": now, "realname.update_time": now,
 				})
 			}
@@ -39,15 +39,17 @@ func ProcessPendingAutoReviews(db *store.DB, uid int64) {
 			status := store.Int64(dl, "status")
 			if status == 0 {
 				if ct, ok := store.TimeVal(dl, "create_time"); ok && now.Sub(ct) >= 10*time.Second {
-					status = 1
-					_, _ = db.Set("sys_user", bson.M{"user_id": uid}, bson.M{
+					n, _ := db.Set("sys_user", bson.M{"user_id": uid, "driver_license.id": store.Int64(dl, "id"), "driver_license.status": 0}, bson.M{
 						"driver_license.status": 1, "driver_license.reviewer": "自动审核", "driver_license.reviewed_at": now, "driver_license.update_time": now,
 					})
+					if n > 0 {
+						status = 1
+					}
 				}
 			}
 			if status == 1 {
 				if until, ok := store.TimeVal(dl, "valid_until"); ok && until.Before(today) {
-					_, _ = db.Set("sys_user", bson.M{"user_id": uid}, bson.M{
+					_, _ = db.Set("sys_user", bson.M{"user_id": uid, "driver_license.id": store.Int64(dl, "id"), "driver_license.status": 1}, bson.M{
 						"driver_license.status": 3, "driver_license.update_time": now,
 					})
 				}

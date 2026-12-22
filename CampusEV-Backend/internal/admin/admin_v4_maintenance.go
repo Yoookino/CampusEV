@@ -151,11 +151,20 @@ func (a *Admin) MaintAppointSave(w http.ResponseWriter, r *http.Request) {
 		planSnap = a.maintPlanSnap(pid.Int64)
 		planID = pid.Int64
 	}
+	mt := formTime(r.FormValue("maintenance_time"))
+	if raw := strings.TrimSpace(r.FormValue("maintenance_time")); raw != "" && mt == nil {
+		redirectList(w, r, "/admin/maintenance", "保存失败：预约时间无效", false)
+		return
+	}
+	if r.FormValue("id") == "" && mt == nil {
+		redirectList(w, r, "/admin/maintenance", "保存失败：预约时间无效", false)
+		return
+	}
 	doc := bson.M{
 		"appoint_no": no, "user_id": uid, "car_id": carID,
 		"station_id": stationID, "station_name": flatStationName,
 		"customer_name": r.FormValue("customer_name"), "customer_phone": r.FormValue("customer_phone"),
-		"maintenance_time": formTime(r.FormValue("maintenance_time")), "status": formInt(r.FormValue("status"), 0),
+		"maintenance_time": mt, "status": formInt(r.FormValue("status"), 0),
 		"total_price": formFloat(r.FormValue("total_price"), 0),
 		"user":        a.userSnap(uid), "car": a.carBriefSnap(carID),
 		"station": stationSnap, "plan": planSnap,
@@ -200,9 +209,19 @@ func (a *Admin) MaintStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, err := a.DB.Set("ev_maintenance_appointment", bson.M{"id": id64(r.FormValue("id"))}, bson.M{"status": formInt(r.FormValue("status"), 0)})
+	id := id64(r.FormValue("id"))
+	doc := a.one("ev_maintenance_appointment", bson.M{"id": id})
+	if doc == nil {
+		redirectList(w, r, "/admin/maintenance", "记录不存在", false)
+		return
+	}
+	n, err := a.DB.Set("ev_maintenance_appointment", bson.M{"id": id, "status": di(doc, "status")}, bson.M{"status": formInt(r.FormValue("status"), 0)})
 	if err != nil {
 		redirectList(w, r, "/admin/maintenance", "更新失败", false)
+		return
+	}
+	if n == 0 {
+		redirectList(w, r, "/admin/maintenance", "状态已变化", false)
 		return
 	}
 	if doc := a.one("ev_maintenance_appointment", bson.M{"id": id64(r.FormValue("id"))}); doc != nil {
