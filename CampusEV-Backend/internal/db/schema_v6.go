@@ -49,7 +49,32 @@ func EnsureDocModelV6(db *store.DB) error {
 			return err
 		}
 	}
+	n, err := countV6Anomalies(db)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return fmt.Errorf("V6 迁移仍有 %d 条异常，未标记完成", n)
+	}
 	return writeFlag(db, "doc_model_v6", "1")
+}
+
+func countV6Anomalies(db *store.DB) (int64, error) {
+	names, err := db.MDB.ListCollectionNames(db.Ctx(), bson.M{"name": "ev_migrate_anomaly"})
+	if err != nil {
+		return 0, err
+	}
+	if len(names) == 0 {
+		return 0, nil
+	}
+	return db.Count("ev_migrate_anomaly", bson.M{"version": "v6_schema"})
+}
+
+func recordV6Anomaly(db *store.DB, docID any, message string) error {
+	_, err := db.C("ev_migrate_anomaly").InsertOne(db.Ctx(), bson.M{
+		"version": "v6_schema", "doc_id": docID, "message": message, "create_time": time.Now().UTC(),
+	})
+	return err
 }
 
 func ensureSpeedPeriodsDoc(db *store.DB) error {
@@ -105,6 +130,14 @@ func migrateUserEmbedsV6(db *store.DB) error {
 			if uid == 0 {
 				uid = store.Int64(d, "_id")
 			}
+			n, err := db.Count("sys_user", bson.M{"user_id": uid})
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				_ = recordV6Anomaly(db, d["_id"], fmt.Sprintf("旧钱包找不到用户 user_id=%d", uid))
+				return fmt.Errorf("旧钱包找不到用户 user_id=%d，停止迁移", uid)
+			}
 			sub := pickFields(d, "balance", "updated_at")
 			if _, ok := sub["balance"]; !ok {
 				sub["balance"] = 0.0
@@ -140,6 +173,20 @@ func migrateUserEmbedsV6(db *store.DB) error {
 	if docs, err := db.Find("ev_realname", bson.M{}, bson.D{{Key: "id", Value: 1}}, 0, 0); err != nil {
 		return err
 	} else {
+		byUser := map[int64]int{}
+		for _, d := range docs {
+			uid := store.Int64(d, "user_id")
+			if uid == 0 {
+				continue
+			}
+			byUser[uid]++
+		}
+		for uid, n := range byUser {
+			if n > 1 {
+				_ = recordV6Anomaly(db, uid, fmt.Sprintf("同一用户多条旧实名 user_id=%d count=%d", uid, n))
+				return fmt.Errorf("同一用户多条旧实名 user_id=%d，停止迁移", uid)
+			}
+		}
 		for _, d := range docs {
 			uid := store.Int64(d, "user_id")
 			if uid == 0 {
@@ -240,6 +287,9 @@ func migratePilesToStationsV6(db *store.DB) error {
 			"voltage", "rate", "capacity", "addr", "franchisees", "license_tag", "create_time"))
 	}
 	for sid, st := range stations {
+		if _, ok := st["piles"]; ok {
+			continue
+		}
 		ps := grouped[sid]
 		if ps == nil {
 			ps = []bson.M{}
@@ -344,71 +394,6 @@ func migrateBrakeRatingsV6(db *store.DB) error {
 		return nil
 	}
 
-	// 目标订单缺失或 ride_id==0 的旧评分作为孤立数据，挂到尚未评价的已结束/已完成骑行订单上。
-	var orphanRides []bson.M
-	orphanLoaded := false
-	usedRides := map[int64]bool{}
-	loadOrphanRides := func() error {
-		if orphanLoaded {
-			return nil
-		}
-		rides, err := db.Find("ev_ride_order",
-			bson.M{"status": bson.M{"$in": []int{2, 3}}, "brake_rating": bson.M{"$exists": false}},
-			bson.D{{Key: "ride_id", Value: 1}}, 0, 0)
-		if err != nil {
-			return err
-		}
-		orphanRides = rides
-		orphanLoaded = true
-		return nil
-	}
-	attachOrphan := func(sub bson.M) error {
-		if err := loadOrphanRides(); err != nil {
-			return err
-		}
-		subUser := store.Int64(sub, "user_id")
-		subCar := store.Int64(sub, "car_id")
-		bestIdx := -1
-		bestScore := 0
-		for i, r := range orphanRides {
-			rid := store.Int64(r, "ride_id")
-			if rid == 0 || usedRides[rid] {
-				continue
-			}
-			score := 1
-			if subUser > 0 && subUser == store.Int64(r, "user_id") {
-				score++
-				if subCar > 0 && subCar == store.Int64(r, "car_id") {
-					score++
-				}
-			}
-			if score > bestScore {
-				bestScore = score
-				bestIdx = i
-			}
-		}
-		if bestIdx < 0 {
-			// 没有可挂载的已结束骑行订单时跳过该孤立评分，不阻塞启动迁移。
-			return nil
-		}
-		r := orphanRides[bestIdx]
-		rid := store.Int64(r, "ride_id")
-		usedRides[rid] = true
-		orphanSub := bson.M{}
-		for k, v := range sub {
-			orphanSub[k] = v
-		}
-		orphanSub["ride_id"] = rid
-		if store.Int64(orphanSub, "user_id") == 0 {
-			orphanSub["user_id"] = store.Int64(r, "user_id")
-		}
-		if store.Int64(orphanSub, "car_id") == 0 {
-			orphanSub["car_id"] = store.Int64(r, "car_id")
-		}
-		_, err := db.SetIfMissing("ev_ride_order", bson.M{"ride_id": rid}, "brake_rating", orphanSub)
-		return err
-	}
-
 	for _, d := range docs {
 		rid := store.Int64(d, "ride_id")
 		sub := pickFields(d, "id", "user_id", "car_id", "ride_id", "score", "comment", "create_time")
@@ -419,7 +404,7 @@ func migrateBrakeRatingsV6(db *store.DB) error {
 				return err
 			}
 			if n == 0 {
-				if err := attachOrphan(sub); err != nil {
+				if err := recordV6Anomaly(db, d["_id"], fmt.Sprintf("孤立刹车评分找不到骑行单 ride_id=%d，保留原记录", rid)); err != nil {
 					return err
 				}
 				continue
@@ -433,7 +418,7 @@ func migrateBrakeRatingsV6(db *store.DB) error {
 				return err
 			}
 			if n == 0 {
-				if err := attachOrphan(sub); err != nil {
+				if err := recordV6Anomaly(db, d["_id"], fmt.Sprintf("孤立刹车评分找不到维保预约 id=%d，保留原记录", -rid)); err != nil {
 					return err
 				}
 				continue
@@ -442,7 +427,7 @@ func migrateBrakeRatingsV6(db *store.DB) error {
 				return err
 			}
 		default:
-			if err := attachOrphan(sub); err != nil {
+			if err := recordV6Anomaly(db, d["_id"], "孤立刹车评分缺少 ride_id，保留原记录"); err != nil {
 				return err
 			}
 		}
@@ -979,14 +964,27 @@ func backfillSnapshotsV6(db *store.DB) error {
 
 func renameLegacyCollections(db *store.DB, have map[string]bool) error {
 	dbName := db.MDB.Name()
+	names, err := db.MDB.ListCollectionNames(db.Ctx(), bson.M{})
+	if err != nil {
+		return err
+	}
+	current := map[string]bool{}
+	for _, n := range names {
+		current[n] = true
+	}
 	for _, name := range legacyCollections {
-		if !have[name] {
+		if !have[name] && !current[name] {
 			continue
+		}
+		target := "legacy_" + name
+		if current[target] {
+			_ = recordV6Anomaly(db, name, fmt.Sprintf("目标集合 %s 已存在，停止改名", target))
+			return fmt.Errorf("目标集合 %s 已存在，停止改名且不删除已有目标", target)
 		}
 		cmd := bson.D{
 			{Key: "renameCollection", Value: dbName + "." + name},
-			{Key: "to", Value: dbName + ".legacy_" + name},
-			{Key: "dropTarget", Value: true},
+			{Key: "to", Value: dbName + "." + target},
+			{Key: "dropTarget", Value: false},
 		}
 		// renameCollection 只能对 admin 库执行，命名空间里写完整目标库名。
 		if err := db.Client.Database("admin").RunCommand(db.Ctx(), cmd).Err(); err != nil {

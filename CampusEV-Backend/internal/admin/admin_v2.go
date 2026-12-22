@@ -461,7 +461,7 @@ func (a *Admin) AdminCampusSave(w http.ResponseWriter, r *http.Request) {
 	if lat == "" {
 		lat = r.FormValue("lat")
 	}
-	school := formInt(r.FormValue("school_id"), 1)
+	school := int64(formInt(r.FormValue("school_id"), 1))
 	id := r.FormValue("id")
 	name := r.FormValue("name")
 	doc := bson.M{"school_id": school, "name": name, "address": addr, "longitude": formFloat(lon, 0), "latitude": formFloat(lat, 0)}

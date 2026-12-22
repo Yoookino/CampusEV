@@ -191,7 +191,7 @@ func (a *Admin) VehicleSave(w http.ResponseWriter, r *http.Request) {
 	now := timefmt.Now()
 	doc := bson.M{
 		"car_name": carName, "car_models": r.FormValue("car_models"), "license_tag": lic, "plate_city": r.FormValue("plate_city"),
-		"plate_nature": formInt(r.FormValue("plate_nature"), 1), "campus_id": campusID,
+		"plate_nature": int64(formInt(r.FormValue("plate_nature"), 1)), "campus_id": campusID,
 		"frame_number": r.FormValue("frame_number"), "unique_identification_of_the_vehicle": r.FormValue("unique_identification_of_the_vehicle"),
 		"the_brand_of_the_vehicle": r.FormValue("the_brand_of_the_vehicle"), "total_power": formInt(r.FormValue("total_power"), 0),
 		"total_torque": formInt(r.FormValue("total_torque"), 0), "battery_capacity": formFloat(r.FormValue("battery_capacity"), 1),
@@ -201,7 +201,7 @@ func (a *Admin) VehicleSave(w http.ResponseWriter, r *http.Request) {
 		"curb_weight": formInt(r.FormValue("curb_weight"), 0), "trunk_volume": formInt(r.FormValue("trunk_volume"), 0),
 		"condition_label": r.FormValue("condition_label"), "monthly_rent_price": rent, "status": formInt(r.FormValue("status"), 1),
 		"owner_user_id": formNull(r.FormValue("owner_user_id")), "current_station_id": formNull(r.FormValue("current_station_id")),
-		"longitude": lon, "latitude": lat, "image_paths": r.FormValue("image_paths"), "remark": r.FormValue("remark"), "update_time": now,
+		"longitude": lon, "latitude": lat, "image_paths": imagesField(r.FormValue("image_paths")), "remark": r.FormValue("remark"), "update_time": now,
 		"campus":  bson.M{"id": campusID, "name": campusName},
 		"station": stationSnap,
 	}

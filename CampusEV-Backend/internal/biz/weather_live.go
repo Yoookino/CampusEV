@@ -171,8 +171,11 @@ func persistWeather(db *store.DB, info WeatherInfo) {
 	if db == nil {
 		return
 	}
-	today := time.Now().In(time.Local).Format("2006-01-02")
-	expireAt := time.Now().AddDate(0, 0, 365)
+	today := ShanghaiDate(time.Now())
+	expireAt, errExpire := WeatherExpireAt(today)
+	if errExpire != nil {
+		return
+	}
 	n, err := db.Set("ev_weather", bson.M{"city": "福州", "weather_date": today}, bson.M{
 		"weather": info.Weather, "temperature": info.Temperature, "wind": info.Wind, "humidity": info.Humidity,
 		"expire_at": expireAt,

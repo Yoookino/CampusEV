@@ -345,7 +345,7 @@ func padRelated(db *store.DB, users []bson.M, now time.Time) error {
 		return bson.M{
 			"city": "福州", "weather_date": dt.Format("2006-01-02"),
 			"weather": "多云", "temperature": "15~23℃", "wind": "东南风2级", "humidity": "68%",
-			"expire_at": dt.AddDate(1, 0, 0),
+			"expire_at": weatherExpireOrZero(dt.Format("2006-01-02")),
 		}
 	}); err != nil {
 		return err
