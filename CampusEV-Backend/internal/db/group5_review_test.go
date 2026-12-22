@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"testing"
+	"time"
 
 	"campus-ev/internal/biz"
 	"campus-ev/internal/store"
@@ -134,5 +135,74 @@ func TestDefaultUpRegistersRealnameUniqueWithEmptyPending(t *testing.T) {
 	}
 	if !haveID || !haveSN {
 		t.Fatal("默认 up 后应建好实名部分唯一索引")
+	}
+}
+
+func TestBackupRestoreKeepsSMSPhone(t *testing.T) {
+	listed := false
+	for _, name := range collections {
+		if name == "ev_sms_phone" {
+			listed = true
+			break
+		}
+	}
+	if !listed {
+		t.Fatal("固定备份清单应包含 ev_sms_phone")
+	}
+
+	database := testdb.Open(t)
+	ctx := context.Background()
+	opts := Options{MongoURI: testdb.DefaultMongoURI, DBName: database.MDB.Name(), BackupRoot: t.TempDir()}
+	if err := Up(ctx, database, opts); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.SaveSMS("13900000999", "654321", 5*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	before, err := database.FindOne("ev_sms_phone", bson.M{"_id": "13900000999"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := BackupCollections(ctx, database, nil, opts.BackupRoot, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := ValidateBackup(opts.BackupRoot, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inManifest := false
+	for _, name := range loaded.Manifest.Collections {
+		if name == "ev_sms_phone" {
+			inManifest = true
+			break
+		}
+	}
+	if !inManifest {
+		t.Fatal("默认备份清单未包含 ev_sms_phone")
+	}
+
+	if err := database.MDB.Collection("ev_sms_phone").Drop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.C("ev_sms_phone").InsertOne(ctx, bson.M{"_id": "13900000999", "gen": int64(99), "code": "000000"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RestoreBackup(ctx, database, opts.BackupRoot, id, opts); err != nil {
+		t.Fatal(err)
+	}
+	exists, err := collectionExists(ctx, database, "ev_sms_phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists {
+		t.Fatal("恢复后应保留 ev_sms_phone")
+	}
+	after, err := database.FindOne("ev_sms_phone", bson.M{"_id": "13900000999"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Int64(after, "gen") != store.Int64(before, "gen") || store.Str(after, "code") != store.Str(before, "code") {
+		t.Fatalf("恢复后短信状态文档被改写: before=%v after=%v", before, after)
 	}
 }

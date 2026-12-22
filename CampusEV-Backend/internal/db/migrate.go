@@ -39,7 +39,7 @@ var collections = []string{
 	"ev_credit_log", "ev_credit_rule", "ev_learning_video", "ev_learning_record",
 	"ev_rfid_pass", "ev_rfid_access_log", "ev_car_mileage", "ev_maintenance_station",
 	"ev_maintenance_appointment", "ev_tire_pressure", "ev_weather", "ev_city",
-	"ev_sms_code", "ev_home_pile", "ev_order_lock", "ev_fault_report",
+	"ev_sms_code", "ev_sms_phone", "ev_home_pile", "ev_order_lock", "ev_fault_report",
 }
 
 func ensureCollections(db *store.DB) error {
