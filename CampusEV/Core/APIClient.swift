@@ -35,7 +35,8 @@ final class APIClient {
         _ path: String,
         method: String = "GET",
         query: [String: String] = [:],
-        json: [String: Any]? = nil
+        json: [String: Any]? = nil,
+        extraHeaders: [String: String] = [:]
     ) async throws -> T {
         var urlString = AppConfig.baseURL + path
         if !query.isEmpty {
@@ -60,6 +61,9 @@ final class APIClient {
         if let json {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: json)
+        }
+        for (key, value) in extraHeaders {
+            request.setValue(value, forHTTPHeaderField: key)
         }
 
         let data: Data
@@ -463,11 +467,20 @@ extension APIClient {
         return response.data ?? []
     }
 
-    func recharge(amount: Double, channel: String) async throws -> RechargeResult {
+    func recharge(amount: Double, channel: String, idempotencyKey: String) async throws -> RechargeResult {
+        do {
+            return try await rechargeOnce(amount: amount, channel: channel, idempotencyKey: idempotencyKey)
+        } catch APIError.network(_) {
+            return try await rechargeOnce(amount: amount, channel: channel, idempotencyKey: idempotencyKey)
+        }
+    }
+
+    private func rechargeOnce(amount: Double, channel: String, idempotencyKey: String) async throws -> RechargeResult {
         let response: ObjectResponse<RechargeResult> = try await send(
             "/wallet/recharge",
             method: "POST",
-            json: ["amount": amount, "channel": channel]
+            json: ["amount": amount, "channel": channel],
+            extraHeaders: ["Idempotency-Key": idempotencyKey]
         )
         guard let result = response.data else {
             throw APIError.server(response.msg ?? "充值失败")

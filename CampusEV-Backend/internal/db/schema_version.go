@@ -9,7 +9,7 @@ import (
 )
 
 // RequiredSchemaVersion 是当前程序启动所需的模式版本。后续迁移版本完成后应更新此常量。
-const RequiredSchemaVersion = "t_int_long"
+const RequiredSchemaVersion = "v8_wallet_idempotency"
 
 const (
 	schemaVersionKey = "schema_version"
@@ -59,6 +59,9 @@ func RequireSchemaVersion(database *store.DB) error {
 		return err
 	}
 	if got == RequiredSchemaVersion {
+		if err := RequireSettledMoneyTypes(database); err != nil {
+			return err
+		}
 		return nil
 	}
 	if got == "" {

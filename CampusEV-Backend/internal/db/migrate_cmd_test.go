@@ -198,6 +198,9 @@ func TestStampDoesNotMutateBusinessData(t *testing.T) {
 	if store.Str(doc, "mark") != "keep" {
 		t.Fatal("stamp 改动了业务数据")
 	}
+	if err := RequireSchemaVersion(database); err == nil {
+		t.Fatal("stamp 只登记 v6_schema，后续版本完成前不能按新版本启动")
+	}
 	if err := Up(ctx, database, Options{MongoURI: testdb.DefaultMongoURI, DBName: database.MDB.Name(), BackupRoot: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}

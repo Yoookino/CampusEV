@@ -57,11 +57,11 @@ func (a *API) orderMap(uid int64) ([]map[string]any, error) {
 		qty := store.Float(o, "charged_quantity")
 		dur := store.Float(o, "charging_duration")
 		est := store.Float(o, "estimated_remaining_duration")
-		total := store.Float(o, "total_amount")
-		elec := store.Float(o, "electricity_cost")
-		svc := store.Float(o, "service_fee")
-		paid := store.Float(o, "payment_amount")
-		price := store.Float(st, "electricity_price")
+		total := biz.Yuan(o, "total_amount")
+		elec := biz.Yuan(o, "electricity_cost")
+		svc := biz.Yuan(o, "service_fee")
+		paid := biz.Yuan(o, "payment_amount")
+		price := biz.DocPrice(st, "electricity_price")
 		if otype == 1 {
 			if bt, ok := store.TimeVal(o, "begin_time"); ok {
 				mins := now.Sub(bt).Minutes()
@@ -75,9 +75,7 @@ func (a *API) orderMap(uid int64) ([]map[string]any, error) {
 				est = biz.RemainingChargeMinutes(qty, battery, power)
 				bal, _ := biz.WalletBalance(a.DB, uid)
 				qty, _, _ = capChargeByBalance(qty, price, bal)
-				elec = round2(qty * price)
-				svc = round2(qty * 0.2)
-				total = round2(elec + svc)
+				elec, svc, total = biz.ChargeFee(qty, price)
 			}
 		}
 		pending := 0.0
@@ -211,6 +209,8 @@ func (a *API) OrdersCreate(w http.ResponseWriter, r *http.Request) {
 	id, err := a.DB.InsertAuto("ev_charging_order", "order_id", bson.M{
 		"order_no": ono, "user_id": uid, "car_id": body.CarID, "station_id": pileStation,
 		"pile_id": body.ChargingPileID, "order_type": 1, "begin_time": now, "create_time": now,
+		"charged_quantity": 0.0, "charging_duration": 0.0, "estimated_remaining_duration": 0.0,
+		"electricity_cost": int64(0), "service_fee": int64(0), "total_amount": int64(0), "payment_amount": int64(0),
 		"user": bson.M{
 			"user_id": uid, "nick_name": store.Str(user, "nick_name"), "phonenumber": store.Str(user, "phonenumber"),
 		},
@@ -222,7 +222,7 @@ func (a *API) OrdersCreate(w http.ResponseWriter, r *http.Request) {
 		},
 		"station": bson.M{
 			"station_id": pileStation, "station_name": store.Str(st, "station_name"),
-			"electricity_price": store.Float(st, "electricity_price"),
+			"electricity_price": biz.CopyPrice(st["electricity_price"]),
 		},
 		"pile": bson.M{
 			"pile_id": body.ChargingPileID, "pile_name": store.Str(pile, "pile_name"),
@@ -281,16 +281,14 @@ func (a *API) OrdersEnd(w http.ResponseWriter, r *http.Request) {
 		car, _ = a.one("ev_vehicle", bson.M{"car_id": carID})
 	}
 	qty := sessionQuantityFromSnapshots(pile, car, mins)
-	price := store.Float(station, "electricity_price")
+	price := biz.DocPrice(station, "electricity_price")
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	qty, _, _ = capChargeByBalance(qty, price, bal)
-	elec := round2(qty * price)
-	svc := round2(qty * 0.2)
-	total := round2(elec + svc)
+	elecFen, svcFen, totalFen := biz.ChargeFeeFen(qty, price)
 	now := timefmt.Now()
 	n, err := a.DB.Set("ev_charging_order", bson.M{"order_id": oid, "order_type": 1}, bson.M{
 		"order_type": 2, "charged_quantity": qty, "charging_duration": round2(mins),
-		"electricity_cost": elec, "service_fee": svc, "total_amount": total, "end_time": now,
+		"electricity_cost": elecFen, "service_fee": svcFen, "total_amount": totalFen, "end_time": now,
 	})
 	if err != nil || n == 0 {
 		response.BizErr(w, "没有进行中的订单")
@@ -343,7 +341,8 @@ func (a *API) OrdersPayment(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "订单不存在或状态错误")
 		return
 	}
-	total := store.Float(order, "total_amount")
+	totalFen := biz.Fen(order, "total_amount")
+	total := biz.FenToYuan(totalFen)
 	bal, _ := biz.WalletBalance(a.DB, uid)
 	if bal < total {
 		response.BizErr(w, "余额不足，请先充值")
@@ -351,7 +350,7 @@ func (a *API) OrdersPayment(w http.ResponseWriter, r *http.Request) {
 	}
 	now := timefmt.Now()
 	n, err := a.DB.Set("ev_charging_order", bson.M{"order_id": body.ChargingOrdersID, "user_id": uid, "order_type": 2}, bson.M{
-		"order_type": 3, "payment_method": "BALANCE", "payment_time": now, "payment_amount": total,
+		"order_type": 3, "payment_method": "BALANCE", "payment_time": now, "payment_amount": totalFen,
 	})
 	if err != nil || n == 0 {
 		response.BizErr(w, "订单不存在或状态错误")
@@ -359,7 +358,7 @@ func (a *API) OrdersPayment(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := biz.WalletDeduct(a.DB, uid, total, "CHARGING", body.ChargingOrdersID, "充电订单支付"); err != nil {
 		_, _ = a.DB.Set("ev_charging_order", bson.M{"order_id": body.ChargingOrdersID, "user_id": uid, "order_type": 3}, bson.M{
-			"order_type": 2, "payment_method": "", "payment_time": nil, "payment_amount": 0,
+			"order_type": 2, "payment_method": "", "payment_time": nil, "payment_amount": int64(0),
 		})
 		response.BizErr(w, "余额不足，请先充值")
 		return
@@ -405,7 +404,7 @@ func (a *API) RealTimeCharging(w http.ResponseWriter, r *http.Request) {
 	pile := store.Sub(order, "pile")
 	station := store.Sub(order, "station")
 	car := store.Sub(order, "car")
-	price := store.Float(station, "electricity_price")
+	price := biz.DocPrice(station, "electricity_price")
 	if pile == nil || station == nil || car == nil {
 		st, p, _ := store.FindPile(a.DB, pileID)
 		if pile == nil {
@@ -414,7 +413,7 @@ func (a *API) RealTimeCharging(w http.ResponseWriter, r *http.Request) {
 		if station == nil {
 			station = st
 			if station != nil {
-				price = store.Float(station, "electricity_price")
+				price = biz.DocPrice(station, "electricity_price")
 			}
 		}
 		if car == nil {

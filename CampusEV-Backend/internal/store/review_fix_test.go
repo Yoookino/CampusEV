@@ -97,7 +97,7 @@ func TestWalletTxFailpoints(t *testing.T) {
 	ctx := context.Background()
 	if _, err := database.C("sys_user").InsertOne(ctx, bson.M{
 		"_id": int64(1001), "user_id": int64(1001), "phonenumber": "13900001001",
-		"wallet": bson.M{"balance": 10.001},
+		"wallet": bson.M{"balance": int64(1000)},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestWalletTxFailpoints(t *testing.T) {
 	}
 	assertWallet(t, database, 1001, 9.0, 1)
 
-	if _, err := database.C("sys_user").UpdateOne(ctx, bson.M{"user_id": int64(1001)}, bson.M{"$set": bson.M{"wallet.balance": 10.001}}); err != nil {
+	if _, err := database.C("sys_user").UpdateOne(ctx, bson.M{"user_id": int64(1001)}, bson.M{"$set": bson.M{"wallet.balance": int64(1000)}}); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = database.C("ev_wallet_txn").DeleteMany(ctx, bson.M{})
@@ -137,7 +137,7 @@ func TestWalletTxFailpoints(t *testing.T) {
 		if step == "before_commit" && !reached {
 			t.Fatal("before_commit 未执行到扣款完成")
 		}
-		assertWallet(t, database, 1001, 10.001, 0)
+		assertWallet(t, database, 1001, 10, 0)
 	}
 
 	for _, step := range []string{"after_balance", "after_round", "after_txn", "before_commit"} {
@@ -163,7 +163,7 @@ func TestWalletTxFailpoints(t *testing.T) {
 		if step == "before_commit" && !reached {
 			t.Fatal("充值 before_commit 未执行完")
 		}
-		assertWallet(t, database, 1001, 10.001, 0)
+		assertWallet(t, database, 1001, 10, 0)
 	}
 }
 
