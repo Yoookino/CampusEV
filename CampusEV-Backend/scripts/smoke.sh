@@ -263,7 +263,7 @@ export LOCK_CAR
 R2=$(curl -s -X POST "${AUTH[@]}" "$BASE/dev-api/ride/start" -H 'Content-Type: application/json' \
   -d "{\"carId\":$LOCK_CAR,\"stationId\":$STATION_ID}")
 RID2=$(echo "$R2" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['rideId'])")
-mq "db.ev_wallet.updateOne({user_id:1}, {\$set:{balance:0.01}}); db.ev_ride_order.updateOne({ride_id:Number('${RID2}')}, {\$set:{start_time:new Date(Date.now()-30*60*1000)}})" >/dev/null
+mq "db.sys_user.updateOne({user_id:1}, {\$set:{'wallet.balance':0.01}}); db.ev_ride_order.updateOne({ride_id:Number('${RID2}')}, {\$set:{start_time:new Date(Date.now()-30*60*1000)}})" >/dev/null
 END2=$(curl -s -X POST "${AUTH[@]}" "$BASE/dev-api/ride/end" -H 'Content-Type: application/json' \
   -d "{\"rideId\":$RID2,\"stationId\":$STATION_ID}")
 echo "$END2" | grep -q '"paid":false'
@@ -276,11 +276,11 @@ echo "$BLOCK" | grep -q '待支付订单'
 curl -sf -X POST "${AUTH[@]}" "$BASE/dev-api/ride/orders/$RID2/cancel" | grep -q '订单已取消'
 curl -sf "${AUTH[@]}" "$BASE/dev-api/ride/nearby" | python3 -c "import sys,json,os; ids=[x['carId'] for x in json.load(sys.stdin)['data']]; assert int(os.environ['LOCK_CAR']) in ids"
 
-mq "db.ev_wallet.updateOne({user_id:1}, {\$set:{balance:50}})" >/dev/null || true
+mq "db.sys_user.updateOne({user_id:1}, {\$set:{'wallet.balance':50}})" >/dev/null || true
 R3=$(curl -s -X POST "${AUTH[@]}" "$BASE/dev-api/ride/start" -H 'Content-Type: application/json' \
   -d "{\"carId\":$LOCK_CAR,\"stationId\":$STATION_ID}")
 RID3=$(echo "$R3" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['rideId'])")
-mq "db.ev_wallet.updateOne({user_id:1}, {\$set:{balance:0.01}}); db.ev_ride_order.updateOne({ride_id:Number('${RID3}')}, {\$set:{start_time:new Date(Date.now()-30*60*1000)}})" >/dev/null
+mq "db.sys_user.updateOne({user_id:1}, {\$set:{'wallet.balance':0.01}}); db.ev_ride_order.updateOne({ride_id:Number('${RID3}')}, {\$set:{start_time:new Date(Date.now()-30*60*1000)}})" >/dev/null
 END3=$(curl -s -X POST "${AUTH[@]}" "$BASE/dev-api/ride/end" -H 'Content-Type: application/json' \
   -d "{\"rideId\":$RID3,\"stationId\":$STATION_ID}")
 echo "$END3" | grep -q '"paid":false'
@@ -289,7 +289,7 @@ LOCK_N=$(mq "const r=db.ev_order_lock.updateMany({order_id:Number('${RID3}'), st
 curl -sf "${AUTH[@]}" "$BASE/dev-api/ride/orders" >/dev/null
 TIMEOUT_REASON=$(mq "const d=db.ev_ride_order.findOne({ride_id:Number('${RID3}')}); print(d?String(d.cancel_reason||''):'')")
 [[ "$TIMEOUT_REASON" == "timeout" ]] || { echo "FAIL 超时未取消订单"; exit 1; }
-mq "db.ev_wallet.updateOne({user_id:1}, {\$set:{balance:200}})" >/dev/null
+mq "db.sys_user.updateOne({user_id:1}, {\$set:{'wallet.balance':200}})" >/dev/null
 
 echo "== 信用分过低拦截 =="
 BAN_LOGIN=$(curl -s -X POST "$BASE/dev-api/login" -H 'Content-Type: application/json' \
@@ -400,9 +400,9 @@ admin_post "/admin/stations/delete" "id=${SID}"
 admin_post "/admin/stations/save" "station_name=${SN}2&address=桩站&campus_id=1&longitude=119.45&latitude=26.01&electricity_price=1.2&status=0"
 SID2=$(mq "const d=db.ev_station.findOne({station_name:'${SN}2'}); print(d?String(d.station_id):'')")
 admin_post "/admin/piles/save" "station_id=${SID2}&pile_name=桩A&pile_no=P${TS}&pile_type=2&pile_state=3&voltage=1&rate=2&capacity=0.24"
-PID=$(mq "const d=db.ev_pile.findOne({pile_no:'P${TS}'}); print(d?String(d.pile_id):'')")
+PID=$(mq "const s=db.ev_station.findOne({'piles.pile_no':'P${TS}'},{piles:{\$elemMatch:{pile_no:'P${TS}'}}}); print(s&&s.piles&&s.piles.length?String(s.piles[0].pile_id):'')")
 admin_post "/admin/piles/save" "id=${PID}&station_id=${SID2}&pile_name=桩B&pile_no=P${TS}&pile_type=2&pile_state=3&voltage=1&rate=1&capacity=0.48"
-PNAME=$(mq "const d=db.ev_pile.findOne({pile_id:Number('${PID}')}); print(d?String(d.pile_name):'')")
+PNAME=$(mq "const s=db.ev_station.findOne({'piles.pile_id':Number('${PID}')},{piles:{\$elemMatch:{pile_id:Number('${PID}')}}}); print(s&&s.piles&&s.piles.length?String(s.piles[0].pile_name):'')")
 [[ "$PNAME" == "桩B" ]] || { echo "FAIL 充电桩编辑"; exit 1; }
 admin_post "/admin/piles/delete" "id=${PID}"
 admin_post "/admin/stations/delete" "id=${SID2}"
@@ -438,7 +438,7 @@ admin_post "/admin/maintenance-stations/save" "service_station_name=维保${TS}&
 MSID=$(mq "const d=db.ev_maintenance_station.findOne({service_station_name:'维保${TS}'}); print(d?String(d.id):'')")
 admin_post "/admin/maintenance-stations/save" "id=${MSID}&service_station_name=维保${TS}&city=福州&address=B&phone=10010"
 admin_post "/admin/maintenance-plans/save" "station_id=${MSID}&plan_name=方案1&maintenance_type=0&price=99&duration=1"
-MPID=$(mq "const d=db.ev_maintenance_plan.find({station_id:Number('${MSID}')}).sort({id:-1}).limit(1).toArray(); print(d.length?String(d[0].id):'')")
+MPID=$(mq "const s=db.ev_maintenance_station.findOne({id:Number('${MSID}')}); const p=s&&s.plans?s.plans.slice().sort((a,b)=>b.id-a.id)[0]:null; print(p?String(p.id):'')")
 admin_post "/admin/maintenance/save" "user_id=1&car_id=${CAR_ID}&station_id=${MSID}&station_name=维保${TS}&customer_name=客&customer_phone=13800000000&status=0&total_price=99"
 MAID=$(mq "const d=db.ev_maintenance_appointment.find({}).sort({id:-1}).limit(1).toArray(); print(d.length?String(d[0].id):'')")
 admin_post "/admin/maintenance/status" "id=${MAID}&status=1"
@@ -485,7 +485,7 @@ admin_post "/admin/rfid/save" "pass_no=RF${TS}&user_id=1&status=1&remark=smoke"
 RPID=$(mq "const d=db.ev_rfid_pass.findOne({pass_no:'RF${TS}'}); print(d?String(d.id):'')")
 admin_post "/admin/rfid/save" "id=${RPID}&pass_no=RF${TS}&user_id=1&status=1&remark=smoke2"
 admin_post "/admin/private-vehicles/save" "user_id=1&plate_no=PV${TS}&brand=B&model=M&color=白&rfid_pass_id=${RPID}"
-PVID=$(mq "const d=db.ev_private_vehicle.findOne({plate_no:'PV${TS}'}); print(d?String(d.id):'')")
+PVID=$(mq "const p=db.ev_rfid_pass.findOne({'private_vehicle.plate_no':'PV${TS}'}); print(p&&p.private_vehicle?String(p.private_vehicle.id):'')")
 admin_post "/admin/private-vehicles/delete" "id=${PVID}"
 admin_post "/admin/rfid/delete" "id=${RPID}"
 
@@ -498,18 +498,18 @@ C1=$(mq "print(String(db.ev_campus.countDocuments({id:1})))")
 [[ "$C1" == "1" ]] || { echo "FAIL 被引用校区不应被删"; exit 1; }
 admin_post "/admin/campuses/delete" "id=${CID}"
 admin_post "/admin/speed-periods/save" "name=限速${TS}&days_of_week=1,2,3&start_time=08:00&end_time=18:00&max_speed=15&enabled=1"
-SPID=$(mq "const d=db.ev_speed_period.findOne({name:'限速${TS}'}); print(d?String(d.id):'')")
+SPID=$(mq "const c=db.ev_config.findOne({_id:'speed_periods'}); const p=c&&c.periods?c.periods.find(x=>x.name==='限速${TS}'):null; print(p?String(p.id):'')")
 admin_post "/admin/speed-periods/save" "id=${SPID}&name=限速${TS}&days_of_week=1,2,3&start_time=09:00&end_time=17:00&max_speed=18&enabled=1"
 admin_post "/admin/speed-periods/delete" "id=${SPID}"
 
 # 钱包调整
-BAL_BEFORE=$(mq "const d=db.ev_wallet.findOne({user_id:2}); print(d?String(d.balance):'')")
+BAL_BEFORE=$(mq "const d=db.sys_user.findOne({user_id:2}); print(d&&d.wallet?String(d.wallet.balance):'')")
 admin_post "/admin/wallet/adjust" "user_id=2&amount=12.34&remark=冒烟充值"
-BAL_AFTER=$(mq "const d=db.ev_wallet.findOne({user_id:2}); print(d?String(d.balance):'')")
+BAL_AFTER=$(mq "const d=db.sys_user.findOne({user_id:2}); print(d&&d.wallet?String(d.wallet.balance):'')")
 python3 -c "b=float('${BAL_BEFORE}'); a=float('${BAL_AFTER}'); assert abs(a-(b+12.34))<0.02" \
   || { echo "FAIL 钱包充值调整"; exit 1; }
 admin_post "/admin/wallet/adjust" "user_id=2&amount=-99999&remark=应失败"
-BAL_SAME=$(mq "const d=db.ev_wallet.findOne({user_id:2}); print(d?String(d.balance):'')")
+BAL_SAME=$(mq "const d=db.sys_user.findOne({user_id:2}); print(d&&d.wallet?String(d.wallet.balance):'')")
 [[ "$BAL_SAME" == "$BAL_AFTER" ]] || { echo "FAIL 余额不足扣减应失败"; exit 1; }
 admin_get "/admin/wallet/transactions?user_id=2"
 

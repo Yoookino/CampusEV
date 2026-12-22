@@ -142,7 +142,7 @@ func (a *API) CreditLearningComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	after := score + gain
-	_, _ = a.DB.Set("ev_credit_account", bson.M{"user_id": uid}, bson.M{"score": after, "updated_at": timefmt.Now()})
+	_, _ = a.DB.Set("sys_user", bson.M{"user_id": uid}, bson.M{"credit.score": after, "credit.updated_at": timefmt.Now()})
 	_, _ = a.DB.InsertAuto("ev_credit_log", "id", bson.M{
 		"user_id": uid, "change_amount": gain, "before_score": score, "after_score": after,
 		"type": 2, "reason": "完成学习：" + title, "create_time": timefmt.Now(),

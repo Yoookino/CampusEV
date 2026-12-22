@@ -74,6 +74,9 @@ func (a *API) CampusSwitch(w http.ResponseWriter, r *http.Request) {
 		response.BizErr(w, "充电中不能切换校区")
 		return
 	}
-	_, _ = a.DB.Set("sys_user", bson.M{"user_id": uid}, bson.M{"campus_id": body.CampusID})
+	_, _ = a.DB.Set("sys_user", bson.M{"user_id": uid}, bson.M{
+		"campus_id": body.CampusID,
+		"campus":    bson.M{"id": body.CampusID, "name": store.Str(campus, "name")},
+	})
 	response.OK(w, "", map[string]any{"campusId": body.CampusID, "campusName": store.Str(campus, "name")})
 }

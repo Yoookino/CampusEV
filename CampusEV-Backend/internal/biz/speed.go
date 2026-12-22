@@ -41,15 +41,18 @@ func EffectiveSpeedLimit(db *store.DB, uid int64, campusID int64) (SpeedLimitRes
 	if weekday == 0 {
 		weekday = 7
 	}
-	docs, err := db.Find("ev_speed_period", bson.M{
-		"enabled": 1,
-		"$or":     []bson.M{{"campus_id": nil}, {"campus_id": campusID}},
-	}, nil, 0, 0)
-	if err != nil {
+	cfg, err := db.FindOne("ev_config", bson.M{"_id": "speed_periods"})
+	if err != nil && err != store.ErrNoDocuments {
 		return res, err
 	}
 	cur := now.Format("15:04:05")
-	for _, doc := range docs {
+	for _, doc := range store.SubList(cfg, "periods") {
+		if store.Int64(doc, "enabled") != 1 {
+			continue
+		}
+		if store.Has(doc, "campus_id") && store.Int64(doc, "campus_id") != campusID {
+			continue
+		}
 		name := store.Str(doc, "name")
 		max := int(store.Int64(doc, "max_speed"))
 		days := store.Str(doc, "days_of_week")
@@ -109,11 +112,15 @@ func dayInList(days string, wd int) bool {
 }
 
 func hasValidLicense(db *store.DB, uid int64) bool {
-	docs, err := db.Find("ev_driver_license", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 1)
-	if err != nil || len(docs) == 0 || store.Int64(docs[0], "status") != 1 {
+	user, err := db.FindOne("sys_user", bson.M{"user_id": uid})
+	if err != nil {
 		return false
 	}
-	if until, ok := store.TimeVal(docs[0], "valid_until"); ok && LicenseDateExpired(until, time.Now()) {
+	dl := store.Sub(user, "driver_license")
+	if dl == nil || store.Int64(dl, "status") != 1 {
+		return false
+	}
+	if until, ok := store.TimeVal(dl, "valid_until"); ok && LicenseDateExpired(until, time.Now()) {
 		return false
 	}
 	return true

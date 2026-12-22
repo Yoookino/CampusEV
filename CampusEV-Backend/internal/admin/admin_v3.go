@@ -101,8 +101,14 @@ func (a *Admin) AdminFaultReports(w http.ResponseWriter, r *http.Request) {
 		filter["status"] = formInt(stF, 0)
 	}
 	for _, doc := range a.docs("ev_fault_report", filter, bson.D{{Key: "id", Value: -1}}, 200) {
-		phone := a.phoneOf(di(doc, "user_id"))
-		lic := a.plateOf(di(doc, "car_id"))
+		phone := store.SubStr(doc, "user", "phonenumber")
+		if phone == "" {
+			phone = a.phoneOf(di(doc, "user_id"))
+		}
+		lic := store.SubStr(doc, "car", "license_tag")
+		if lic == "" {
+			lic = a.plateOf(di(doc, "car_id"))
+		}
 		if !matchQ(d.Q, ds(doc, "report_no"), ds(doc, "description"), lic, phone) {
 			continue
 		}
@@ -141,7 +147,15 @@ func (a *Admin) AdminFaultReportHandle(w http.ResponseWriter, r *http.Request) {
 		st = 1
 	}
 	now := timefmt.Now()
-	_, _ = a.DB.Set("ev_fault_report", bson.M{"id": id}, bson.M{"status": st, "handle_remark": r.FormValue("remark"), "handler": "管理员", "update_time": now})
+	_, _ = a.DB.C("ev_fault_report").UpdateOne(a.DB.Ctx(), bson.M{"id": id}, bson.M{
+		"$set": bson.M{"status": st, "handle_remark": r.FormValue("remark"), "handler": "管理员", "update_time": now},
+		"$push": bson.M{"timeline": bson.M{
+			"$each": []bson.M{{
+				"status": st, "handler": "管理员", "remark": r.FormValue("remark"), "time": now,
+			}},
+			"$slice": -50,
+		}},
+	})
 	if doc := a.one("ev_fault_report", bson.M{"id": id}); doc != nil {
 		if carID := di(doc, "car_id"); carID > 0 {
 			biz.SyncVehicleOpsStatus(a.DB, carID)

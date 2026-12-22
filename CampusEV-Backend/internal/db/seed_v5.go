@@ -11,6 +11,7 @@ import (
 )
 
 func seedV5(db *store.DB) error {
+	now := time.Now().In(time.Local)
 	stations, _ := db.Find("ev_station", bson.M{}, nil, 0, 0)
 	for _, st := range stations {
 		name := store.Str(st, "station_name")
@@ -21,7 +22,6 @@ func seedV5(db *store.DB) error {
 
 	cabN, _ := db.Count("ev_swap_cabinet", bson.M{})
 	if cabN == 0 {
-		now := time.Now()
 		cabinets := []struct {
 			no, name, addr string
 			campus         int64
@@ -69,7 +69,7 @@ func seedV5(db *store.DB) error {
 		if len(bats) > 0 {
 			soc = int(store.Int64(bats[0], "soc"))
 		}
-		_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{"battery_soc": soc})
+		_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{"health.battery_soc": soc})
 	}
 
 	cabs, err := db.Find("ev_swap_cabinet", bson.M{}, nil, 0, 0)
@@ -88,7 +88,7 @@ func seedV5(db *store.DB) error {
 			}
 			if err := insertID(db, "ev_battery", "battery_id", id, bson.M{
 				"battery_no": fmt.Sprintf("BAT-CAB-%d-%d-%d", cabID, time.Now().UnixNano()%10000, i),
-				"capacity": 1.5, "soc": 88 + i*3, "health": 95, "status": 3,
+				"capacity":   1.5, "soc": 88 + i*3, "health": 95, "status": 3,
 				"station_id": station, "cabinet_id": cabID, "vehicle_id": nil,
 			}); err != nil {
 				return err
@@ -96,25 +96,35 @@ func seedV5(db *store.DB) error {
 		}
 	}
 
-	brakeN, _ := db.Count("ev_brake_rating", bson.M{"ride_id": bson.M{"$gt": 0}})
-	if brakeN == 0 {
+	ratedN, _ := db.Count("ev_ride_order", bson.M{"brake_rating": bson.M{"$exists": true}})
+	if ratedN == 0 {
 		rides, _ := db.Find("ev_ride_order", bson.M{"status": 3}, bson.D{{Key: "ride_id", Value: 1}}, 0, 12)
+		nextID := maxSubDocID(db, "ev_ride_order", "brake_rating")
+		if m := maxSubDocID(db, "ev_maintenance_appointment", "brake_rating"); m > nextID {
+			nextID = m
+		}
+		nextID++
 		for i, ride := range rides {
-			id := nextSeedID(db, "ev_brake_rating", "id")
-			_ = insertID(db, "ev_brake_rating", "id", id, bson.M{
-				"user_id": store.Int64(ride, "user_id"), "car_id": store.Int64(ride, "car_id"),
-				"ride_id": store.Int64(ride, "ride_id"), "score": 3 + i%3, "comment": "种子骑行刹车评价",
+			rid := store.Int64(ride, "ride_id")
+			sub := bson.M{
+				"id": nextID, "user_id": store.Int64(ride, "user_id"), "car_id": store.Int64(ride, "car_id"),
+				"ride_id": rid, "score": 3 + i%3, "comment": "种子骑行刹车评价",
 				"create_time": time.Now().Add(-time.Duration(i) * time.Hour),
-			})
+			}
+			if _, err := db.SetIfMissing("ev_ride_order", bson.M{"ride_id": rid}, "brake_rating", sub); err != nil {
+				return err
+			}
+			nextID++
 		}
 	}
 
-	today := time.Now().Format("2006-01-02")
+	today := now.Format("2006-01-02")
 	weatherN, _ := db.Count("ev_weather", bson.M{"city": "福州", "weather_date": today})
 	if weatherN == 0 {
 		id := nextSeedID(db, "ev_weather", "id")
 		_ = insertID(db, "ev_weather", "id", id, bson.M{
 			"city": "福州", "weather_date": today, "weather": "小雨", "temperature": "16~22℃", "wind": "东北风3级", "humidity": "82%",
+			"expire_at": now.AddDate(0, 0, 365),
 		})
 	}
 

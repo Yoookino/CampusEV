@@ -1,7 +1,6 @@
 package api
 
 import (
-	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
 	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
@@ -10,12 +9,16 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 )
 
-func (a *API) vehicleHealthMap(carID int64) map[string]any {
-	d, _ := biz.RecalcVehicleHealth(a.DB, carID)
+func (a *API) vehicleHealthMapFromDoc(doc bson.M) map[string]any {
+	h := store.Sub(doc, "health")
+	score := int(store.Int64(h, "score"))
+	label := store.Str(h, "label")
+	brakeScore := int(store.Int64(h, "brake_score"))
+	batterySoc := int(store.Int64(h, "battery_soc"))
 	return map[string]any{
-		"healthScore": d.Score, "healthLabel": d.Label, "brakeScore": d.BrakeScore,
-		"batterySoc": d.BatterySOC, "suggestSwap": d.BatterySOC > 0 && d.BatterySOC < 40,
-		"offlineReason": d.OfflineReason,
+		"healthScore": score, "healthLabel": label, "brakeScore": brakeScore,
+		"batterySoc": batterySoc, "suggestSwap": batterySoc > 0 && batterySoc < 40,
+		"offlineReason": store.Str(h, "offline_reason"),
 	}
 }
 

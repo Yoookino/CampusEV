@@ -3,14 +3,17 @@ package admin
 import (
 	"campus-ev/internal/biz"
 	"campus-ev/internal/labels"
+	"campus-ev/internal/store"
 	"campus-ev/internal/timefmt"
 	"fmt"
 	"html/template"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 func (a *Admin) StationsList(w http.ResponseWriter, r *http.Request) {
@@ -32,13 +35,17 @@ func (a *Admin) StationsList(w http.ResponseWriter, r *http.Request) {
 		}
 		acts := fmt.Sprintf(`<a class="btn btn-sm" href="/admin/stations/edit?id=%d">编辑</a>`, id)
 		acts += deleteConfirmForm("/admin/stations/delete", "id", strconv.FormatInt(id, 10))
+		campusName := store.SubStr(doc, "campus", "name")
+		if campusName == "" {
+			campusName = a.nameOf("ev_campus", "id", di(doc, "campus_id"), "name")
+		}
 		d.Rows = append(d.Rows, ListRow{
 			Cells: []template.HTML{
 				h(strconv.FormatInt(id, 10)), h(ds(doc, "station_name")), h(ds(doc, "address")),
-				h(a.nameOf("ev_campus", "id", di(doc, "campus_id"), "name")),
+				h(campusName),
 				h(fmt.Sprintf("%.6f", df(doc, "longitude"))), h(fmt.Sprintf("%.6f", df(doc, "latitude"))),
 				h(fmt.Sprintf("%.2f", df(doc, "electricity_price"))), h(stLabel),
-				h(strconv.FormatInt(a.count("ev_pile", bson.M{"station_id": id}), 10)),
+				h(strconv.FormatInt(int64(len(store.SubList(doc, "piles"))), 10)),
 			},
 			Actions: template.HTML(acts),
 		})
@@ -100,14 +107,17 @@ func (a *Admin) StationSave(w http.ResponseWriter, r *http.Request) {
 	if status == "" {
 		status = "0"
 	}
+	campusID := int64(formInt(r.FormValue("campus_id"), 1))
 	doc := bson.M{
-		"station_name": name, "address": r.FormValue("address"), "campus_id": formInt(r.FormValue("campus_id"), 1),
+		"station_name": name, "address": r.FormValue("address"), "campus_id": campusID,
 		"longitude": formFloat(r.FormValue("longitude"), 119.447887), "latitude": formFloat(r.FormValue("latitude"), 26.005046),
 		"electricity_price": formFloat(r.FormValue("electricity_price"), 1.2), "pic_path": r.FormValue("pic_path"), "status": status,
+		"campus": bson.M{"id": campusID, "name": a.nameOf("ev_campus", "id", campusID, "name")},
 	}
 	var err error
 	if r.FormValue("id") == "" {
 		doc["create_time"] = timefmt.Now()
+		doc["piles"] = []bson.M{}
 		_, err = a.DB.InsertAuto("ev_station", "station_id", doc)
 	} else {
 		_, err = a.DB.Set("ev_station", bson.M{"station_id": id64(r.FormValue("id"))}, doc)
@@ -152,18 +162,42 @@ func (a *Admin) PilesList(w http.ResponseWriter, r *http.Request) {
 		{Name: "station_id", Label: "站点", Value: r.URL.Query().Get("station_id"), Type: "select", Options: a.selectStations()},
 	}
 	d.Headers = []string{"ID", "名称", "编号", "站点", "类型", "状态", "电压", "快慢", "功率kW", "加盟商"}
-	filter := bson.M{}
+	stateF := 0
+	hasState := false
 	if st := r.URL.Query().Get("state"); st != "" {
-		filter["pile_state"] = formInt(st, 0)
+		stateF = formInt(st, 0)
+		hasState = true
 	}
+	stationFilter := bson.M{}
 	if sid := r.URL.Query().Get("station_id"); sid != "" {
-		filter["station_id"] = id64(sid)
+		stationFilter["station_id"] = id64(sid)
 	}
-	for _, doc := range a.docs("ev_pile", filter, bson.D{{Key: "pile_id", Value: -1}}, 200) {
-		sn := a.nameOf("ev_station", "station_id", di(doc, "station_id"), "station_name")
-		if !matchQ(d.Q, ds(doc, "pile_name"), ds(doc, "pile_no"), sn) {
-			continue
+	type pileRow struct {
+		stationID   int64
+		stationName string
+		pile        bson.M
+	}
+	var all []pileRow
+	for _, st := range a.docs("ev_station", stationFilter, bson.D{{Key: "station_id", Value: 1}}, 0) {
+		sid := di(st, "station_id")
+		sn := ds(st, "station_name")
+		for _, p := range store.SubList(st, "piles") {
+			if hasState && int(di(p, "pile_state")) != stateF {
+				continue
+			}
+			if !matchQ(d.Q, ds(p, "pile_name"), ds(p, "pile_no"), sn) {
+				continue
+			}
+			all = append(all, pileRow{stationID: sid, stationName: sn, pile: p})
 		}
+	}
+	sort.Slice(all, func(i, j int) bool { return di(all[i].pile, "pile_id") > di(all[j].pile, "pile_id") })
+	if len(all) > 200 {
+		all = all[:200]
+	}
+	for _, row := range all {
+		doc := row.pile
+		sn := row.stationName
 		id := di(doc, "pile_id")
 		pt := "交流"
 		if ds(doc, "pile_type") == "1" || di(doc, "pile_type") == 1 {
@@ -202,8 +236,11 @@ func (a *Admin) PileForm(w http.ResponseWriter, r *http.Request) {
 	id := formInt(r.URL.Query().Get("id"), 0)
 	vals := map[string]string{"pile_type": "2", "pile_state": "3", "voltage": "1", "rate": "2", "capacity": "0.24"}
 	if id > 0 {
-		if doc := a.one("ev_pile", bson.M{"pile_id": int64(id)}); doc != nil {
-			vals["station_id"] = strconv.FormatInt(di(doc, "station_id"), 10)
+		if st, doc, err := store.FindPile(a.DB, int64(id)); err == nil && doc != nil {
+			vals["station_id"] = strconv.FormatInt(di(st, "station_id"), 10)
+			if vals["station_id"] == "0" {
+				vals["station_id"] = strconv.FormatInt(di(doc, "station_id"), 10)
+			}
 			vals["pile_name"] = ds(doc, "pile_name")
 			vals["pile_no"] = ds(doc, "pile_no")
 			vals["pile_type"] = ds(doc, "pile_type")
@@ -249,22 +286,95 @@ func (a *Admin) PileSave(w http.ResponseWriter, r *http.Request) {
 		redirectList(w, r, "/admin/piles", "保存失败：名称与编号必填", false)
 		return
 	}
+	target := int64(formInt(r.FormValue("station_id"), 1))
 	doc := bson.M{
-		"station_id": formInt(r.FormValue("station_id"), 1), "pile_name": r.FormValue("pile_name"), "pile_no": r.FormValue("pile_no"),
+		"station_id": target, "pile_name": r.FormValue("pile_name"), "pile_no": r.FormValue("pile_no"),
 		"pile_type": r.FormValue("pile_type"), "pile_state": formInt(r.FormValue("pile_state"), 3),
 		"voltage": formInt(r.FormValue("voltage"), 1), "rate": formInt(r.FormValue("rate"), 2),
 		"capacity": biz.PilePowerKW(formInt(r.FormValue("rate"), 2), formFloat(r.FormValue("capacity"), 0.24)),
-		"addr": r.FormValue("addr"), "franchisees": r.FormValue("franchisees"), "license_tag": r.FormValue("license_tag"),
+		"addr":     r.FormValue("addr"), "franchisees": r.FormValue("franchisees"), "license_tag": r.FormValue("license_tag"),
 	}
-	var err error
 	if r.FormValue("id") == "" {
+		if a.one("ev_station", bson.M{"station_id": target}) == nil {
+			redirectList(w, r, "/admin/piles", "保存失败：站点不存在", false)
+			return
+		}
+		pileID, err := a.DB.NextID("ev_pile")
+		if err != nil {
+			redirectList(w, r, "/admin/piles", "保存失败："+err.Error(), false)
+			return
+		}
+		doc["pile_id"] = pileID
 		doc["create_time"] = timefmt.Now()
-		_, err = a.DB.InsertAuto("ev_pile", "pile_id", doc)
-	} else {
-		_, err = a.DB.Set("ev_pile", bson.M{"pile_id": id64(r.FormValue("id"))}, doc)
+		res, err := a.DB.C("ev_station").UpdateOne(a.DB.Ctx(), bson.M{"station_id": target}, bson.M{"$push": bson.M{"piles": doc}})
+		if err != nil {
+			redirectList(w, r, "/admin/piles", "保存失败："+err.Error(), false)
+			return
+		}
+		if res.MatchedCount == 0 {
+			redirectList(w, r, "/admin/piles", "保存失败：站点不存在", false)
+			return
+		}
+		redirectList(w, r, "/admin/piles", "保存成功", true)
+		return
 	}
+	pid := id64(r.FormValue("id"))
+	st, oldPile, err := store.FindPile(a.DB, pid)
+	if err != nil || oldPile == nil {
+		redirectList(w, r, "/admin/piles", "保存失败：充电桩不存在", false)
+		return
+	}
+	oldStation := di(st, "station_id")
+	if oldStation == 0 {
+		oldStation = di(oldPile, "station_id")
+	}
+	if oldStation == target {
+		set := bson.M{}
+		for k, v := range doc {
+			if k == "pile_id" || k == "station_id" || k == "create_time" {
+				continue
+			}
+			set["piles.$[p]."+k] = v
+		}
+		set["piles.$[p].station_id"] = target
+		_, err = a.DB.C("ev_station").UpdateOne(a.DB.Ctx(),
+			bson.M{"station_id": target, "piles.pile_id": pid},
+			bson.M{"$set": set},
+			options.Update().SetArrayFilters(options.ArrayFilters{Filters: []any{bson.M{"p.pile_id": pid}}}))
+		if err != nil {
+			redirectList(w, r, "/admin/piles", "保存失败："+err.Error(), false)
+			return
+		}
+		redirectList(w, r, "/admin/piles", "保存成功", true)
+		return
+	}
+	if oldStation != target && a.count("ev_charging_order", bson.M{"pile_id": pid}) > 0 {
+		redirectList(w, r, "/admin/piles", "该充电桩仍被充电订单引用，不能移动站点", false)
+		return
+	}
+	if a.one("ev_station", bson.M{"station_id": target}) == nil {
+		redirectList(w, r, "/admin/piles", "保存失败：目标站点不存在", false)
+		return
+	}
+	if _, err = a.DB.C("ev_station").UpdateOne(a.DB.Ctx(), bson.M{"station_id": oldStation},
+		bson.M{"$pull": bson.M{"piles": bson.M{"pile_id": pid}}}); err != nil {
+		redirectList(w, r, "/admin/piles", "保存失败："+err.Error(), false)
+		return
+	}
+	doc["pile_id"] = pid
+	doc["station_id"] = target
+	if store.Has(oldPile, "create_time") {
+		doc["create_time"] = oldPile["create_time"]
+	} else {
+		doc["create_time"] = timefmt.Now()
+	}
+	res, err := a.DB.C("ev_station").UpdateOne(a.DB.Ctx(), bson.M{"station_id": target}, bson.M{"$push": bson.M{"piles": doc}})
 	if err != nil {
 		redirectList(w, r, "/admin/piles", "保存失败："+err.Error(), false)
+		return
+	}
+	if res.MatchedCount == 0 {
+		redirectList(w, r, "/admin/piles", "保存失败：目标站点不存在", false)
 		return
 	}
 	redirectList(w, r, "/admin/piles", "保存成功", true)
@@ -275,12 +385,18 @@ func (a *Admin) PileDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	n, err := a.DB.DeleteOne("ev_pile", bson.M{"pile_id": id64(r.FormValue("id"))})
+	pid := id64(r.FormValue("id"))
+	if a.count("ev_charging_order", bson.M{"pile_id": pid}) > 0 {
+		redirectList(w, r, "/admin/piles", "该充电桩仍被充电订单引用，无法删除", false)
+		return
+	}
+	res, err := a.DB.C("ev_station").UpdateOne(a.DB.Ctx(), bson.M{"piles.pile_id": pid},
+		bson.M{"$pull": bson.M{"piles": bson.M{"pile_id": pid}}})
 	if err != nil {
 		redirectList(w, r, "/admin/piles", "删除失败："+err.Error(), false)
 		return
 	}
-	if n == 0 {
+	if res.MatchedCount == 0 {
 		redirectList(w, r, "/admin/piles", "记录不存在", false)
 		return
 	}
@@ -292,7 +408,7 @@ func (a *Admin) PileState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	_, err := a.DB.Set("ev_pile", bson.M{"pile_id": id64(r.FormValue("id"))}, bson.M{"pile_state": formInt(r.FormValue("state"), 3)})
+	_, err := store.SetPileState(a.DB, id64(r.FormValue("id")), formInt(r.FormValue("state"), 3))
 	if err != nil {
 		redirectList(w, r, "/admin/piles", "更新失败："+err.Error(), false)
 		return

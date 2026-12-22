@@ -28,7 +28,7 @@ func (a *API) CarList(w http.ResponseWriter, r *http.Request) {
 	filter := bson.M{}
 	and := []bson.M{}
 	if carName := r.URL.Query().Get("carName"); carName != "" {
-		and = append(and, bson.M{"car_name": store.Regex(carName)})
+		and = append(and, bson.M{"search_terms": bson.M{"$all": store.SearchTerms(carName)}})
 	}
 	if campus := r.URL.Query().Get("campusId"); campus != "" {
 		if v, err := strconv.ParseInt(campus, 10, 64); err == nil {
@@ -97,7 +97,7 @@ func (a *API) vehicleRow(doc bson.M, uid int64) map[string]any {
 	for k, v := range a.vehicleV2Map(doc, uid) {
 		row[k] = v
 	}
-	for k, v := range a.vehicleHealthMap(int64(id)) {
+	for k, v := range a.vehicleHealthMapFromDoc(doc) {
 		row[k] = v
 	}
 	return row

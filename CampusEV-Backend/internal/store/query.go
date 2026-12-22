@@ -313,6 +313,63 @@ func IsDup(err error) bool {
 	return mongo.IsDuplicateKeyError(err)
 }
 
+// FindOneProjected 只取需要的字段，适合读取大文档里的子文档。
+func (d *DB) FindOneProjected(coll string, filter, projection bson.M) (bson.M, error) {
+	var doc bson.M
+	err := d.C(coll).FindOne(d.Ctx(), filter, options.FindOne().SetProjection(projection)).Decode(&doc)
+	return doc, err
+}
+
+// Aggregate 执行聚合管道（$facet / $group / $lookup 等）。
+func (d *DB) Aggregate(coll string, pipeline mongo.Pipeline) ([]bson.M, error) {
+	cur, err := d.C(coll).Aggregate(d.Ctx(), pipeline)
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(d.Ctx())
+	var out []bson.M
+	if err := cur.All(d.Ctx(), &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []bson.M{}
+	}
+	return out, nil
+}
+
+// UpdateReturning 执行 findOneAndUpdate 并返回更新后的文档，用于原子读改写。
+func (d *DB) UpdateReturning(coll string, filter, update bson.M) (bson.M, error) {
+	opt := options.FindOneAndUpdate().SetReturnDocument(options.After)
+	var doc bson.M
+	err := d.C(coll).FindOneAndUpdate(d.Ctx(), filter, update, opt).Decode(&doc)
+	return doc, err
+}
+
+// UpdateReturningOpts 可传入 pipeline 更新或自定义选项的 findOneAndUpdate。
+func (d *DB) UpdateReturningOpts(coll string, filter any, update any, opt *options.FindOneAndUpdateOptions) (bson.M, error) {
+	if opt == nil {
+		opt = options.FindOneAndUpdate()
+	}
+	opt.SetReturnDocument(options.After)
+	var doc bson.M
+	err := d.C(coll).FindOneAndUpdate(d.Ctx(), filter, update, opt).Decode(&doc)
+	return doc, err
+}
+
+// SetIfMissing 仅当字段不存在时写入默认子文档，避免覆盖已有数据。
+func (d *DB) SetIfMissing(coll string, filter bson.M, field string, value any) (int64, error) {
+	f := bson.M{}
+	for k, v := range filter {
+		f[k] = v
+	}
+	f[field] = bson.M{"$exists": false}
+	res, err := d.C(coll).UpdateOne(d.Ctx(), f, bson.M{"$set": bson.M{field: value}})
+	if err != nil {
+		return 0, err
+	}
+	return res.ModifiedCount, nil
+}
+
 func IsValidation(err error) bool {
 	var we mongo.WriteException
 	if errors.As(err, &we) {

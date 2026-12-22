@@ -13,21 +13,45 @@ import (
 func ProcessAllPendingAutoReviews(db *store.DB) {
 	now := time.Now().In(time.Local)
 	cut := now.Add(-10 * time.Second)
-	_, _ = db.SetMany("ev_realname", bson.M{"status": 0, "create_time": bson.M{"$lte": cut}}, bson.M{"status": 1, "reviewer": "自动审核", "reviewed_at": now, "update_time": now})
-	_, _ = db.SetMany("ev_driver_license", bson.M{"status": 0, "create_time": bson.M{"$lte": cut}}, bson.M{"status": 1, "reviewer": "自动审核", "reviewed_at": now, "update_time": now})
+	_, _ = db.SetMany("sys_user", bson.M{"realname.status": 0, "realname.create_time": bson.M{"$lte": cut}}, bson.M{
+		"realname.status": 1, "realname.reviewer": "自动审核", "realname.reviewed_at": now, "realname.update_time": now,
+	})
+	_, _ = db.SetMany("sys_user", bson.M{"driver_license.status": 0, "driver_license.create_time": bson.M{"$lte": cut}}, bson.M{
+		"driver_license.status": 1, "driver_license.reviewer": "自动审核", "driver_license.reviewed_at": now, "driver_license.update_time": now,
+	})
 	_, _ = db.SetMany("ev_rfid_pass", bson.M{"status": 0, "create_time": bson.M{"$lte": cut}}, bson.M{"status": 1, "issued_at": now, "update_time": now})
 }
 
 func ProcessPendingAutoReviews(db *store.DB, uid int64) {
 	now := time.Now().In(time.Local)
-	if doc, err := db.FindOne("ev_realname", bson.M{"user_id": uid, "status": 0}); err == nil {
-		if ct, ok := store.TimeVal(doc, "create_time"); ok && now.Sub(ct) >= 10*time.Second {
-			_, _ = db.Set("ev_realname", bson.M{"id": store.Int64(doc, "id")}, bson.M{"status": 1, "reviewer": "自动审核", "reviewed_at": now, "update_time": now})
+	today := LocalDay(now)
+	user, err := db.FindOne("sys_user", bson.M{"user_id": uid})
+	if err == nil {
+		if rn := store.Sub(user, "realname"); rn != nil && store.Int64(rn, "status") == 0 {
+			if ct, ok := store.TimeVal(rn, "create_time"); ok && now.Sub(ct) >= 10*time.Second {
+				_, _ = db.Set("sys_user", bson.M{"user_id": uid}, bson.M{
+					"realname.status": 1, "realname.reviewer": "自动审核", "realname.reviewed_at": now, "realname.update_time": now,
+				})
+			}
 		}
-	}
-	if docs, err := db.Find("ev_driver_license", bson.M{"user_id": uid, "status": 0}, bson.D{{Key: "id", Value: -1}}, 0, 1); err == nil && len(docs) > 0 {
-		if ct, ok := store.TimeVal(docs[0], "create_time"); ok && now.Sub(ct) >= 10*time.Second {
-			_, _ = db.Set("ev_driver_license", bson.M{"id": store.Int64(docs[0], "id")}, bson.M{"status": 1, "reviewer": "自动审核", "reviewed_at": now, "update_time": now})
+		dl := store.Sub(user, "driver_license")
+		if dl != nil {
+			status := store.Int64(dl, "status")
+			if status == 0 {
+				if ct, ok := store.TimeVal(dl, "create_time"); ok && now.Sub(ct) >= 10*time.Second {
+					status = 1
+					_, _ = db.Set("sys_user", bson.M{"user_id": uid}, bson.M{
+						"driver_license.status": 1, "driver_license.reviewer": "自动审核", "driver_license.reviewed_at": now, "driver_license.update_time": now,
+					})
+				}
+			}
+			if status == 1 {
+				if until, ok := store.TimeVal(dl, "valid_until"); ok && until.Before(today) {
+					_, _ = db.Set("sys_user", bson.M{"user_id": uid}, bson.M{
+						"driver_license.status": 3, "driver_license.update_time": now,
+					})
+				}
+			}
 		}
 	}
 	passes, _ := db.Find("ev_rfid_pass", bson.M{"user_id": uid, "status": 0}, nil, 0, 0)
@@ -36,22 +60,19 @@ func ProcessPendingAutoReviews(db *store.DB, uid int64) {
 			_, _ = db.Set("ev_rfid_pass", bson.M{"id": store.Int64(doc, "id")}, bson.M{"status": 1, "issued_at": now, "update_time": now})
 		}
 	}
-	today := LocalDay(now)
-	licenses, _ := db.Find("ev_driver_license", bson.M{"user_id": uid, "status": 1}, nil, 0, 0)
-	for _, doc := range licenses {
-		if until, ok := store.TimeVal(doc, "valid_until"); ok && until.Before(today) {
-			_, _ = db.Set("ev_driver_license", bson.M{"id": store.Int64(doc, "id")}, bson.M{"status": 3, "update_time": now})
-		}
-	}
 }
 
 func RealNameAPIStatus(db *store.DB, uid int64) int {
 	ProcessPendingAutoReviews(db, uid)
-	doc, err := db.FindOne("ev_realname", bson.M{"user_id": uid})
+	doc, err := db.FindOne("sys_user", bson.M{"user_id": uid})
 	if err != nil {
 		return 0
 	}
-	switch store.Int64(doc, "status") {
+	rn := store.Sub(doc, "realname")
+	if rn == nil {
+		return 0
+	}
+	switch store.Int64(rn, "status") {
 	case 0:
 		return 1
 	case 1:
@@ -65,11 +86,15 @@ func RealNameAPIStatus(db *store.DB, uid int64) int {
 
 func LicenseAPIStatus(db *store.DB, uid int64) int {
 	ProcessPendingAutoReviews(db, uid)
-	docs, err := db.Find("ev_driver_license", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 1)
-	if err != nil || len(docs) == 0 {
+	doc, err := db.FindOne("sys_user", bson.M{"user_id": uid})
+	if err != nil {
 		return 0
 	}
-	switch store.Int64(docs[0], "status") {
+	dl := store.Sub(doc, "driver_license")
+	if dl == nil {
+		return 0
+	}
+	switch store.Int64(dl, "status") {
 	case 0:
 		return 1
 	case 1:
@@ -102,8 +127,11 @@ func EnsureUserCampus(db *store.DB, uid int64) (schoolID, campusID int64, campus
 	}
 	schoolID = store.Int64(user, "school_id")
 	campusID = store.Int64(user, "campus_id")
-	if campus, e := db.FindOne("ev_campus", bson.M{"id": campusID}); e == nil {
-		campusName = store.Str(campus, "name")
+	campusName = store.SubStr(user, "campus", "name")
+	if campusName == "" {
+		if campus, e := db.FindOne("ev_campus", bson.M{"id": campusID}); e == nil {
+			campusName = store.Str(campus, "name")
+		}
 	}
 	return
 }

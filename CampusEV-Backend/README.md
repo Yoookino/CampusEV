@@ -104,13 +104,22 @@ go run ./cmd/server
 
 车辆编辑页可以填写经度、纬度，站点可以留空。
 
-## 数据库
+## 数据库（文档模型 v6）
 
-业务集合与原来的 41 张表一一对应，另有 `counters` 和 `ev_schema_flag`。金额、信用分、订单状态等约束写在集合的 JSON Schema 校验器里，例如余额 `>= 0`、信用分 `0～100`、刹车评分 `1～5`。唯一约束和联合索引在启动迁移里创建。
+业务存储采用 MongoDB 文档模型，详见 [`docs/MODEL-V6.md`](docs/MODEL-V6.md)。与最初的表映射版本相比：
 
-MongoDB 没有 `FOREIGN KEY`。关联编号按逻辑外键维护：写入时检查父记录存在，删除父记录时若仍被子记录引用则拒绝。启动种子结束后会扫描全部逻辑外键，发现连不上的编号就停止启动。`scripts/mongo_tests.sh` 会做孤儿检查、`$lookup` 连接查询，并确认写入路径拒绝不存在的用户。
+- **嵌入子文档**：钱包、信用分、实名、驾照嵌入 `sys_user`；私人车嵌入 `ev_rfid_pass`；充电桩嵌入 `ev_station.piles[]`；维保方案嵌入 `ev_maintenance_station.plans[]`；限速时段集中在 `ev_config` 单文档；次卡使用记录嵌入 `ev_user_pass.usages[]`；家庭桩分享嵌入 `ev_home_pile.shares[]`；刹车评分嵌入骑行订单/维保预约。顶层业务集合从 41 个减少到 30 个。
+- **读路径去 join**：骑行/充电订单、故障申报、换电记录、维保预约保存车辆、用户、站点、桩的快照子文档；车辆保存校区/站点快照与 `health` 子文档；列表接口一次查询即可展示。
+- **MongoDB 原生特性**：
+  - TTL 索引：`ev_sms_code.expire_time`、`ev_weather.expire_at`、`ev_rfid_access_log.access_time` 自动过期；
+  - 多键索引：`ev_vehicle.search_terms`（2-gram 数组替换正则全表扫描）、`ev_station.piles.pile_id`（唯一）、`ev_station.piles.pile_state`、`ev_user_pass.usages.ride_id`；
+  - 复合索引：按用户+状态、用户+订单号、校区+状态等真实查询建立；
+  - 聚合管道：后台看板用 `$facet`/`$group`/`$size`/`$filter`，车辆健康分从两份嵌入评分聚合；
+  - 原子更新：钱包余额 `$inc` 条件扣减、次卡核销 pipeline 更新（扣次数+置状态+写 usage）、桩状态 `$elemMatch` + `arrayFilters` 抢占、刹车评分 `findOneAndUpdate` 仅写一次。
+- **校验与引用**：JSON Schema 校验器覆盖嵌套字段（`sys_user.wallet.balance >= 0`、`sys_user.credit.score 0..100`、`brake_rating.score 1..5`、`piles[].pile_state` 等）。嵌入关系天然一致，不再需要逻辑外键；`store.RefRules` 只保留独立聚合之间的引用校验（含充电桩必须位于站点 `piles` 中、维保方案必须位于服务站 `plans` 中）。
+- **旧数据迁移**：`EnsureDocModelV6` 幂等迁移旧集合数据、回填快照，并把旧集合改名为 `legacy_*` 保留回滚。
 
-种子数据包括学校、校区、充电站、60 辆车、换电柜、卡券、信用规则、学习视频和一张演示通行证。演示学校 id 仍是 1，名称仍是 `阳光学院`；校区 id 1、2 保留，其中 id 1 的名称包含 `校本部`。其余课程补数使用“合作院校”“扩展校区”这类名称。
+种子数据包括学校、校区、充电站（含 42 个嵌入桩）、60 辆车、换电柜、卡券、信用规则、学习视频和演示通行证。演示学校 id 仍是 1，名称仍是 `阳光学院`；校区 id 1、2 保留，其中 id 1 的名称包含 `校本部`。其余课程补数使用“合作院校”“扩展校区”这类名称。
 
 课程脚本：
 
@@ -127,7 +136,7 @@ bash scripts/restore.sh
 | 脚本 | 作用 |
 |---|---|
 | `scripts/mongo_users.js` | 创建 `ev_app`（读写）、`ev_migrator`（库管理）、`ev_reader`（只读） |
-| `scripts/mongo_tests.sh` | 检查每集合至少 20 条、校验器拒绝、唯一索引、`explain`、逻辑外键和连接查询 |
+| `scripts/mongo_tests.sh` | 检查集合与嵌入子文档数量、嵌套校验器、唯一/多键/TTL 索引、`explain`、聚合管道和跨文档引用 |
 | `scripts/mongo_perm_demo.sh` | 在临时 `--auth` 实例上演示只读账号写入被拒绝 |
 | `scripts/redis_acl.sh` | 创建 Redis 只读用户，并确认 `SET` 被拒绝 |
 | `scripts/backup.sh` | `mongodump` 后打包到 `backups/` |

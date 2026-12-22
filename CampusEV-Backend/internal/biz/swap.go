@@ -36,7 +36,10 @@ func EnsureVehicleBattery(db *store.DB, carID int64) (batteryID int64, soc int, 
 	}
 	car, _ := db.FindOne("ev_vehicle", bson.M{"car_id": carID})
 	cap := store.Float(car, "battery_capacity")
-	soc = int(store.Int64(car, "battery_soc"))
+	soc = int(store.SubInt(car, "health", "battery_soc"))
+	if soc <= 0 {
+		soc = int(store.Int64(car, "battery_soc"))
+	}
 	if soc <= 0 {
 		soc = 35
 	}
@@ -88,6 +91,8 @@ func PerformSwap(db *store.DB, uid, carID, cabinetID int64) (map[string]any, err
 	if err != nil {
 		return nil, fmt.Errorf("换电柜暂无可用满电电池")
 	}
+	oldBat, _ := db.FindOne("ev_battery", bson.M{"battery_id": oldID})
+	newBat, _ := db.FindOne("ev_battery", bson.M{"battery_id": newID})
 	amount := SwapFee
 	payMethod := "BALANCE"
 	if UserEffectiveMonthlyRent(db, uid, carID, time.Now()) {
@@ -111,18 +116,45 @@ func PerformSwap(db *store.DB, uid, carID, cabinetID int64) (map[string]any, err
 	if _, err = db.Set("ev_battery", bson.M{"battery_id": newID}, bson.M{"status": 2, "vehicle_id": carID, "cabinet_id": nil}); err != nil {
 		return nil, fmt.Errorf("换电失败")
 	}
-	neu, _ := db.FindOne("ev_battery", bson.M{"battery_id": newID})
-	soc := int(store.Int64(neu, "soc"))
-	cap := store.Float(neu, "capacity")
-	_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{"battery_soc": soc, "battery_capacity": cap})
+	soc := int(store.Int64(newBat, "soc"))
+	cap := store.Float(newBat, "capacity")
+	if cap <= 0 {
+		cap = store.Float(car, "battery_capacity")
+	}
+	_, _ = db.Set("ev_vehicle", bson.M{"car_id": carID}, bson.M{"health.battery_soc": soc, "battery_capacity": cap})
 	stID := int64(0)
 	if store.Has(cab, "station_id") {
 		stID = store.Int64(cab, "station_id")
+	}
+	stationName := ""
+	if stID > 0 {
+		if st, e := db.FindOne("ev_station", bson.M{"station_id": stID}); e == nil {
+			stationName = store.Str(st, "station_name")
+		}
+	}
+	userDoc, _ := db.FindOne("sys_user", bson.M{"user_id": uid})
+	userSnap := bson.M{
+		"user_id": uid, "nick_name": store.Str(userDoc, "nick_name"), "phonenumber": store.Str(userDoc, "phonenumber"),
+	}
+	carSnap := bson.M{
+		"car_id": carID, "car_name": store.Str(car, "car_name"), "license_tag": store.Str(car, "license_tag"),
+	}
+	stationSnap := bson.M{"station_id": stID, "station_name": stationName}
+	cabSnap := bson.M{"id": cabinetID, "name": store.Str(cab, "name"), "cabinet_no": store.Str(cab, "cabinet_no")}
+	oldSnap := bson.M{
+		"battery_id": oldID, "battery_no": store.Str(oldBat, "battery_no"),
+		"soc": store.Int64(oldBat, "soc"), "health": store.Int64(oldBat, "health"),
+	}
+	newSnap := bson.M{
+		"battery_id": newID, "battery_no": store.Str(newBat, "battery_no"),
+		"soc": store.Int64(newBat, "soc"), "health": store.Int64(newBat, "health"),
 	}
 	no := fmt.Sprintf("SW%d%d", uid, time.Now().UnixNano())
 	swapID, err := db.InsertAuto("ev_battery_swap", "swap_id", bson.M{
 		"swap_no": no, "user_id": uid, "vehicle_id": carID, "old_battery_id": oldID, "new_battery_id": newID,
 		"station_id": stID, "cabinet_id": cabinetID, "amount": amount, "payment_method": payMethod, "status": 1, "swap_time": now,
+		"user": userSnap, "car": carSnap, "station": stationSnap, "cabinet": cabSnap,
+		"old_battery": oldSnap, "new_battery": newSnap,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("换电记录写入失败")

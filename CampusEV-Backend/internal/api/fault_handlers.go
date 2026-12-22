@@ -42,7 +42,8 @@ func (a *API) FaultReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	desc := strings.TrimSpace(body.Description)
-	if body.CarID <= 0 || !a.DB.Exists("ev_vehicle", bson.M{"car_id": body.CarID}) {
+	carDoc, carFound := a.one("ev_vehicle", bson.M{"car_id": body.CarID})
+	if body.CarID <= 0 || !carFound {
 		response.BizErr(w, "车辆不存在")
 		return
 	}
@@ -64,10 +65,19 @@ func (a *API) FaultReport(w http.ResponseWriter, r *http.Request) {
 	}
 	reportNo := fmt.Sprintf("FR%d", time.Now().UnixNano())
 	now := timefmt.Now()
+	user, _ := a.one("sys_user", bson.M{"user_id": uid})
 	doc := bson.M{
 		"report_no": reportNo, "user_id": uid, "car_id": body.CarID, "source": source,
 		"fault_type": body.FaultType, "description": desc, "images": imgs, "location_text": body.LocationText,
 		"status": 0, "handler": "", "handle_remark": "", "create_time": now, "update_time": now,
+		"car": bson.M{
+			"car_id": store.Int64(carDoc, "car_id"), "car_name": store.Str(carDoc, "car_name"),
+			"license_tag": store.Str(carDoc, "license_tag"),
+		},
+		"user": bson.M{
+			"user_id": uid, "nick_name": store.Str(user, "nick_name"), "phonenumber": store.Str(user, "phonenumber"),
+		},
+		"timeline": []bson.M{{"status": 0, "handler": "", "remark": "", "time": now}},
 	}
 	if body.OrderID > 0 {
 		doc["order_id"] = body.OrderID
@@ -101,7 +111,10 @@ func (a *API) faultReportDTO(uid int64, isAdmin bool, id int64) (map[string]any,
 	if !isAdmin && store.Int64(doc, "user_id") != uid {
 		return nil, store.ErrNoDocuments
 	}
-	car, _ := a.one("ev_vehicle", bson.M{"car_id": store.Int64(doc, "car_id")})
+	car := store.Sub(doc, "car")
+	if car == nil {
+		car, _ = a.one("ev_vehicle", bson.M{"car_id": store.Int64(doc, "car_id")})
+	}
 	imgs := store.Strings(doc, "images")
 	if len(imgs) == 0 {
 		if raw := store.Str(doc, "images"); raw != "" {

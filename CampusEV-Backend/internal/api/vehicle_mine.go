@@ -42,22 +42,29 @@ func (a *API) MineVehicles(w http.ResponseWriter, r *http.Request) {
 		row["scanCode"] = "CAMPUSEV:" + strconv.FormatInt(store.Int64(doc, "car_id"), 10)
 		list = append(list, row)
 	}
-	pvs, err := a.DB.Find("ev_private_vehicle", bson.M{"user_id": uid}, bson.D{{Key: "id", Value: -1}}, 0, 0)
+	passes, err := a.DB.Find("ev_rfid_pass", bson.M{"private_vehicle": bson.M{"$exists": true}, "private_vehicle.user_id": uid}, bson.D{{Key: "private_vehicle.id", Value: -1}}, 0, 0)
 	if err != nil {
 		response.BizErr(w, "查询失败")
 		return
 	}
-	for _, v := range pvs {
-		pass, _ := a.one("ev_rfid_pass", bson.M{"id": store.Int64(v, "rfid_pass_id")})
+	for _, pass := range passes {
+		v := store.Sub(pass, "private_vehicle")
+		if v == nil {
+			continue
+		}
 		city := store.Str(v, "plate_city")
 		brand := store.Str(v, "brand")
+		passID := store.Int64(v, "rfid_pass_id")
+		if passID == 0 {
+			passID = store.Int64(pass, "id")
+		}
 		list = append(list, map[string]any{
 			"kind": "private", "source": "rfid", "bindLabel": "私人车辆",
 			"carId": nil, "privateVehicleId": store.Int64(v, "id"),
 			"carName": brand, "carModels": store.Str(v, "model"), "licenseTag": city + "·" + store.Str(v, "plate_no"),
 			"plateCity": city, "plateNature": 2, "plateNatureLabel": "私人",
 			"color": store.Str(v, "color"), "vin": store.Str(v, "vin"),
-			"rfidPassId": store.Int64(v, "rfid_pass_id"), "rfidPassNo": store.Str(pass, "pass_no"),
+			"rfidPassId": passID, "rfidPassNo": store.Str(pass, "pass_no"),
 			"status": store.Int64(v, "status"), "createTime": fmtDocTime(v, "create_time"),
 			"imagePaths": []string{media.BrandImage(brand)}, "rentedByMe": false,
 		})
@@ -156,7 +163,7 @@ func (a *API) scanVehicleForRide(uid, campusID, carID int64) (map[string]any, st
 	for k, v := range a.vehicleV2Map(doc, uid) {
 		m[k] = v
 	}
-	for k, v := range a.vehicleHealthMap(carID) {
+	for k, v := range a.vehicleHealthMapFromDoc(doc) {
 		m[k] = v
 	}
 	return m, ""
