@@ -34,6 +34,31 @@ func applyLooseValidators(ctx context.Context, db *store.DB) error {
 	return nil
 }
 
+func applySettledMoneyValidators(ctx context.Context, db *store.DB) error {
+	rules := settledMoneyValidatorRules()
+	for coll, schema := range rules {
+		exists, err := collectionExists(ctx, db, coll)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if err := db.MDB.CreateCollection(ctx, coll); err != nil {
+				return err
+			}
+		}
+		cmd := bson.D{
+			{Key: "collMod", Value: coll},
+			{Key: "validator", Value: bson.M{"$jsonSchema": schema}},
+			{Key: "validationLevel", Value: "moderate"},
+			{Key: "validationAction", Value: "error"},
+		}
+		if err := db.MDB.RunCommand(ctx, cmd).Err(); err != nil {
+			return fmt.Errorf("settled validator %s: %w", coll, err)
+		}
+	}
+	return nil
+}
+
 func looseValidatorRules() map[string]bson.M {
 	return map[string]bson.M{
 		"sys_user": {
@@ -167,4 +192,70 @@ func looseValidatorRules() map[string]bson.M {
 			},
 		},
 	}
+}
+
+func settledMoneyValidatorRules() map[string]bson.M {
+	rules := looseValidatorRules()
+	rules["sys_user"]["properties"].(bson.M)["wallet"] = obj(bson.M{
+		"balance": fenAmount(0),
+	})
+	rules["ev_vehicle"]["properties"].(bson.M)["monthly_rent_price"] = fenAmount(0)
+	rules["ev_pass_product"]["properties"].(bson.M)["price"] = fenAmount(0)
+	txn := rules["ev_wallet_txn"]["properties"].(bson.M)
+	txn["amount"] = fenAmount(-1)
+	txn["balance_before"] = fenAmount(0)
+	txn["balance_after"] = fenAmount(0)
+	charge := rules["ev_charging_order"]["properties"].(bson.M)
+	charge["payment_amount"] = fenAmount(0)
+	charge["total_amount"] = fenAmount(0)
+	charge["electricity_cost"] = fenAmount(0)
+	charge["service_fee"] = fenAmount(0)
+	charge["station"] = obj(bson.M{
+		"electricity_price": decimalPrice(),
+	})
+	rules["ev_ride_order"]["properties"].(bson.M)["amount"] = fenAmount(0)
+	rules["ev_station"]["properties"].(bson.M)["electricity_price"] = decimalPrice()
+	appt := rules["ev_maintenance_appointment"]["properties"].(bson.M)
+	appt["total_price"] = fenAmount(0)
+	appt["plan"] = bson.M{
+		"bsonType":   bson.A{"object", "null"},
+		"properties": bson.M{"price": fenAmount(0)},
+	}
+	rules["ev_maintenance_station"] = bson.M{
+		"bsonType": "object",
+		"properties": bson.M{
+			"plans": bson.M{
+				"bsonType": "array",
+				"items":    obj(bson.M{"price": fenAmount(0)}),
+			},
+		},
+	}
+	rules["ev_home_pile"] = bson.M{
+		"bsonType": "object",
+		"properties": bson.M{
+			"shares": bson.M{
+				"bsonType": "array",
+				"items":    obj(bson.M{"price": fenAmount(0)}),
+			},
+		},
+	}
+	rules["ev_battery_swap"] = bson.M{
+		"bsonType": "object",
+		"properties": bson.M{
+			"amount": fenAmount(0),
+		},
+	}
+	return rules
+}
+
+func fenAmount(min float64) bson.M {
+	p := bson.M{"bsonType": bson.A{"int", "long"}}
+	if min >= 0 {
+		p["minimum"] = min
+	}
+	return p
+}
+
+func decimalPrice() bson.M {
+	return bson.M{"bsonType": "decimal"}
 }

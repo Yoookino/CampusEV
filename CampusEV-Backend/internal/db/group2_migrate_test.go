@@ -32,7 +32,7 @@ func insertDoc(t *testing.T, db *store.DB, coll string, doc bson.M) {
 }
 
 func TestRegisteredVersionsDeclarePending(t *testing.T) {
-	want := []string{"v6_schema", versionIndexes, versionWeatherExpire, versionPassUsage, versionIntLong}
+	want := []string{"v6_schema", versionIndexes, versionWeatherExpire, versionPassUsage, versionIntLong, moneyVersionID, walletIdempotencyVersionID}
 	got := registeredVersions()
 	if len(got) != len(want) {
 		t.Fatalf("登记版本数=%d want %d", len(got), len(want))
