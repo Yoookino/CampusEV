@@ -33,6 +33,9 @@ func deductKeyPendingFilter() bson.M {
 }
 
 func applyWalletIdempotency(ctx context.Context, db *store.DB, run *Run) error {
+	if walletIdempotencyVersion().Pending == nil {
+		return fmt.Errorf("幂等补键迁移未填写 Pending")
+	}
 	if err := backfillDeductKeys(ctx, db, run); err != nil {
 		return err
 	}
