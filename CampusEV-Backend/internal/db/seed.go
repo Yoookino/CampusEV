@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/rand"
 	"sort"
+	"strings"
 	"time"
 
 	"campus-ev/internal/biz"
@@ -16,28 +17,49 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-func Seed(db *store.DB) error {
-	n, err := db.Count("sys_user", bson.M{})
+func seedMetaCollections() map[string]bool {
+	return map[string]bool{
+		"counters": true, "ev_schema_flag": true, "ev_config": true,
+		migrationColl: true, anomalyColl: true, controlColl: true,
+	}
+}
+
+func refuseOccupiedSeedTarget(db *store.DB) error {
+	names, err := db.MDB.ListCollectionNames(db.Ctx(), bson.M{})
 	if err != nil {
 		return err
 	}
-	if n > 0 {
-		if err := seedSupplement(db); err != nil {
+	allow := seedMetaCollections()
+	for _, name := range names {
+		if allow[name] || strings.HasPrefix(name, "legacy_") || strings.HasPrefix(name, "system.") {
+			continue
+		}
+		n, err := db.Count(name, bson.M{})
+		if err != nil {
 			return err
 		}
-	} else {
-		if err := seedAll(db); err != nil {
-			return err
+		if n > 0 {
+			return fmt.Errorf("目标库已有业务数据，seed 只初始化空库，拒绝补写")
 		}
-		if err := backfillMedia(db); err != nil {
-			return err
-		}
-		if err := seedV5(db); err != nil {
-			return err
-		}
-		if err := padCourseData(db); err != nil {
-			return err
-		}
+	}
+	return nil
+}
+
+func Seed(db *store.DB) error {
+	if err := refuseOccupiedSeedTarget(db); err != nil {
+		return err
+	}
+	if err := seedAll(db); err != nil {
+		return err
+	}
+	if err := backfillMedia(db); err != nil {
+		return err
+	}
+	if err := seedV5(db); err != nil {
+		return err
+	}
+	if err := padCourseData(db); err != nil {
+		return err
 	}
 	if err := repairRefs(db); err != nil {
 		return err

@@ -36,13 +36,21 @@ EV_PORT=8088
 # AMAP_SECURITY_JS_CODE=
 ```
 
-然后启动：
+空库先迁移、再播种，然后启动。服务启动只检查连接和模式版本，不会自动迁移、播种、回填或改管理员密码。
 
 ```bash
+go run ./cmd/migrate up
+go run ./cmd/seed
 go run ./cmd/server
 ```
 
-默认地址为 `http://127.0.0.1:8088`。启动时创建集合、JSON Schema 校验器和索引。`sys_user` 为空时写入种子数据，并把每个业务集合补到至少 20 条。重复启动不会重复插入已有种子。
+已完成文档模型 V6、但还没有登记 `schema_version` 的现有库，只登记版本、不改业务数据：
+
+```bash
+go run ./cmd/migrate stamp
+```
+
+默认地址为 `http://127.0.0.1:8088`。版本不足时进程会退出，并提示先运行迁移命令。启动后仍会异步同步当天天气，这是正常业务写入，只更新天气记录。
 
 健康检查：`GET /healthz`，返回 `code` 为 200、`msg` 为 `ok`、`data` 为 `up`。
 
@@ -61,6 +69,7 @@ go run ./cmd/server
 | `AMAP_SECURITY_JS_CODE` | 高德 securityJsCode，只保存在环境变量 |
 | `EV_PAY_LOCK_MINUTES` | 待支付锁定分钟数，默认 30 |
 | `EV_PORT` | 监听端口，默认 8088 |
+| `EV_MIGRATE_AUTHORIZE` | 写入 `campus_ev` 或其他非 `campus_ev_it_*` 库时，必须在进程环境中显式设为 `1`。不能从 `.env` 继承，也不接受 `true`/`yes` |
 
 ## 账号
 
@@ -117,15 +126,18 @@ go run ./cmd/server
   - 聚合管道：后台看板用 `$facet`/`$group`/`$size`/`$filter`，车辆健康分从两份嵌入评分聚合；
   - 原子更新：钱包余额 `$inc` 条件扣减、次卡核销 pipeline 更新（扣次数+置状态+写 usage）、桩状态 `$elemMatch` + `arrayFilters` 抢占、刹车评分 `findOneAndUpdate` 仅写一次。
 - **校验与引用**：JSON Schema 校验器覆盖嵌套字段（`sys_user.wallet.balance >= 0`、`sys_user.credit.score 0..100`、`brake_rating.score 1..5`、`piles[].pile_state` 等）。嵌入关系天然一致，不再需要逻辑外键；`store.RefRules` 只保留独立聚合之间的引用校验（含充电桩必须位于站点 `piles` 中、维保方案必须位于服务站 `plans` 中）。
-- **旧数据迁移**：`EnsureDocModelV6` 幂等迁移旧集合数据、回填快照，并把旧集合改名为 `legacy_*` 保留回滚。
+- **旧数据迁移**：集合、校验器、索引和 V6 文档整理改由 `go run ./cmd/migrate up` 执行。服务启动不再调用这些步骤。未去掉 `dropTarget` 之前，新命令会拒绝改名仍叫旧名的集合，避免覆盖 `legacy_ev_*`。
 
 种子数据包括学校、校区、充电站（含 42 个嵌入桩）、60 辆车、换电柜、卡券、信用规则、学习视频和演示通行证。演示学校 id 仍是 1，名称仍是 `阳光学院`；校区 id 1、2 保留，其中 id 1 的名称包含 `校本部`。其余课程补数使用“合作院校”“扩展校区”这类名称。
 
 课程脚本：
 
 ```bash
+bash database/testdata/start-local.sh
 bash scripts/mongo_init.sh
 bash scripts/mongo_users.sh
+go run ./cmd/migrate up
+go run ./cmd/seed
 bash scripts/mongo_tests.sh
 bash scripts/mongo_perm_demo.sh
 bash scripts/redis_acl.sh
@@ -154,14 +166,19 @@ redis-cli FLUSHDB
 ## 目录
 
 ```text
-cmd/server/       入口
+cmd/server/       入口。只检查连接和模式版本
+cmd/migrate/      迁移、预检、登记版本、备份、恢复
+cmd/seed/         本地种子
+cmd/adminpw/      按环境变量更新管理员密码
 internal/api/     /dev-api
 internal/biz/     钱包、信用、限速、健康、换电、天气
 internal/admin/   管理后台
 internal/auth/    JWT 与管理员会话
-internal/db/      集合、校验器、索引、种子、管理员密码
+internal/db/      集合、校验器、索引、种子、迁移框架
 internal/store/   MongoDB 与 Redis
 internal/config/  环境变量
+internal/testdb/  本地集成测试基座
+database/         迁移说明、检查、备份目录和本地启动脚本
 web/templates/    后台页面
 web/static/       后台样式
 scripts/          冒烟、课程检测、备份恢复
@@ -170,14 +187,19 @@ docs/API.md       接口文档
 
 ## 测试
 
-冒烟脚本会读取本目录 `.env`，删除并重建 `campus_ev`，测试结束后释放 8088 端口。只在本地数据库执行。
+集成测试只连本机副本集和 Redis。先运行 `bash database/testdata/start-local.sh`。每个测试使用独立的 `campus_ev_it_*` 库，结束后丢弃。本地服务不可用时测试失败，不会跳过。
+
+冒烟脚本会读取本目录 `.env` 中的连接和密钥，但改用本次新建的 `campus_ev_it_smoke_*` 库和本次随机前缀的 Redis 键，不删除 `campus_ev`，也不清空共享 Redis。脚本会先核对本机地址，不改共享账号。测试结束后释放 8088 端口，并只丢弃本次冒烟库和本次前缀下的键。只在本地数据库执行。
 
 ```bash
-go test ./internal/biz ./internal/db ./internal/api ./internal/admin ./internal/store
+bash database/testdata/start-local.sh
+go test -count=1 ./...
 chmod +x scripts/*.sh
 ./scripts/smoke.sh
 bash scripts/mongo_tests.sh
 ```
+
+如何新增迁移版本和集成测试，见 [`database/README.md`](database/README.md)。
 
 测试覆盖接口、待支付锁定、注册、自动审核、地图密文、换电、维保，以及管理后台页面和管理端增删改查。
 

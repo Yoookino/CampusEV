@@ -1,0 +1,13 @@
+package main
+
+import (
+	"os"
+	"testing"
+
+	"campus-ev/internal/testdb"
+)
+
+func TestMain(m *testing.M) {
+	testdb.RequireLocalForMain()
+	os.Exit(m.Run())
+}

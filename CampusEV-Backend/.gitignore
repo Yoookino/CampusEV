@@ -1,5 +1,7 @@
 .env
-backups/
+/backups/
+database/backups/*
+!database/backups/.gitkeep
 /tmp/
 uploads/
 *.log

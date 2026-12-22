@@ -9,11 +9,44 @@ set -a
 # shellcheck disable=SC1091
 source "$ROOT/.env"
 set +a
+# 冒烟只使用本次新建的独立库和本次随机前缀的 Redis 键，不清理共享的 campus_ev 或共享 Redis。
+SMOKE_DB="campus_ev_it_smoke_$$_$(date +%s%N)"
+SMOKE_PREFIX="smoke_${SMOKE_DB}"
+export EV_MONGO_DB="$SMOKE_DB"
+export EV_REDIS_KEY_PREFIX="$SMOKE_PREFIX"
+export EV_MIGRATE_AUTHORIZE=""
 export AMAP_JS_KEY="${AMAP_JS_KEY:-local-demo-amap-js-key}"
 export AMAP_SECURITY_JS_CODE="${AMAP_SECURITY_JS_CODE:-local-demo-amap-security}"
 BASE="http://127.0.0.1:8088"
 COOKIE="$(mktemp)"
 LOG="/tmp/campus-ev-smoke.log"
+
+require_local_host() {
+  local host="$1"
+  case "$host" in
+    127.0.0.1|localhost|::1) return 0 ;;
+    *) echo "FAIL 冒烟只允许本机地址: $host"; exit 1 ;;
+  esac
+}
+
+MONGO_HOST="$(python3 - <<'PY'
+import os, urllib.parse
+uri = os.environ.get("EV_MONGO_URI", "mongodb://127.0.0.1:27017/?replicaSet=rs0")
+if uri.startswith("mongodb+srv://"):
+    raise SystemExit("srv")
+parsed = urllib.parse.urlparse(uri)
+host = parsed.hostname or ""
+print(host)
+PY
+)"
+REDIS_HOST="${EV_REDIS_ADDR:-127.0.0.1:6379}"
+REDIS_HOST="${REDIS_HOST%:*}"
+require_local_host "$MONGO_HOST"
+require_local_host "$REDIS_HOST"
+if [[ "$EV_MONGO_DB" != campus_ev_it_smoke_* ]]; then
+  echo "FAIL 冒烟库名必须是本次创建的 campus_ev_it_smoke_*"
+  exit 1
+fi
 
 cleanup() {
   if [[ -n "${SERVER_PID:-}" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -21,20 +54,27 @@ cleanup() {
     wait "$SERVER_PID" 2>/dev/null || true
   fi
   rm -f "$COOKIE"
+  if [[ "$SMOKE_DB" == campus_ev_it_smoke_* ]]; then
+    mongosh --quiet --eval "db.getSiblingDB(\"${SMOKE_DB}\").dropDatabase()" >/dev/null || true
+  fi
+  if [[ -n "${SMOKE_PREFIX:-}" ]]; then
+    redis-cli -n "${EV_REDIS_DB:-0}" --scan --pattern "${SMOKE_PREFIX}:*" | while read -r key; do
+      [[ -n "$key" ]] && redis-cli -n "${EV_REDIS_DB:-0}" DEL "$key" >/dev/null || true
+    done
+  fi
 }
 trap cleanup EXIT
 
 mq() {
-  mongosh --quiet campus_ev --eval "$1"
+  mongosh --quiet "$SMOKE_DB" --eval "$1"
 }
 
-echo "== MongoDB / Redis 课程账号 =="
-bash "$ROOT/scripts/mongo_users.sh"
-bash "$ROOT/scripts/redis_acl.sh"
+echo "== 准备独立冒烟库 ${SMOKE_DB} =="
+mongosh --quiet --eval "db.getSiblingDB(\"${SMOKE_DB}\").dropDatabase()"
 
-echo "== 重置数据库 campus_ev =="
-mongosh --quiet --eval 'db.getSiblingDB("campus_ev").dropDatabase()'
-redis-cli -n "${EV_REDIS_DB:-0}" FLUSHDB
+echo "== 迁移与种子 =="
+go run ./cmd/migrate up
+go run ./cmd/seed
 
 echo "== 启动服务 =="
 go build -o /tmp/campus-ev-server ./cmd/server

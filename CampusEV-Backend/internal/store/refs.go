@@ -166,7 +166,7 @@ func (d *DB) checkSpecialRefs(ctx context.Context, coll string, doc bson.M) erro
 		}
 		stID := Int64(doc, "station_id")
 		pileID := Int64(doc, "pile_id")
-		st, err := d.FindOne("ev_station", bson.M{"station_id": stID})
+		st, err := d.FindOneCtx(ctx, "ev_station", bson.M{"station_id": stID})
 		if err != nil {
 			return err
 		}
@@ -183,7 +183,7 @@ func (d *DB) checkSpecialRefs(ctx context.Context, coll string, doc bson.M) erro
 		}
 		stID := Int64(doc, "station_id")
 		planID := Int64(doc, "plan_id")
-		st, err := d.FindOne("ev_maintenance_station", bson.M{"id": stID})
+		st, err := d.FindOneCtx(ctx, "ev_maintenance_station", bson.M{"id": stID})
 		if err != nil {
 			return err
 		}

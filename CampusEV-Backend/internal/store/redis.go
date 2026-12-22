@@ -12,18 +12,18 @@ func (d *DB) PayLock(key string, ttl time.Duration) (func(), bool) {
 	if d == nil || d.Redis == nil {
 		return func() {}, true
 	}
-	ok, err := d.Redis.SetNX(d.Ctx(), key, "1", ttl).Result()
+	ok, err := d.Redis.SetNX(d.Ctx(), d.RedisKey(key), "1", ttl).Result()
 	if err != nil || !ok {
 		return func() {}, false
 	}
-	return func() { _ = d.Redis.Del(d.Ctx(), key).Err() }, true
+	return func() { _ = d.Redis.Del(d.Ctx(), d.RedisKey(key)).Err() }, true
 }
 
 func (d *DB) SavePaySession(kind string, orderID, uid int64, amount float64, ttl time.Duration) error {
 	if d == nil || d.Redis == nil {
 		return nil
 	}
-	key := fmt.Sprintf("pay:%s:%d", kind, orderID)
+	key := d.RedisKey(fmt.Sprintf("pay:%s:%d", kind, orderID))
 	pipe := d.Redis.TxPipeline()
 	pipe.HSet(d.Ctx(), key, map[string]any{
 		"user_id": uid,
@@ -39,7 +39,7 @@ func (d *DB) ClearPaySession(kind string, orderID int64) {
 	if d == nil || d.Redis == nil {
 		return
 	}
-	_ = d.Redis.Del(d.Ctx(), fmt.Sprintf("pay:%s:%d", kind, orderID)).Err()
+	_ = d.Redis.Del(d.Ctx(), d.RedisKey(fmt.Sprintf("pay:%s:%d", kind, orderID))).Err()
 }
 
 func (d *DB) VehicleLock(vehicleID int64, ttl time.Duration) (func(), bool) {
@@ -50,12 +50,12 @@ func (d *DB) ReleaseVehicleLock(vehicleID int64) {
 	if d == nil || d.Redis == nil {
 		return
 	}
-	_ = d.Redis.Del(d.Ctx(), fmt.Sprintf("lock:vehicle:%d", vehicleID)).Err()
+	_ = d.Redis.Del(d.Ctx(), d.RedisKey(fmt.Sprintf("lock:vehicle:%d", vehicleID))).Err()
 }
 
 func (d *DB) SaveSMS(phone, code string, ttl time.Duration) error {
 	if d.Redis != nil {
-		_ = d.Redis.Set(d.Ctx(), "sms:"+phone, code, ttl).Err()
+		_ = d.Redis.Set(d.Ctx(), d.RedisKey("sms:"+phone), code, ttl).Err()
 	}
 	_, err := d.InsertAuto("ev_sms_code", "id", bson.M{
 		"phone": phone, "code": code, "expire_time": time.Now().Add(ttl), "used": 0,
@@ -65,9 +65,9 @@ func (d *DB) SaveSMS(phone, code string, ttl time.Duration) error {
 
 func (d *DB) CheckSMS(phone, code string) bool {
 	if d.Redis != nil {
-		got, err := d.Redis.Get(d.Ctx(), "sms:"+phone).Result()
+		got, err := d.Redis.Get(d.Ctx(), d.RedisKey("sms:"+phone)).Result()
 		if err == nil && got == code {
-			_ = d.Redis.Del(d.Ctx(), "sms:"+phone).Err()
+			_ = d.Redis.Del(d.Ctx(), d.RedisKey("sms:"+phone)).Err()
 			_, _ = d.SetMany("ev_sms_code", bson.M{"phone": phone, "code": code, "used": 0}, bson.M{"used": 1})
 			return true
 		}
@@ -98,5 +98,9 @@ func (d *DB) DropCache(keys ...string) {
 	if d.Redis == nil || len(keys) == 0 {
 		return
 	}
-	_ = d.Redis.Del(d.Ctx(), keys...).Err()
+	prefixed := make([]string, len(keys))
+	for i, key := range keys {
+		prefixed[i] = d.RedisKey(key)
+	}
+	_ = d.Redis.Del(d.Ctx(), prefixed...).Err()
 }

@@ -33,6 +33,41 @@ type liveWeatherCache struct {
 
 var liveWeather liveWeatherCache
 
+var (
+	weatherSyncMu sync.Mutex
+	weatherSyncCh chan struct{}
+)
+
+// WaitWeatherSync 等到最近一次 StartWeatherSync 的首次同步结束（成功或失败都算结束）。
+// 每次启动都会换新的等待通道，测试不能靠上一次同步已经结束而立刻返回。
+func WaitWeatherSync(timeout time.Duration) error {
+	weatherSyncMu.Lock()
+	ch := weatherSyncCh
+	weatherSyncMu.Unlock()
+	if ch == nil {
+		return fmt.Errorf("天气同步尚未启动")
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-time.After(timeout):
+		return fmt.Errorf("等待天气同步超时")
+	}
+}
+
+// WaitFirstWeatherSync 保留给启动测试使用，语义同 WaitWeatherSync。
+func WaitFirstWeatherSync(timeout time.Duration) error {
+	return WaitWeatherSync(timeout)
+}
+
+func beginWeatherSyncWait() chan struct{} {
+	ch := make(chan struct{})
+	weatherSyncMu.Lock()
+	weatherSyncCh = ch
+	weatherSyncMu.Unlock()
+	return ch
+}
+
 type openMeteoResponse struct {
 	Current struct {
 		Temperature float64 `json:"temperature_2m"`
@@ -45,8 +80,10 @@ type openMeteoResponse struct {
 }
 
 func StartWeatherSync(db *store.DB) {
+	done := beginWeatherSyncWait()
 	go func() {
 		refreshLiveWeather(db)
+		close(done)
 		ticker := time.NewTicker(weatherTTL)
 		defer ticker.Stop()
 		for range ticker.C {
